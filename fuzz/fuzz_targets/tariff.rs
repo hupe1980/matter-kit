@@ -19,8 +19,8 @@ use libfuzzer_sys::fuzz_target;
 use matter_kit::clusters::commodity_price::{self as cp, CommodityPrice, PricePeriod};
 use matter_kit::clusters::commodity_tariff::{
     self as ct, CalendarPeriod, CommodityTariff, Day, DayEntryStruct, DayPattern,
-    DayPatternDayOfWeekBitmap, DayTypeEnum, Tariff, TariffComponentStruct,
-    TariffInformationStruct, TariffPeriod, TariffPriceStruct, TariffPriceTypeEnum, TariffUnitEnum,
+    DayPatternDayOfWeekBitmap, DayTypeEnum, Tariff, TariffComponentStruct, TariffInformationStruct,
+    TariffPeriod, TariffPriceStruct, TariffPriceTypeEnum, TariffUnitEnum,
 };
 use matter_kit::clusters::electrical_grid_conditions::ElectricalGridConditions;
 use matter_kit::dm::spec::Optional;
@@ -98,7 +98,11 @@ fn tariff(b: &mut Bytes<'_>) -> &'static Tariff<'static> {
         })
         .collect();
     let periods: Vec<TariffPeriod<'static>> = (0..b.u8() % 5)
-        .map(|_| TariffPeriod { label: None, entries: b.ids(8), components: b.ids(6) })
+        .map(|_| TariffPeriod {
+            label: None,
+            entries: b.ids(8),
+            components: b.ids(6),
+        })
         .collect();
     let start_date = (b.u8() & 1 == 1).then_some(base);
     Box::leak(Box::new(Tariff {
@@ -122,10 +126,17 @@ fn tariff(b: &mut Bytes<'_>) -> &'static Tariff<'static> {
 
 fn read_all<H: ClusterHandler>(node: &Node<'_>, cluster: u32, handler: &H, attributes: u32) {
     for attribute in 0..attributes {
-        let Ok(resolved) = node.resolve(1, cluster, attribute) else { continue };
+        let Ok(resolved) = node.resolve(1, cluster, attribute) else {
+            continue;
+        };
         let mut buf = [0u8; 2048];
         let mut w = TlvWriter::new(&mut buf);
-        match handler.read(&resolved, &InteractionContext::new(), &mut w, Tag::Anonymous) {
+        match handler.read(
+            &resolved,
+            &InteractionContext::new(),
+            &mut w,
+            Tag::Anonymous,
+        ) {
             Ok(()) => {
                 let bytes = w.finish().expect("a read that succeeded finishes");
                 let mut reader = TlvReader::new(bytes);
@@ -138,11 +149,25 @@ fn read_all<H: ClusterHandler>(node: &Node<'_>, cluster: u32, handler: &H, attri
 
 fn invoke_all<H: ClusterHandler>(node: &Node<'_>, cluster: u32, handler: &H, fields: &[u8]) {
     for command in 0..4 {
-        let Ok(resolved) = node.resolve_command(1, cluster, command) else { continue };
+        let Ok(resolved) = node.resolve_command(1, cluster, command) else {
+            continue;
+        };
         let mut buf = [0u8; 1024];
         let mut w = TlvWriter::new(&mut buf);
-        let _ = handler.invoke(&resolved, Some(fields), &InteractionContext::new(), &mut w, Tag::Anonymous);
-        let _ = handler.invoke(&resolved, None, &InteractionContext::new(), &mut w, Tag::Anonymous);
+        let _ = handler.invoke(
+            &resolved,
+            Some(fields),
+            &InteractionContext::new(),
+            &mut w,
+            Tag::Anonymous,
+        );
+        let _ = handler.invoke(
+            &resolved,
+            None,
+            &InteractionContext::new(),
+            &mut w,
+            Tag::Anonymous,
+        );
     }
 }
 
@@ -181,11 +206,21 @@ fuzz_target!(|data: &[u8]| {
     let tariff_desc = server.conforming(&Optional::NONE).expect("sized");
     let price_desc = CommodityPrice::conforming(
         cp::feature::FORECASTING,
-        &Optional { commands: &[cp::GET_DETAILED_PRICE_REQUEST, cp::GET_DETAILED_FORECAST_REQUEST], ..Optional::NONE },
+        &Optional {
+            commands: &[
+                cp::GET_DETAILED_PRICE_REQUEST,
+                cp::GET_DETAILED_FORECAST_REQUEST,
+            ],
+            ..Optional::NONE
+        },
     )
     .expect("sized");
     let grid_desc = ElectricalGridConditions::conforming(0, &Optional::NONE).expect("sized");
-    let clusters = [tariff_desc.descriptor(), price_desc.descriptor(), grid_desc.descriptor()];
+    let clusters = [
+        tariff_desc.descriptor(),
+        price_desc.descriptor(),
+        grid_desc.descriptor(),
+    ];
     let endpoints = [Endpoint::new(1, &clusters)];
     let node = Node::new(&endpoints);
 
@@ -196,7 +231,13 @@ fuzz_target!(|data: &[u8]| {
     let periods: Vec<PricePeriod<'static>> = t
         .day_entries
         .iter()
-        .map(|e| PricePeriod::at(u32::from(e.start_time), e.duration.map(u32::from), i64::from(e.day_entry_id)))
+        .map(|e| {
+            PricePeriod::at(
+                u32::from(e.start_time),
+                e.duration.map(u32::from),
+                i64::from(e.day_entry_id),
+            )
+        })
         .collect();
     let _ = price.load(Box::leak(periods.into_boxed_slice()));
     price.tick(now % 2000);
@@ -205,5 +246,10 @@ fuzz_target!(|data: &[u8]| {
 
     let grid = ElectricalGridConditions::new();
     grid.tick(now);
-    read_all(&node, matter_kit::clusters::electrical_grid_conditions::ID, &grid, 3);
+    read_all(
+        &node,
+        matter_kit::clusters::electrical_grid_conditions::ID,
+        &grid,
+        3,
+    );
 });
