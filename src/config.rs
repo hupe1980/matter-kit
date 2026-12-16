@@ -30,7 +30,6 @@
 //! | [`GROUP_KEYS_PER_FABRIC`](Config::GROUP_KEYS_PER_FABRIC) | `MaxGroupKeysPerFabric` | §2.11.1.2, §11.2.6.3 |
 //! | [`READ_PATHS`](Config::READ_PATHS) | `ReadPathsSupported` | §2.11.2.1, §11.1.4.4 |
 //! | [`ICD_CLIENTS_PER_FABRIC`](Config::ICD_CLIENTS_PER_FABRIC) | `ClientsSupportedPerFabric` | §9.16.6.6 |
-//! | [`ACL_AUXILIARY`](Config::ACL_AUXILIARY) | whether §9.10.4.3's Auxiliary feature is served | §6.6.6.2 |
 //!
 //! Every one of those is read by the crate through `C::`, and every assertion in
 //! [`AssertValid`] constrains a number something reads.
@@ -129,12 +128,6 @@ pub trait Config {
     /// ClientsSupportedPerFabric for each fabric", so this is a per-fabric guarantee like the
     /// others and the registration table is checked against it at compile time.
     const ICD_CLIENTS_PER_FABRIC: usize = 1;
-
-    /// Whether §9.10.4.3's Auxiliary feature is implemented.
-    ///
-    /// It changes an access decision: with it, §6.6.6.2 stops a wildcard Group entry from
-    /// reaching endpoint 0, whose clusters administer the node itself.
-    const ACL_AUXILIARY: bool = false;
 }
 
 /// A device-sized profile that satisfies every minimum: five fabrics, sixteen sessions,
@@ -302,7 +295,6 @@ mod tests {
         assert_eq!(DefaultConfig::GROUPS_PER_FABRIC, 4);
         assert_eq!(DefaultConfig::GROUP_KEYS_PER_FABRIC, 3);
         assert_eq!(DefaultConfig::READ_PATHS, 9);
-        const { assert!(!<DefaultConfig as Config>::ACL_AUXILIARY) };
     }
 
     #[test]

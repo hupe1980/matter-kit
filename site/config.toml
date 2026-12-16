@@ -1,7 +1,7 @@
 # https://www.getzola.org/documentation/getting-started/configuration/
 base_url = "https://hupe1980.github.io/matter-kit"
 title = "matter-kit"
-description = "A Matter 1.6 protocol implementation in Rust: one crate, no_std, no allocation, and no runtime of its own."
+description = "A Matter 1.6.1 protocol implementation in Rust: one crate, no_std, no allocation, and no runtime of its own."
 default_language = "en"
 author = "hupe1980"
 
@@ -32,7 +32,7 @@ index_format = "elasticlunr_json"
 repo = "https://github.com/hupe1980/matter-kit"
 docs_rs = "https://docs.rs/matter-kit"
 crates_io = "https://crates.io/crates/matter-kit"
-spec_version = "1.6"
+spec_version = "1.6.1"
 # Used for og:image and twitter:image; a static file under `static/`.
 og_image = "og.png"
 

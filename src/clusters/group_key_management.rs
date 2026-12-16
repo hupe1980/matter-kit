@@ -55,6 +55,12 @@ pub use spec_gkm::command::{
 };
 pub use spec_gkm::{ID, PICS, REVISION};
 
+/// `GCAST` (§11.2.4): the node manages its groups with Groupcast (§11.27). Group Key Management
+/// then reports no legacy group capacity, takes its `GroupTable` from Groupcast's memberships,
+/// and limits operational key sets to two epochs. A node that serves Groupcast as a listener
+/// must claim it (Root Node, `GroupcastListenerCond`).
+pub const FEATURE_GROUPCAST: u32 = 1 << 1;
+
 /// What a device knows about which endpoints are in which group.
 ///
 /// §11.2.6.2: `GroupTable` "reflects data managed via the Groups cluster", so this cluster does
@@ -79,10 +85,35 @@ impl GroupTable for () {
     fn memberships(&self, _each: &mut dyn FnMut(FabricIndex, GroupId, EndpointId)) {}
 }
 
+impl<T: GroupTable + ?Sized> GroupTable for &T {
+    fn memberships(&self, each: &mut dyn FnMut(FabricIndex, GroupId, EndpointId)) {
+        (**self).memberships(each);
+    }
+    fn name(&self, fabric: FabricIndex, group: GroupId) -> Option<&str> {
+        (**self).name(fabric, group)
+    }
+}
+
+/// Two sources as one table: a Groupcast node that keeps a device type's mandatory Groups
+/// cluster lists both its legacy groups and its Groupcast memberships (Core §2.12.2).
+impl<A: GroupTable, B: GroupTable> GroupTable for (A, B) {
+    fn memberships(&self, each: &mut dyn FnMut(FabricIndex, GroupId, EndpointId)) {
+        self.0.memberships(each);
+        self.1.memberships(each);
+    }
+    fn name(&self, fabric: FabricIndex, group: GroupId) -> Option<&str> {
+        self.0
+            .name(fabric, group)
+            .or_else(|| self.1.name(fabric, group))
+    }
+}
+
 /// The Group Key Management cluster (§11.2).
 ///
 /// `K` and `M` size [`GroupKeys`]; `T` is whatever can answer "which endpoints are in this
-/// group", which is the Groups cluster on a device that has one.
+/// group": the Groups cluster on a node without Groupcast, the
+/// [`Groupcast`](super::groupcast::Groupcast) cluster on one built
+/// [`with_groupcast`](Self::with_groupcast).
 #[derive(Debug)]
 pub struct GroupKeyManagement<
     'a,
@@ -93,6 +124,7 @@ pub struct GroupKeyManagement<
 > {
     keys: &'a RefCell<GroupKeys<C, K, M>>,
     table: &'a T,
+    groupcast: bool,
 }
 
 impl<'a, C: Config, T: GroupTable, const K: usize, const M: usize>
@@ -101,7 +133,18 @@ impl<'a, C: Config, T: GroupTable, const K: usize, const M: usize>
     /// A cluster over the node's group keys and its group membership.
     #[must_use]
     pub const fn new(keys: &'a RefCell<GroupKeys<C, K, M>>, table: &'a T) -> Self {
-        Self { keys, table }
+        Self {
+            keys,
+            table,
+            groupcast: false,
+        }
+    }
+
+    /// The cluster with [`FEATURE_GROUPCAST`]; `table` should be the Groupcast cluster.
+    #[must_use]
+    pub const fn with_groupcast(mut self) -> Self {
+        self.groupcast = true;
+        self
     }
 
     /// The descriptor for an instance, derived from the specification's tables.
@@ -228,6 +271,9 @@ impl<C: Config, T: GroupTable, const K: usize, const M: usize> ClusterHandler
         let full = |r: crate::error::Result<()>| r.map_err(|_| Status::ResourceExhausted);
         let keys = self.keys.borrow();
         match resolved.attribute {
+            // §11.2.6.3: with GCAST, "this SHALL be set to 0 indicating group management is done
+            // using the Groupcast cluster and not the legacy Groups cluster".
+            MAX_GROUPS_PER_FABRIC if self.groupcast => full(w.unsigned(tag, 0)),
             MAX_GROUPS_PER_FABRIC => full(w.unsigned(tag, keys.max_groups_per_fabric() as u64)),
             MAX_GROUP_KEYS_PER_FABRIC => {
                 full(w.unsigned(tag, keys.max_key_sets_per_fabric() as u64))
@@ -321,6 +367,15 @@ impl<C: Config, T: GroupTable, const K: usize, const M: usize> ClusterHandler
                 let payload = fields.ok_or(StatusIb::from(Status::InvalidCommand))?;
                 let decoded: spec_gkm::KeySetWriteFields<'_> = super::decode_fields(payload)?;
                 validate(&decoded.group_key_set)?;
+                // §11.2.5.4: with GCAST, the third epoch "SHALL be null, unless the
+                // GroupKeySetId is 0".
+                let set_in = &decoded.group_key_set;
+                if self.groupcast
+                    && set_in.group_key_set_id != 0
+                    && (set_in.epoch_key2.0.is_some() || set_in.epoch_start_time2.0.is_some())
+                {
+                    return Err(Status::ConstraintError.into());
+                }
                 let set = to_key_set(&decoded.group_key_set, fabric)?;
                 self.keys.borrow_mut().write_key_set(set)?;
                 Ok(None)

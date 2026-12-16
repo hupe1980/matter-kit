@@ -11,16 +11,26 @@ use std::path::Path;
 use roxmltree::{Document, Node};
 
 use crate::model::{
-    Access, Attribute, Bitmap, BitmapField, Clause, Cluster, Command, Condition, Conform,
-    DataModel, DeviceCluster, DeviceType, EnumItem, Enumeration, Event, Feature, Field, Quality,
-    Structure, Verdict,
+    Access, Attribute, Bitmap, BitmapField, Clause, Cluster, Command, Condition,
+    ConditionRequirement, Conform, DataModel, DeviceCluster, DeviceType, EnumItem, Enumeration,
+    Event, Feature, Field, Namespace, Quality, Structure, Verdict,
 };
 
 /// Reads a whole data-model directory.
 pub fn load(dm: &Path) -> Result<DataModel, String> {
-    let version = std::fs::read_to_string(dm.join("spec_tag"))
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "unknown".to_owned());
+    // The directory names the release (`data_model/1.6.1`); `spec_tag` may name the ballot
+    // that produced it (`1.6.1-attempt-4`), which is not a version anyone cites.
+    let version = dm
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.split('.').all(|part| part.parse::<u32>().is_ok()))
+        .map(str::to_owned)
+        .or_else(|| {
+            std::fs::read_to_string(dm.join("spec_tag"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
 
     let mut clusters = Vec::new();
     for path in sorted_xml(&dm.join("clusters"))? {
@@ -73,20 +83,68 @@ pub fn load(dm: &Path) -> Result<DataModel, String> {
     }
 
     let mut device_types = Vec::new();
+    let mut base_conditions = Vec::new();
     for path in sorted_xml(&dm.join("device_types"))? {
         let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let document = Document::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        if let Some(device) = parse_device_type(document.root_element()) {
+        let root = document.root_element();
+        if root.tag_name().name() == "deviceType" && attr(root, "name") == Some(BASE_DEVICE_TYPE) {
+            base_conditions = names(root, "conditions", "condition");
+        }
+        if let Some(device) = parse_device_type(root) {
             device_types.push(device);
         }
     }
     device_types.sort_by_key(|d| d.id);
+    check_condition_requirements(&device_types, &base_conditions)?;
+
+    // Semantic tags (Core §9.5.6.5's `TagList`) are what tell two components of one composed
+    // device apart — Battery Storage's grid-side Power Source from its battery-side one — so
+    // their identifiers are generated like everything else rather than typed.
+    let mut namespaces = Vec::new();
+    if let Ok(paths) = sorted_xml(&dm.join("namespaces")) {
+        for path in paths {
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let document =
+                Document::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            let root = document.root_element();
+            if root.tag_name().name() != "namespace" {
+                continue;
+            }
+            let (Some(id), Some(name)) = (attr_number(root, "id"), attr(root, "name")) else {
+                continue;
+            };
+            let tags = items(root, "tags", "tag")
+                .into_iter()
+                .filter_map(|tag| {
+                    let description = child(tag, "description")
+                        .and_then(|d| d.text())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned();
+                    Some((
+                        attr_number(tag, "id")?,
+                        attr(tag, "name")?.to_owned(),
+                        description,
+                    ))
+                })
+                .collect();
+            namespaces.push(Namespace {
+                id,
+                name: name.to_owned(),
+                tags,
+            });
+        }
+    }
+    namespaces.sort_by_key(|n| n.id);
 
     Ok(DataModel {
         version,
         clusters,
         device_types,
+        namespaces,
         unmapped_types: BTreeMap::new(),
     })
 }
@@ -323,12 +381,45 @@ fn condition(node: Node<'_, '_>) -> Option<Condition> {
         "andTerm" => Condition::All(terms()),
         "orTerm" => Condition::Any(terms()),
         "xorTerm" => Condition::ExactlyOne(terms()),
+        "greaterOrEqualTerm" if revision_floor(node).is_some() => {
+            // `current ≥ N`: the generated library is the newest revision of what it
+            // describes, so this folds to a constant here rather than reaching the validator
+            // as a comparison it cannot evaluate.
+            let (current, floor) = revision_floor(node).unwrap_or_default();
+            if current >= floor {
+                Condition::Always
+            } else {
+                Condition::Not(Box::new(Condition::Always))
+            }
+        }
         "equalTerm" | "notEqualTerm" | "greaterTerm" | "lessTerm" | "greaterOrEqualTerm"
         | "lessOrEqualTerm" => Condition::Comparison,
         // `<constraint>`, `<access>`, `<quality>` and the rest are not conditions; a
         // conform element can hold them as siblings in some files.
         _ => return None,
     })
+}
+
+/// `<greaterOrEqualTerm><revision value="current"/><revision value="N"/></…>` as
+/// `(current, N)`, where `current` is the revision of the cluster or device type the term sits
+/// in — the highest in its `revisionHistory`.
+fn revision_floor(term: Node<'_, '_>) -> Option<(u64, u64)> {
+    let mut operands = term.children().filter(Node::is_element);
+    let (left, right) = (operands.next()?, operands.next()?);
+    let is_revision = |n: Node<'_, '_>| n.tag_name().name() == "revision";
+    if !is_revision(left) || !is_revision(right) || attr(left, "value") != Some("current") {
+        return None;
+    }
+    let floor = attr(right, "value")?.parse().ok()?;
+    let current = term
+        .ancestors()
+        .find_map(|a| child(a, "revisionHistory"))
+        .and_then(|h| {
+            children(h, "revision")
+                .filter_map(|r| attr_number(r, "revision"))
+                .max()
+        })?;
+    Some((current, floor))
 }
 
 // --- Access and qualities ----------------------------------------------------------------
@@ -788,7 +879,73 @@ fn parse_device_type(root: Node<'_, '_>) -> Option<DeviceType> {
             .unwrap_or_default()
             .to_owned(),
         clusters,
+        conditions: names(root, "conditions", "condition"),
+        sets: items(root, "conditionRequirements", "deviceType")
+            .into_iter()
+            .flat_map(|target| {
+                let id = attr_number(target, "id").and_then(|id| u32::try_from(id).ok());
+                let name = attr(target, "name").unwrap_or_default().to_owned();
+                children(target, "conditionRequirement")
+                    .filter_map(|requirement| {
+                        Some(ConditionRequirement {
+                            device_type: id,
+                            target: name.clone(),
+                            condition: attr(requirement, "name")?.to_owned(),
+                            conform: conform(requirement),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
     })
+}
+
+/// The device type every other extends. It has no id, so the parser keeps only its conditions.
+const BASE_DEVICE_TYPE: &str = "Base Device Type";
+
+/// The `name` attributes of a container's items.
+fn names(node: Node<'_, '_>, container: &str, item: &str) -> Vec<String> {
+    items(node, container, item)
+        .into_iter()
+        .filter_map(|e| attr(e, "name").map(str::to_owned))
+        .collect()
+}
+
+/// Every condition requirement names a device type the model defines and a condition that
+/// device type defines.
+///
+/// A requirement the generator could not resolve would be emitted as a condition nothing
+/// answers — the validator would then quietly demand nothing, which is exactly the failure
+/// the requirement exists to prevent. So it stops generation and names both ends.
+fn check_condition_requirements(
+    device_types: &[DeviceType],
+    base_conditions: &[String],
+) -> Result<(), String> {
+    for device in device_types {
+        for requirement in &device.sets {
+            let defined = match requirement.device_type {
+                Some(id) => device_types
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.conditions.as_slice()),
+                None if requirement.target == BASE_DEVICE_TYPE => Some(base_conditions),
+                None => None,
+            };
+            let Some(defined) = defined else {
+                return Err(format!(
+                    "{}: a condition requirement names device type {:?}, which the model does not define",
+                    device.name, requirement.target
+                ));
+            };
+            if !defined.contains(&requirement.condition) {
+                return Err(format!(
+                    "{}: a condition requirement sets {:?} on {:?}, which does not define it",
+                    device.name, requirement.condition, requirement.target
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 // --- Derived clusters ---------------------------------------------------------------------
@@ -969,5 +1126,70 @@ fn clone_cluster(cluster: &Cluster) -> Cluster {
         attributes: clone_attributes(&cluster.attributes),
         commands: clone_commands(&cluster.commands),
         events: clone_events(&cluster.events),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(
+        id: u32,
+        name: &str,
+        conditions: &[&str],
+        sets: Vec<ConditionRequirement>,
+    ) -> DeviceType {
+        DeviceType {
+            id,
+            name: name.to_owned(),
+            revision: 1,
+            class: "simple".to_owned(),
+            scope: "endpoint".to_owned(),
+            clusters: Vec::new(),
+            conditions: conditions.iter().map(|c| (*c).to_owned()).collect(),
+            sets,
+        }
+    }
+
+    fn sets(device_type: Option<u32>, target: &str, condition: &str) -> ConditionRequirement {
+        ConditionRequirement {
+            device_type,
+            target: target.to_owned(),
+            condition: condition.to_owned(),
+            conform: Conform::default(),
+        }
+    }
+
+    #[test]
+    fn a_condition_requirement_must_name_a_defined_condition() {
+        let root = device(0x16, "Root Node", &["GroupcastListenerCond"], Vec::new());
+        let good = device(
+            0x100,
+            "Light",
+            &[],
+            vec![sets(Some(0x16), "Root Node", "GroupcastListenerCond")],
+        );
+        assert!(check_condition_requirements(&[root, good], &[]).is_ok());
+
+        let root = device(0x16, "Root Node", &["GroupcastListenerCond"], Vec::new());
+        let typo = device(
+            0x100,
+            "Light",
+            &[],
+            vec![sets(Some(0x16), "Root Node", "GroupcastListnerCond")],
+        );
+        let error = check_condition_requirements(&[root, typo], &[]).unwrap_err();
+        assert!(error.contains("GroupcastListnerCond"), "{error}");
+
+        let orphan = device(0x100, "Light", &[], vec![sets(Some(0x99), "Nothing", "X")]);
+        assert!(check_condition_requirements(&[orphan], &[]).is_err());
+
+        let base = device(
+            0x100,
+            "Light",
+            &[],
+            vec![sets(None, BASE_DEVICE_TYPE, "Active")],
+        );
+        assert!(check_condition_requirements(&[base], &["Active".to_owned()]).is_ok());
     }
 }

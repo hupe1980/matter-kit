@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use crate::ident;
 use crate::model::{
     Attribute, Bitmap, Cluster, Command, Condition, Conform, DataModel, Enumeration, Event, Field,
-    Structure, Verdict,
+    Namespace, Structure, Verdict,
 };
 use crate::types::{Resolved, Types};
 
@@ -65,9 +65,60 @@ pub fn emit(model: &DataModel) -> Vec<(String, String)> {
         device_types_file(model, &device_names),
     ));
 
+    if !model.namespaces.is_empty() {
+        files.push((
+            "namespaces.rs".to_owned(),
+            namespaces_file(&model.version, &model.namespaces),
+        ));
+    }
     files.push(("mod.rs".to_owned(), mod_file(model, &cluster_modules)));
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files
+}
+
+// --- namespaces.rs -----------------------------------------------------------------------
+
+fn namespaces_file(version: &str, namespaces: &[Namespace]) -> String {
+    let mut out = header(version, "Semantic tag namespaces.");
+    out.push_str(
+        "//! The semantic tag namespaces of the Standard Namespaces document.\n\
+         //!\n\
+         //! A `SemanticTagStruct` (Core §9.8.1) is a namespace id and a tag id. One module per\n\
+         //! namespace: `ID` is the namespace, and each other constant is a tag in it. They are what\n\
+         //! a composed device uses to tell two components of one type apart.\n\n",
+    );
+    let mut names: Vec<String> = namespaces.iter().map(|n| ident::snake(&n.name)).collect();
+    ident::unique(&mut names);
+    for (module, namespace) in names.iter().zip(namespaces) {
+        let _ = writeln!(
+            out,
+            "/// {} — namespace `{:#04X}`.\npub mod {module} {{\n    /// The namespace id.\n    \
+             pub const ID: u8 = {:#04X};",
+            ident::doc(&namespace.name),
+            namespace.id,
+            namespace.id,
+        );
+        let mut tags: Vec<String> = namespace
+            .tags
+            .iter()
+            .map(|(_, name, _)| ident::screaming(name))
+            .collect();
+        ident::unique(&mut tags);
+        for (constant, (id, name, description)) in tags.iter().zip(&namespace.tags) {
+            let summary = if description.is_empty() {
+                ident::doc(name)
+            } else {
+                ident::doc(description)
+            };
+            let _ = writeln!(
+                out,
+                "    /// {summary}\n    ///\n    /// Tag `{}`, `{id:#04X}`.\n    pub const {constant}: u8 = {id:#04X};",
+                ident::doc(name),
+            );
+        }
+        out.push_str("}\n\n");
+    }
+    out
 }
 
 // --- mod.rs -------------------------------------------------------------------------------
@@ -104,7 +155,14 @@ fn mod_file(model: &DataModel, modules: &[(String, &Cluster)]) -> String {
             );
         }
     }
-    out.push_str("\npub mod device_types;\n\n");
+    out.push_str("\npub mod device_types;\n");
+    if !model.namespaces.is_empty() {
+        out.push_str(
+            "/// The semantic tag namespaces a `TagList` draws from (Standard Namespaces).\n\
+             pub mod namespaces;\n",
+        );
+    }
+    out.push('\n');
 
     out.push_str(
         "/// Every cluster in the library, sorted by id.\n\
@@ -852,7 +910,7 @@ fn device_types_file(model: &DataModel, names: &[String]) -> String {
          //! says whether the endpoint behind it is furnished correctly.\n\n\
          #![allow(unused_imports)]\n\n\
          use crate::dm::conformance::{Clause, Condition, Conform, Conformance};\n\
-         use crate::dm::device::{DeviceType, RequiredCluster};\n\
+         use crate::dm::device::{ConditionRequirement, DeviceType, RequiredCluster};\n\
          use crate::im::ClusterId;\n\n",
     );
 
@@ -892,7 +950,30 @@ fn device_types_file(model: &DataModel, names: &[String]) -> String {
                 requirement_list(&cluster.events),
             );
         }
-        out.push_str("    ],\n};\n\n");
+        out.push_str("    ],\n");
+        let conditions = device
+            .conditions
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "    conditions: &[{conditions}],");
+        out.push_str("    sets: &[");
+        for requirement in &device.sets {
+            let target = requirement
+                .device_type
+                .map_or_else(|| "None".to_owned(), |id| format!("Some({id:#06X})"));
+            let _ = write!(
+                out,
+                "\n        ConditionRequirement {{ device_type: {target}, condition: {:?}, conform: {} }},",
+                requirement.condition,
+                device_conform_expr(&requirement.conform),
+            );
+        }
+        if !device.sets.is_empty() {
+            out.push_str("\n    ");
+        }
+        out.push_str("],\n};\n\n");
         let _ = writeln!(all, "    &{constant},");
         let _ = name;
     }

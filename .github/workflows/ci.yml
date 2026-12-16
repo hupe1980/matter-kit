@@ -328,11 +328,11 @@ jobs:
         run: |
           git clone --depth 1 --filter=blob:none --sparse \
             https://github.com/project-chip/connectedhomeip.git /tmp/chip
-          git -C /tmp/chip sparse-checkout set data_model/1.6
+          git -C /tmp/chip sparse-checkout set data_model/1.6.1
       # Regenerating and diffing is what stops `src/clusters/generated/` drifting from the
       # specification it claims to be. A cluster revision that moved upstream fails here
       # rather than at a certification lab.
-      - run: cargo xtask check --dm /tmp/chip/data_model/1.6
+      - run: cargo xtask check --dm /tmp/chip/data_model/1.6.1
 
   stats:
     name: Stated numbers

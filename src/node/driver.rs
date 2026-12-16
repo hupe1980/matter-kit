@@ -214,17 +214,21 @@ fn join_groups<C, K, G, H, Ac, Gk, Ev, V, U, const F: usize>(
     V: ChangeLog,
     U: Udp,
 {
-    let Some(memberships) = device.memberships else {
-        return;
-    };
     let fabrics = device.credentials.fabrics.borrow();
-    memberships.memberships(&mut |fabric, group, _endpoint| {
-        let Some(fabric_id) = fabrics.find(fabric).map(|f| f.fabric_id) else {
-            return;
-        };
-        let address = crate::group::multicast_address(fabric_id, group).addr;
+    let fabric_id = |fabric| fabrics.find(fabric).map(|f| f.fabric_id);
+    let mut join = |address: [u8; 16]| {
         if !joined.contains(&address) && matter.join_multicast(address, interface).is_ok() {
             let _ = joined.push(address);
         }
-    });
+    };
+    if let Some(memberships) = device.memberships {
+        memberships.memberships(&mut |fabric, group, _endpoint| {
+            if let Some(id) = fabric_id(fabric) {
+                join(crate::group::multicast_address(id, group).addr);
+            }
+        });
+    }
+    if let Some(groupcast) = device.groupcast {
+        groupcast.addresses(&fabric_id, &mut |address| join(address.addr));
+    }
 }

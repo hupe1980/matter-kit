@@ -1,6 +1,6 @@
 +++
 title = "Status"
-description = "What is built in matter-kit and what is not, layer by layer, mapped to the sections of Matter 1.6 that define it."
+description = "What is built in matter-kit and what is not, layer by layer, mapped to the sections of Matter 1.6.1 that define it."
 weight = 15
 +++
 
@@ -84,11 +84,15 @@ firmware image over TCP. Most application clusters' behaviour is what is missing
 | Mode Base, once, for every cluster derived from it | Application Cluster §1.10 | ✅ |
 | Device Energy Management, Energy EVSE, Water Heater Management | Application Cluster §9.2, §9.3, §9.5 | ✅ |
 | Electrical Power and Energy Measurement, Power Topology | Application Cluster §2.12–§2.14 | ✅ |
+| Commodity Tariff with §9.12.9 resolution, Commodity Price, Electrical Grid Conditions | Application Cluster §9.9, §9.12, §9.13 | ✅ |
+| Composed energy devices: locating components by role, Device Type Requirements | Device Library §14.1–§14.5 | ✅ |
+| Semantic tag namespaces, generated | Standard Namespaces | ✅ |
 | Multi-endpoint nodes: routing, `PartsList`, bridges | Core §9.2, §9.12 | ✅ |
 | Bridged Device Basic Information | Core §9.13 | ✅ |
 | TLS Certificate Management, TLS Client Management | Core §14.4, §14.5 | ✅ |
 | Group Key Management | Core §11.2 | ✅ |
-| Groupcast cluster (provisional) | Core §11.27 | ✅ |
+| Groupcast, its test mode and the auxiliary ACL | Core §9.10.6.10, §11.27 | ✅ |
+| Whole-node Device Library check, with device-type conditions | Device Library §1.1, §2.1 | ✅ |
 | Thermostat suggestions | Application Cluster §4.3.7 | ✅ |
 | Generated `ToTlv`/`FromTlv` structures and command payloads | Application Cluster | ✅ |
 | The remaining clusters' behaviour | Application Cluster | 📐 |
@@ -123,10 +127,10 @@ firmware image over TCP. Most application clusters' behaviour is what is missing
 
 ## Verification
 
-A light linked for an nRF52840 occupies **<!-- stats:flash-kib -->90<!-- /stats --> KiB of flash and <!-- stats:ram-kib -->39<!-- /stats --> KiB of RAM**,
+A light linked for an nRF52840 occupies **<!-- stats:flash-kib -->94<!-- /stats --> KiB of flash and <!-- stats:ram-kib -->39<!-- /stats --> KiB of RAM**,
 measured by `./footprint/run.sh`. No radio is in that image.
 
-<!-- stats:test-files -->77<!-- /stats --> test files, <!-- stats:fuzz-targets -->27<!-- /stats --> fuzz targets, builds for `thumbv7em-none-eabihf` and
+<!-- stats:test-files -->81<!-- /stats --> test files, <!-- stats:fuzz-targets -->28<!-- /stats --> fuzz targets, builds for `thumbv7em-none-eabihf` and
 `riscv32imac-unknown-none-elf`, and a full feature powerset — see [Testing](@/docs/testing.md).
 `interop/chip/run.sh` has the CHIP SDK's `chip-tool` commission the `light` example with
 attestation verified; it is the check with somebody else's implementation on the other end.

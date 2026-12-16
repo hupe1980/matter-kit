@@ -12,6 +12,8 @@ pub struct DataModel {
     pub version: String,
     pub clusters: Vec<Cluster>,
     pub device_types: Vec<DeviceType>,
+    /// The semantic tag namespaces of the Standard Namespaces document, sorted by id.
+    pub namespaces: Vec<Namespace>,
     /// Type names no Rust mapping exists for, and how often each appears. A structure using
     /// one is not generated, and `cargo xtask report` prints this so the gap is countable
     /// rather than invisible.
@@ -258,6 +260,24 @@ pub struct DeviceType {
     pub class: String,
     pub scope: String,
     pub clusters: Vec<DeviceCluster>,
+    /// The named conditions this device type defines (`<conditions>`): Root Node's
+    /// `GroupcastListenerCond`, Base Device Type's `Active`.
+    pub conditions: Vec<String>,
+    /// The conditions this device type sets on others (`<conditionRequirements>`): an On/Off
+    /// Light sets the Root Node's `GroupcastListenerCond`.
+    pub sets: Vec<ConditionRequirement>,
+}
+
+/// One `<conditionRequirement>`: where the setting device type is present, a condition on
+/// another device type holds, under a conformance.
+pub struct ConditionRequirement {
+    /// The target's id; `None` for Base Device Type, which has none and which every device
+    /// type extends.
+    pub device_type: Option<u32>,
+    /// The target's name, for messages.
+    pub target: String,
+    pub condition: String,
+    pub conform: Conform,
 }
 
 /// A cluster a device type requires or allows.
@@ -273,4 +293,13 @@ pub struct DeviceCluster {
     pub attributes: Vec<(String, Conform)>,
     pub commands: Vec<(String, Conform)>,
     pub events: Vec<(String, Conform)>,
+}
+
+/// A semantic tag namespace (Standard Namespaces), as `namespaces/` holds it.
+pub struct Namespace {
+    pub id: u64,
+    /// "Power Source", "Electrical Measurement".
+    pub name: String,
+    /// `(tag id, name, description)`, in the XML's order.
+    pub tags: Vec<(u64, String, String)>,
 }

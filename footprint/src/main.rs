@@ -48,6 +48,7 @@ use matter_kit::clusters::basic_information::{Attributes, CapabilityMinima, Prod
 use matter_kit::clusters::descriptor::Descriptor;
 use matter_kit::clusters::general_commissioning::{GeneralCommissioning, RegulatoryLocation};
 use matter_kit::clusters::group_key_management::GroupKeyManagement;
+use matter_kit::clusters::groupcast::{self, Groupcast};
 use matter_kit::clusters::groups::Groups;
 use matter_kit::clusters::identify::{Identify, IdentifyHooks};
 use matter_kit::clusters::on_off::{OnOff, OnOffHooks};
@@ -182,12 +183,18 @@ fn main() -> ! {
     let identify_descriptor =
         Identify::<Lamp>::conforming(&Identify::<Lamp>::WITH_TRIGGER_EFFECT).expect("Identify");
 
+    // Matter 1.6.1: a light's Groups server makes the node a Groupcast listener, so the root
+    // serves Groupcast and Access Control's auxiliary entries.
+    const GROUPCAST: u32 = groupcast::FEATURE_LISTENER;
+    let groupcast_descriptor = Groupcast::<Light, 10, 1>::conforming(GROUPCAST, &Optional::NONE)
+        .expect("the Groupcast set");
     let root_clusters = [
         descriptor::cluster(),
-        access_control::cluster(),
+        access_control::cluster_with_auxiliary(),
         attributes.cluster(),
         general_commissioning::cluster(),
         operational_credentials::cluster(),
+        groupcast_descriptor.descriptor(),
     ];
     let groups_descriptor = Groups::<8>::conforming(
         matter_kit::clusters::groups::feature::GROUP_NAMES,
@@ -225,7 +232,8 @@ fn main() -> ! {
     let groups_server = Groups::<8, _, _>::with(4, true, &identify_server, scene_table);
     let scenes_server = Scenes::new(scene_table, &groups_server, &lamp, true);
     let group_keys = GROUP_KEYS.init(RefCell::new(matter_kit::group::GroupKeys::new()));
-    let group_key_server = GroupKeyManagement::new(group_keys, &());
+    let groupcast_server = Groupcast::<Light, 10, 1>::new(group_keys, GROUPCAST);
+    let group_key_server = GroupKeyManagement::new(group_keys, &groupcast_server).with_groupcast();
     // --- The node's tables, where firmware keeps them ---------------------------------------
     //
     // Every one is a fixed-capacity array sized from `Light`, and together they are what the
@@ -248,7 +256,7 @@ fn main() -> ! {
         >,
     > = StaticCell::new();
     let acl_cell = ACL_CELL.init(RefCell::new(Acl::new()));
-    let access_control = AccessControl::new(acl_cell);
+    let access_control = AccessControl::new(acl_cell).with_auxiliary(&groupcast_server);
     let buffers = BUFFERS.init(Buffers {
         datagram: [0; 1280],
         scratch: [0; 1024],
@@ -304,6 +312,7 @@ fn main() -> ! {
                 &general_commissioning,
                 &opcreds,
                 &group_key_server,
+                &groupcast_server,
             ),
         ),
         At::new(

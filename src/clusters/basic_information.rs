@@ -51,13 +51,8 @@ pub const ID: ClusterId = 0x0028;
 /// The highest revision in §11.1.1's table.
 pub const REVISION: u16 = 6;
 
-/// `SpecificationVersion` (§11.1.5.22) for Matter 1.6.
-///
-/// "The format of this number is segmented as its four component bytes": major, minor, dot,
-/// reserved. So 1.6.0.0 is `0x01_06_00_00` — and §11.1.5.22 is explicit that "Comparison of
-/// SpecificationVersion SHALL always include the total value over 32 bits, without masking
-/// reserved parts", which is why this is one constant and not four.
-pub const SPECIFICATION_VERSION: u32 = 0x0106_0000;
+/// `SpecificationVersion` (§11.1.5.22): [`crate::SPECIFICATION_VERSION`].
+pub use crate::SPECIFICATION_VERSION;
 
 #[doc(inline)]
 pub use crate::DATA_MODEL_REVISION;

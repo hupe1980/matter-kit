@@ -123,6 +123,17 @@ that actually distinguish one device type from another:
   *is* asked to declare an On/Off client, in the endpoint's `ClientList`, because consuming
   On/Off is the only thing that tells a switch apart from the light it controls.
 
+Some rules span endpoints. Since Matter 1.6.1 an On/Off Light on endpoint 1 makes the Root Node
+a Groupcast listener, so endpoint 0 must serve Groupcast, Access Control's `AUX` and Group Key
+Management's `GCAST`. `validate_node` checks the whole node and says which endpoint demanded
+what:
+
+```rust,ignore
+matter_kit::clusters::validate_node(&node, |defect| eprintln!("{defect}"));
+// endpoint 0 (Root Node): Groupcast (0x0065) is required and not served,
+//   because GroupcastListenerCond holds: endpoint 1 claims On/Off Light
+```
+
 ```rust,ignore
 // A switch serves Identify and binds to On/Off. Both halves are part of the claim.
 let endpoint = Endpoint::new(1, &switch_clusters).with_clients(&[0x0003, 0x0006]);
@@ -136,7 +147,7 @@ would then carry the whole library.
 ## Behaviour is written by hand
 
 The tables say what a cluster *is*. Some clusters also define what one *does*, and that half is
-written by hand over the generated types — <!-- stats:cluster-behaviours -->36<!-- /stats -->
+written by hand over the generated types — <!-- stats:cluster-behaviours -->40<!-- /stats -->
 clusters have it, and the ones that drive something a product owns take a hooks trait you
 implement, from On/Off and Level Control to Energy EVSE. On/Off is the smallest:
 
@@ -348,7 +359,7 @@ itself calls optional, because a controller that cannot read the range has no id
 means on a particular lamp.
 
 Level Control is not the last cluster with behaviour — see [Energy](@/docs/energy.md) for the
-five that let a tariff, a solar forecast or a grid signal decide when a car charges.
+clusters that let a tariff, a solar forecast or a grid signal decide when a car charges, and for finding the devices they live on.
 
 ## A bridge
 
@@ -396,12 +407,12 @@ still has one. An endpoint that vanished and came back renumbered would break ev
 `examples/bridge` is the whole assembly, and it checks its own claims: every endpoint is run
 through `validate_endpoint` before it prints anything.
 
-`examples/light` is the whole assembly: two endpoints, a root endpoint carrying the eleven
-clusters a commissioned node owes — Descriptor, Binding, Access Control, Basic Information,
-General Commissioning, General Diagnostics, Administrator Commissioning, Operational Credentials,
-Group Key Management and both Label clusters — and an endpoint 1 that claims `On/Off Light` and
-furnishes it. `tests/device_types.rs` runs `validate_endpoint`
-over the very descriptors the example builds, so the claim cannot outlive the furnishing.
+`examples/light` is the whole assembly: a root endpoint carrying the twelve clusters a
+commissioned 1.6.1 light owes — Descriptor, Binding, Access Control with `AUX`, Basic
+Information, General Commissioning, General Diagnostics, Administrator Commissioning,
+Operational Credentials, Group Key Management with `GCAST`, both Label clusters and Groupcast —
+and an endpoint 1 that claims `On/Off Light` and furnishes it. The example runs `validate_node`
+at start-up, and `tests/device_types.rs` runs it over the same composition.
 
 **Access Control keeps the audit trail.** §9.10.9.1 asks for an
 `AccessControlEntryChanged` for every entry added, changed or removed, carrying the entry's new

@@ -37,6 +37,7 @@ use matter_kit::clusters::basic_information::{Attributes, BasicInformation, Loca
 use matter_kit::clusters::descriptor::{self, Descriptor};
 use matter_kit::clusters::general_commissioning::{self, GeneralCommissioning, RegulatoryLocation};
 use matter_kit::clusters::group_key_management::{self, GroupKeyManagement};
+use matter_kit::clusters::groupcast;
 use matter_kit::clusters::on_off::{self, OnOff, OnOffHooks};
 use matter_kit::clusters::operational_credentials::{
     self as opcreds, DeviceAttestation, NocStatus, OperationalCredentials,
@@ -81,8 +82,8 @@ const PRODUCT: Product<'static> = Product::new(
     0x8000,
     "node-runtime-0001",
 );
-const ROOT: &[DeviceType] = &[DeviceType::new(0x0016, 3)];
-const LIGHT: &[DeviceType] = &[DeviceType::new(0x0100, 3)];
+const ROOT: &[DeviceType] = &[matter_kit::clusters::generated::device_types::ROOT_NODE.entry()];
+const LIGHT: &[DeviceType] = &[matter_kit::clusters::generated::device_types::ON_OFF_LIGHT.entry()];
 const SALT: &[u8] = b"SPAKE2P Key Salt";
 
 fn at(ms: u64) -> Instant {
@@ -164,6 +165,7 @@ macro_rules! fixture {
         let group_keys = RefCell::new(GroupKeys::<DefaultConfig>::new());
         let no_groups = NoGroups;
         let group_keys_cluster = GroupKeyManagement::new(&group_keys, &no_groups);
+        let groupcast_cluster = Listener::new(&group_keys, groupcast::FEATURE_LISTENER);
         let lamp = Lamp::default();
         let lamp_cluster = OnOff::new(&lamp, 0, None);
         lamp_cluster.start(false);
@@ -217,6 +219,7 @@ macro_rules! fixture {
             verifier: &verifier,
             parameters: &parameters,
             memberships: None,
+            groupcast: Some(&groupcast_cluster),
         };
         let mut $rt = Box::new(Rt::new(&SimRng::new(11)).expect("runtime"));
         #[allow(unused_variables)]
@@ -228,9 +231,13 @@ macro_rules! fixture {
             window: &window,
             group_keys: &group_keys,
             events: &events,
+            groupcast: &groupcast_cluster,
         };
     };
 }
+
+/// The fixture's Groupcast cluster: a listener the runtime observes, not one it serves.
+type Listener<'a> = groupcast::Groupcast<'a, DefaultConfig, 10, 2>;
 
 /// The tables a test inspects behind the runtime's back.
 struct Parts<'a> {
@@ -241,6 +248,7 @@ struct Parts<'a> {
     window: &'a RefCell<CommissioningWindow>,
     group_keys: &'a RefCell<GroupKeys<DefaultConfig>>,
     events: &'a RefCell<EventStore<4, 4, 4>>,
+    groupcast: &'a Listener<'a>,
 }
 
 /// The runtime bound to its device, as a test drives it.
@@ -1762,18 +1770,17 @@ where
     dut.rt.next_deadline(device)
 }
 
-/// §8.7.2.3 and §1.3.7.1.2: a groupcast is acted on and never answered — one multicast to twenty
-/// lights that each replied would put twenty responses on the link at once.
-#[test]
-fn a_groupcast_is_acted_on_and_never_answered() {
+const LIGHTS: matter_kit::msg::GroupId = matter_kit::msg::GroupId(0x0001);
+
+/// Fabric 1 with a key for `LIGHTS`, an ACL entry letting the group operate, and a Toggle sent
+/// to the group, encrypted: what arrives on the multicast socket.
+fn group_toggle(parts: &Parts<'_>) -> (FabricIndex, Vec<u8>) {
     use matter_kit::acl::{AuthMode, Entry};
     use matter_kit::group::keys::{EpochKey, GroupKeySecurityPolicy, GroupKeySet};
     use matter_kit::group::wire::Sender;
-    use matter_kit::msg::{ExchangeId, GroupId, ProtocolHeader};
+    use matter_kit::msg::{ExchangeId, ProtocolHeader};
 
-    const LIGHTS: GroupId = GroupId(0x0001);
-    fixture!(device, rt, parts);
-    let f1 = synthetic_fabric(&parts, 1);
+    let f1 = synthetic_fabric(parts, 1);
     let compressed = parts.fabrics.borrow().find(f1).unwrap().compressed;
     let mut epoch_keys = heapless::Vec::new();
     epoch_keys
@@ -1833,15 +1840,146 @@ fn a_groupcast_is_acted_on_and_never_answered() {
             &mut datagram,
         )
         .expect("send");
+    (f1, datagram[..n].to_vec())
+}
 
+const GROUP_SENDER: PeerAddr =
+    PeerAddr::new([0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAA]);
+
+/// §8.7.2.3 and §1.3.7.1.2: a groupcast is acted on and never answered — one multicast to twenty
+/// lights that each replied would put twenty responses on the link at once.
+#[test]
+fn a_groupcast_is_acted_on_and_never_answered() {
+    fixture!(device, rt, parts);
+    let (_, mut datagram) = group_toggle(&parts);
     let mut dut = bind(&mut rt, &device);
-    let from = PeerAddr::new([0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAA]);
-    dut.rx(&mut datagram[..n], from, at(10));
+    dut.rx(&mut datagram, GROUP_SENDER, at(10));
     assert!(
         dut.notices().contains(&Notice::Groupcast(LIGHTS)),
         "acted on"
     );
     assert!(dut.tx().is_none(), "and answered with silence");
+    assert!(
+        parts
+            .events
+            .borrow()
+            .buffer(EventPriority::Info)
+            .records()
+            .iter()
+            .all(|r| r.cluster != groupcast::ID),
+        "no test mode, no test events"
+    );
+}
+
+/// §11.27.7.6: while a fabric tests listening, each concrete path a groupcast invoke expands to
+/// is a `GroupcastTesting` event on that fabric, and a message no key opens is one too.
+#[test]
+fn a_fabric_testing_groupcast_sees_each_path_and_each_failure() {
+    use matter_kit::im::{ClusterHandler, InteractionContext};
+    fixture!(device, rt, parts);
+    let (f1, mut datagram) = group_toggle(&parts);
+    let mut garbled = datagram.clone();
+    let last = garbled.len() - 1;
+    garbled[last] ^= 0xFF;
+
+    let descriptor = Box::leak(Box::new(
+        Listener::conforming(groupcast::FEATURE_LISTENER, &Optional::NONE).unwrap(),
+    ))
+    .descriptor();
+    let clusters: &'static [_] = Box::leak(Box::new([descriptor]));
+    let endpoints: &'static [_] = Box::leak(Box::new([Endpoint::new(0, clusters)]));
+    let node = Node::new(endpoints);
+    let resolved = node
+        .resolve_command(0, groupcast::ID, groupcast::GROUPCAST_TESTING)
+        .unwrap();
+    let mut fields = [0u8; 16];
+    let mut w = TlvWriter::new_in(&mut fields, ContainerKind::Structure);
+    w.start_structure(Tag::Context(1)).unwrap();
+    w.unsigned(Tag::Context(0), 1).unwrap(); // EnableListenerTesting
+    w.end_container().unwrap();
+    let fields = w.finish().unwrap();
+    let mut out = [0u8; 16];
+    parts
+        .groupcast
+        .invoke(
+            &resolved,
+            Some(fields),
+            &InteractionContext::default().with_fabric(f1).at(at(0)),
+            &mut TlvWriter::new(&mut out),
+            Tag::Anonymous,
+        )
+        .unwrap();
+
+    let mut dut = bind(&mut rt, &device);
+    dut.rx(&mut datagram, GROUP_SENDER, at(10));
+    dut.rx(&mut garbled, GROUP_SENDER, at(20));
+    let events = parts.events.borrow();
+    let tested: Vec<_> = events
+        .buffer(EventPriority::Info)
+        .records()
+        .iter()
+        .filter(|r| r.cluster == groupcast::ID && r.event == groupcast::GROUPCAST_TESTING_EVENT)
+        .collect();
+    assert_eq!(
+        tested.len(),
+        2,
+        "the Toggle on endpoint 1, then the garbled copy"
+    );
+    assert!(tested.iter().all(|r| r.fabric_index == Some(f1)));
+}
+
+/// §11.27.7.6: "Testing events SHALL only be reported for the last fabric for which testing was
+/// enabled" — another fabric's groupcast is acted on and not reported.
+#[test]
+fn another_fabrics_groupcast_is_not_reported_to_the_fabric_under_test() {
+    use matter_kit::im::{ClusterHandler, InteractionContext};
+    fixture!(device, rt, parts);
+    let (_, mut datagram) = group_toggle(&parts);
+    let descriptor = Box::leak(Box::new(
+        Listener::conforming(groupcast::FEATURE_LISTENER, &Optional::NONE).unwrap(),
+    ))
+    .descriptor();
+    let clusters: &'static [_] = Box::leak(Box::new([descriptor]));
+    let endpoints: &'static [_] = Box::leak(Box::new([Endpoint::new(0, clusters)]));
+    let resolved = Node::new(endpoints)
+        .resolve_command(0, groupcast::ID, groupcast::GROUPCAST_TESTING)
+        .unwrap();
+    let mut fields = [0u8; 16];
+    let mut w = TlvWriter::new_in(&mut fields, ContainerKind::Structure);
+    w.start_structure(Tag::Context(1)).unwrap();
+    w.unsigned(Tag::Context(0), 1).unwrap();
+    w.end_container().unwrap();
+    let fields = w.finish().unwrap();
+    let mut out = [0u8; 16];
+    parts
+        .groupcast
+        .invoke(
+            &resolved,
+            Some(fields),
+            &InteractionContext::default()
+                .with_fabric(FabricIndex(2))
+                .at(at(0)),
+            &mut TlvWriter::new(&mut out),
+            Tag::Anonymous,
+        )
+        .unwrap();
+
+    let mut dut = bind(&mut rt, &device);
+    dut.rx(&mut datagram, GROUP_SENDER, at(10));
+    assert!(
+        dut.notices().contains(&Notice::Groupcast(LIGHTS)),
+        "acted on"
+    );
+    assert!(
+        parts
+            .events
+            .borrow()
+            .buffer(EventPriority::Info)
+            .records()
+            .iter()
+            .all(|r| r.cluster != groupcast::ID),
+        "fabric 1's traffic is not fabric 2's test"
+    );
 }
 
 /// The runtime's RAM, with the defaults. Almost all of it is datagram buffers — the interaction

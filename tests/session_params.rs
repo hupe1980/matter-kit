@@ -81,9 +81,9 @@ fn every_mandatory_field_is_present_with_its_specification_value() {
         contains(&bytes, &[0x24, 0x05, 13]),
         "tag 5 missing or wrong"
     );
-    // SPECIFICATION_VERSION [6] = 0x01_06_00_00, little-endian on the wire.
+    // SPECIFICATION_VERSION [6] = 0x01_06_01_00, little-endian on the wire.
     assert!(
-        contains(&bytes, &[0x26, 0x06, 0x00, 0x00, 0x06, 0x01]),
+        contains(&bytes, &[0x26, 0x06, 0x00, 0x01, 0x06, 0x01]),
         "tag 6 missing or wrong"
     );
     // MAX_PATHS_PER_INVOKE [7] = 1, §11.1.5.23's floor.

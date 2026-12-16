@@ -636,3 +636,63 @@ fn a_command_with_no_accessing_fabric_is_refused() {
         Err(Status::UnsupportedAccess)
     );
 }
+
+// --- §11.2.4's GCAST ---------------------------------------------------------------------------
+
+#[test]
+fn with_groupcast_no_legacy_group_fits_and_the_third_epoch_is_refused() {
+    let fixture = fixture();
+    let cluster = GroupKeyManagement::new(&fixture.keys, &fixture.table).with_groupcast();
+    let ctx = on(F1);
+    let resolved = fixture
+        .node
+        .resolve(0, gkm::ID, gkm::MAX_GROUPS_PER_FABRIC)
+        .unwrap();
+    let mut buf = [0u8; 8];
+    let mut w = TlvWriter::new(&mut buf);
+    cluster
+        .read(&resolved, &ctx, &mut w, Tag::Anonymous)
+        .unwrap();
+    assert_eq!(
+        TlvReader::new(w.finish().unwrap())
+            .next_element()
+            .unwrap()
+            .unwrap()
+            .value,
+        Value::Unsigned(0),
+        "§11.2.6.3: zero, so no client allocates a legacy group"
+    );
+
+    let invoke = |payload: &[u8]| {
+        let resolved = fixture
+            .node
+            .resolve_command(0, gkm::ID, gkm::KEY_SET_WRITE)
+            .unwrap();
+        let mut buf = [0u8; 64];
+        cluster
+            .invoke(
+                &resolved,
+                Some(payload),
+                &ctx,
+                &mut TlvWriter::new(&mut buf),
+                Tag::Anonymous,
+            )
+            .map_err(|s| s.status)
+    };
+    let three = [
+        (Some(&KEY[..]), Some(1_000)),
+        (Some(&[0x22; 16][..]), Some(2_000)),
+        (Some(&[0x33; 16][..]), Some(3_000)),
+    ];
+    assert_eq!(
+        invoke(&key_set_write(7, 0, &three)),
+        Err(Status::ConstraintError),
+        "§11.2.5.4: EpochKey2 is null unless the set is the IPK"
+    );
+    assert_eq!(invoke(&key_set_write(7, 0, &three[..2])), Ok(None));
+    assert_eq!(
+        fixture.invoke(gkm::KEY_SET_WRITE, &key_set_write(7, 0, &three), &ctx),
+        Ok(Vec::new()),
+        "without GCAST, three epochs are fine"
+    );
+}

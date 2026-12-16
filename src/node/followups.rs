@@ -251,35 +251,69 @@ impl<
         V: ChangeLog,
     {
         let mut lost: Vec<Option<crate::dm::events::RecordError>, 4> = Vec::new();
-        let mut recorded = false;
-        device.access_control.drain_changes(&mut |fabric, encoded| {
-            let Ok(data) = encoded else {
-                let _ = lost.push(None);
-                return;
-            };
-            let event = NewEvent {
-                endpoint: 0,
-                cluster: access_control::ID,
-                event: access_control::ACCESS_CONTROL_ENTRY_CHANGED,
-                priority: EventPriority::Info,
-                timestamp: Timestamp::System(now.as_millis()),
-                // §7.14.4: the event belongs to the fabric whose list changed, so one
-                // administrator cannot read another's audit trail.
-                fabric_index: Some(fabric),
-                data,
-            };
-            match device.events.record(&event) {
-                Ok(_) => recorded = true,
-                Err(e) => {
-                    let _ = lost.push(Some(e));
+        let mut recorded: Vec<crate::im::EventId, 2> = Vec::new();
+        device
+            .access_control
+            .drain_changes(&mut |id, fabric, encoded| {
+                let Ok(data) = encoded else {
+                    let _ = lost.push(None);
+                    return;
+                };
+                let event = NewEvent {
+                    endpoint: 0,
+                    cluster: access_control::ID,
+                    event: id,
+                    priority: EventPriority::Info,
+                    timestamp: Timestamp::System(now.as_millis()),
+                    // §7.14.4: the event belongs to the fabric whose list changed, so one
+                    // administrator cannot read another's audit trail.
+                    fabric_index: Some(fabric),
+                    data,
+                };
+                match device.events.record(&event) {
+                    Ok(_) => {
+                        if !recorded.contains(&id) {
+                            let _ = recorded.push(id);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = lost.push(Some(e));
+                    }
                 }
-            }
-        });
-        if recorded {
+            });
+        for id in recorded {
+            self.im.subscriptions.note_event(0, access_control::ID, id);
+        }
+        // §11.27.8.1: the test mode's events, fabric-sensitive like the audit trail.
+        let mut tested = false;
+        if let Some(groupcast) = device.groupcast {
+            groupcast.take_test_events(&mut |fabric, encoded| {
+                let Ok(data) = encoded else {
+                    let _ = lost.push(None);
+                    return;
+                };
+                let event = NewEvent {
+                    endpoint: 0,
+                    cluster: crate::clusters::groupcast::ID,
+                    event: crate::clusters::groupcast::GROUPCAST_TESTING_EVENT,
+                    priority: EventPriority::Info,
+                    timestamp: Timestamp::System(now.as_millis()),
+                    fabric_index: Some(fabric),
+                    data,
+                };
+                match device.events.record(&event) {
+                    Ok(_) => tested = true,
+                    Err(e) => {
+                        let _ = lost.push(Some(e));
+                    }
+                }
+            });
+        }
+        if tested {
             self.im.subscriptions.note_event(
                 0,
-                access_control::ID,
-                access_control::ACCESS_CONTROL_ENTRY_CHANGED,
+                crate::clusters::groupcast::ID,
+                crate::clusters::groupcast::GROUPCAST_TESTING_EVENT,
             );
         }
         for e in lost {

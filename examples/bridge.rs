@@ -35,7 +35,9 @@ use core::cell::RefCell;
 use matter_kit::clusters::bridged_device_basic_information::{
     self as bdbi, BridgedDevice, BridgedDeviceBasicInformation,
 };
-use matter_kit::clusters::generated::device_types::{AGGREGATOR, BRIDGED_NODE, ON_OFF_LIGHT};
+use matter_kit::clusters::generated::device_types::{
+    AGGREGATOR, BRIDGED_NODE, ON_OFF_LIGHT, ROOT_NODE,
+};
 use matter_kit::clusters::groups::{self, Groups};
 use matter_kit::clusters::identify::{
     EffectIdentifierEnum, EffectVariantEnum, Identify, IdentifyHooks, IdentifyTypeEnum,
@@ -253,11 +255,11 @@ fn main() {
         bridged_set(&identify_d, &groups_d, &on_off_d, &scenes_d, &bdbi_d[1]),
     ];
 
-    const ROOT: &[DeviceType] = &[DeviceType::new(0x0016, 4)];
-    const AGGREGATOR_TYPE: &[DeviceType] = &[DeviceType::new(0x000E, 2)];
+    const ROOT: &[DeviceType] = &[ROOT_NODE.entry()];
+    const AGGREGATOR_TYPE: &[DeviceType] = &[AGGREGATOR.entry()];
     // Two device types on one endpoint, which is the normal case for a bridge: §9.12 says
     // *what it is attached to* (Bridged Node) and §4.1 says *what it does* (On/Off Light).
-    const BRIDGED_LIGHT: &[DeviceType] = &[DeviceType::new(0x0013, 3), DeviceType::new(0x0100, 3)];
+    const BRIDGED_LIGHT: &[DeviceType] = &[BRIDGED_NODE.entry(), ON_OFF_LIGHT.entry()];
     const PARTS: &[u16] = &[2, 3];
 
     let endpoints = [

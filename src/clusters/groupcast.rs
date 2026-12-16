@@ -1,4 +1,4 @@
-//! Groupcast, cluster `0x0065` (Core §11.27). **Provisional.**
+//! Groupcast, cluster `0x0065` (Core §11.27).
 //!
 //! > The Groupcast Cluster defines a unified, simpler, and more scalable mechanism for
 //! > configuring, managing, and using groups in Matter. It is designed to replace the legacy
@@ -29,11 +29,14 @@
 //! light is on. Getting that backwards is `CONSTRAINT_ERROR` on the command rather than a group
 //! that silently never works.
 //!
-//! # What is not here
+//! # Test mode
 //!
-//! `GroupcastTesting` (§11.27.7.6) and its event, which exist so the Test Harness can make a
-//! node emit a groupcast on demand. It is a certification instrument rather than a product
-//! feature, and a device that shipped it would give any administrator a way to make it transmit.
+//! §11.27.7.6's `GroupcastTesting` lets an administrator watch one fabric's groupcast traffic
+//! for up to twenty minutes, each observation becoming a §11.27.8.1 event. The cluster keeps
+//! the mode and queues the events. On a listener, [`node::Runtime`](crate::node::Runtime)
+//! records every invoke it expands and every message it fails to open, through
+//! [`crate::clusters::groupcast::Groupcasting`]. On a sender, the application that sends the
+//! groupcast asks `under_test(TestMode::Sender, now)` and calls `record` itself.
 
 use core::cell::RefCell;
 
@@ -47,7 +50,8 @@ use crate::im::{
     ClusterHandler, ClusterId, CommandId, EndpointId, InteractionContext, Status, StatusIb,
 };
 use crate::msg::{FabricIndex, GroupId};
-use crate::tlv::{Tag, TlvWriter};
+use crate::platform::{Duration, Instant, PeerAddr};
+use crate::tlv::{ContainerKind, Tag, TlvWriter};
 
 use super::Cluster;
 
@@ -56,9 +60,13 @@ pub use spec_gc::attribute::{
     USED_MCAST_ADDR_COUNT,
 };
 pub use spec_gc::command::{
-    CONFIGURE_AUXILIARY_ACL, JOIN_GROUP, LEAVE_GROUP, LEAVE_GROUP_RESPONSE, UPDATE_GROUP_KEY,
+    CONFIGURE_AUXILIARY_ACL, GROUPCAST_TESTING, JOIN_GROUP, LEAVE_GROUP, LEAVE_GROUP_RESPONSE,
+    UPDATE_GROUP_KEY,
 };
-pub use spec_gc::{ID, MulticastAddrPolicyEnum, PICS, REVISION};
+pub use spec_gc::event::GROUPCAST_TESTING as GROUPCAST_TESTING_EVENT;
+pub use spec_gc::{
+    GroupcastTestResultEnum, GroupcastTestingEnum, ID, MulticastAddrPolicyEnum, PICS, REVISION,
+};
 
 /// `LN` (§11.27.4.1) — the node can join groups and receive what is sent to them.
 pub const FEATURE_LISTENER: u32 = 1 << 0;
@@ -76,33 +84,112 @@ pub const MAX_JOIN_ENDPOINTS: usize = 20;
 /// §11.27.6.2: `MaxMembershipCount` has a constraint of "min 10".
 pub const MIN_MEMBERSHIP_COUNT: u16 = 10;
 
-/// Every element of §11.27 this crate serves, for the [`Optional`] a device declares.
-///
-/// The whole cluster is provisional (§2.13), so §7.3 marks *every* element `P` — which
-/// [`dm::spec`](crate::dm::spec) treats as optional, "a decision the product makes rather than
-/// one the conformance makes for it". A node that implements the cluster implements all of it,
-/// so this is that decision written once.
-///
-/// `ConfigureAuxiliaryACL` is in the list unconditionally: its conformance is `P, LN`, so on a
-/// sender-only node it is disallowed and naming it changes nothing. `GroupcastTesting` is not
-/// in it, for the reason the module documentation gives.
-pub const OPTIONAL: Optional<'static> = Optional {
-    attributes: &[
-        MEMBERSHIP,
-        MAX_MEMBERSHIP_COUNT,
-        MAX_MCAST_ADDR_COUNT,
-        USED_MCAST_ADDR_COUNT,
-        FABRIC_UNDER_TEST,
-    ],
-    commands: &[
-        JOIN_GROUP,
-        LEAVE_GROUP,
-        LEAVE_GROUP_RESPONSE,
-        UPDATE_GROUP_KEY,
-        CONFIGURE_AUXILIARY_ACL,
-    ],
-    events: &[],
-};
+/// §11.27.7.6's `DurationSeconds`: "10 to 1200", default 60.
+pub const TEST_DURATION_SECONDS: core::ops::RangeInclusive<u16> = 10..=1200;
+
+/// Which traffic §11.27.7.6's test mode reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestMode {
+    /// `EnableListenerTesting`: invokes received and messages that failed to open.
+    Listener,
+    /// `EnableSenderTesting`: messages this node prepared.
+    Sender,
+}
+
+/// One §11.27.8.1 `GroupcastTesting` event before it is encoded. Every field but the result is
+/// optional in the specification and absent here when the observer cannot know it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TestEvent {
+    /// `SourceIpAddress`, from the datagram.
+    pub source: Option<[u8; 16]>,
+    /// `DestinationIpAddress`, the group address.
+    pub destination: Option<[u8; 16]>,
+    /// `GroupID`.
+    pub group: Option<GroupId>,
+    /// `EndpointID` of the concrete path the invoke expanded to.
+    pub endpoint: Option<EndpointId>,
+    /// `ClusterID` of that path.
+    pub cluster: Option<ClusterId>,
+    /// `ElementID`: the command id.
+    pub element: Option<u32>,
+    /// `AccessAllowed`: whether Access Control let the invoke through.
+    pub access_allowed: Option<bool>,
+    /// `GroupcastTestResult`.
+    pub result: GroupcastTestResultEnum,
+}
+
+impl TestEvent {
+    /// An event with only the result set.
+    #[must_use]
+    pub const fn new(result: GroupcastTestResultEnum) -> Self {
+        Self {
+            source: None,
+            destination: None,
+            group: None,
+            endpoint: None,
+            cluster: None,
+            element: None,
+            access_allowed: None,
+            result,
+        }
+    }
+
+    /// The event's data, as §7.14 stores it: context tag 7, then the fields.
+    pub fn encode<'b>(&self, buf: &'b mut [u8]) -> crate::error::Result<&'b [u8]> {
+        let mut w = TlvWriter::new_in(buf, ContainerKind::Structure);
+        w.start_structure(Tag::Context(7))?;
+        if let Some(a) = &self.source {
+            w.octets(Tag::Context(0), a)?;
+        }
+        if let Some(a) = &self.destination {
+            w.octets(Tag::Context(1), a)?;
+        }
+        if let Some(g) = self.group {
+            w.unsigned(Tag::Context(2), u64::from(g.0))?;
+        }
+        if let Some(e) = self.endpoint {
+            w.unsigned(Tag::Context(3), u64::from(e))?;
+        }
+        if let Some(c) = self.cluster {
+            w.unsigned(Tag::Context(4), u64::from(c))?;
+        }
+        if let Some(e) = self.element {
+            w.unsigned(Tag::Context(5), u64::from(e))?;
+        }
+        if let Some(a) = self.access_allowed {
+            w.bool(Tag::Context(6), a)?;
+        }
+        w.unsigned(Tag::Context(7), u64::from(self.result.value()))?;
+        w.end_container()?;
+        w.finish()
+    }
+}
+
+/// What [`node::Runtime`](crate::node::Runtime) needs from a Groupcast cluster besides serving
+/// it: the addresses to join, and the test mode.
+pub trait Groupcasting {
+    /// Every multicast address a listener membership needs (§11.27.5.1): `FF05::FA` for the
+    /// `IanaAddr` groups, the §2.5.6.2 address for each `PerGroup` one.
+    fn addresses(
+        &self,
+        fabric_id: &dyn Fn(FabricIndex) -> Option<crate::msg::FabricId>,
+        each: &mut dyn FnMut(PeerAddr),
+    );
+    /// The fabric under test, when `mode` is on at `now`.
+    fn under_test(&self, mode: TestMode, now: Instant) -> Option<FabricIndex>;
+    /// Queues one event for the fabric under test. A full queue drops its oldest.
+    fn record(&self, fabric: FabricIndex, event: &TestEvent);
+    /// Every queued event, oldest first, encoded for the event log.
+    fn take_test_events(&self, each: &mut dyn FnMut(FabricIndex, crate::error::Result<&[u8]>));
+}
+
+/// The test mode in force: who asked, what for, until when.
+#[derive(Debug, Clone, Copy)]
+struct Testing {
+    fabric: FabricIndex,
+    mode: TestMode,
+    until: Instant,
+}
 
 /// One group this node belongs to (§11.27.5.4's `MembershipStruct`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,7 +229,11 @@ pub struct Groupcast<
     feature_map: u32,
     max_membership: u16,
     max_addresses: u16,
-    fabric_under_test: core::cell::Cell<FabricIndex>,
+    testing: core::cell::Cell<Option<Testing>>,
+    /// Fabrics whose AuxiliaryACL entries changed, and who changed them (§9.10.9.4).
+    updates: RefCell<heapless::Vec<(FabricIndex, Option<crate::msg::NodeId>), 4>>,
+    /// §11.27.8.1 events waiting for the event log.
+    test_events: RefCell<heapless::Vec<(FabricIndex, TestEvent), 4>>,
 }
 
 impl<'a, C: Config, const M: usize, const E: usize, const K: usize, const G: usize>
@@ -169,7 +260,9 @@ impl<'a, C: Config, const M: usize, const E: usize, const K: usize, const G: usi
                 M as u16
             },
             max_addresses: 1,
-            fabric_under_test: core::cell::Cell::new(FabricIndex(0)),
+            testing: core::cell::Cell::new(None),
+            updates: RefCell::new(heapless::Vec::new()),
+            test_events: RefCell::new(heapless::Vec::new()),
         }
     }
 
@@ -222,10 +315,51 @@ impl<'a, C: Config, const M: usize, const E: usize, const K: usize, const G: usi
     }
 
     /// Forgets every group one fabric joined — what `RemoveFabric` must do.
+    ///
+    /// §9.10.9.4: "Leaving a Fabric SHALL NOT generate this event", so a pending
+    /// AuxiliaryAccessUpdated for the fabric goes with it.
     pub fn remove_fabric(&self, fabric: FabricIndex) {
         self.memberships
             .borrow_mut()
             .retain(|m| m.fabric_index != fabric);
+        self.updates.borrow_mut().retain(|(f, _)| *f != fabric);
+        self.test_events.borrow_mut().retain(|(f, _)| *f != fabric);
+        if self.testing.get().is_some_and(|t| t.fabric == fabric) {
+            self.testing.set(None);
+        }
+    }
+
+    /// §11.27.6.5's `FabricUnderTest` at `now`: zero when testing is off or has run out.
+    #[must_use]
+    pub fn fabric_under_test(&self, now: Instant) -> FabricIndex {
+        self.testing
+            .get()
+            .filter(|t| now < t.until)
+            .map_or(FabricIndex(0), |t| t.fabric)
+    }
+
+    /// A digest of one fabric's auxiliary entries: equal before and after a command exactly
+    /// when the command left them alone (FNV-1a over group ids and endpoints, in table order).
+    fn auxiliary_digest(&self, fabric: FabricIndex) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |value: u16| {
+            for byte in value.to_le_bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for m in self
+            .memberships
+            .borrow()
+            .iter()
+            .filter(|m| m.fabric_index == fabric && m.has_auxiliary_acl)
+        {
+            mix(m.group.0);
+            for endpoint in &m.endpoints {
+                mix(*endpoint);
+            }
+            mix(0xFFFF);
+        }
+        hash
     }
 
     fn count_groups(&self, fabric: FabricIndex) -> usize {
@@ -274,7 +408,9 @@ impl<C: Config, const M: usize, const E: usize, const K: usize, const G: usize> 
                 );
                 full(w.unsigned(tag, (per_group.saturating_add(iana)) as u64))
             }
-            FABRIC_UNDER_TEST => full(w.unsigned(tag, u64::from(self.fabric_under_test.get().0))),
+            FABRIC_UNDER_TEST => {
+                full(w.unsigned(tag, u64::from(self.fabric_under_test(ctx.now).0)))
+            }
             MEMBERSHIP => {
                 let memberships = self.memberships.borrow();
                 full(w.start_array(tag))?;
@@ -291,7 +427,16 @@ impl<C: Config, const M: usize, const E: usize, const K: usize, const G: usize> 
                         }
                         full(w.end_container())?;
                     }
-                    full(w.unsigned(Tag::Context(2), u64::from(entry.key_set)))?;
+                    // §11.2.6.1: Group Key Management's `GroupKeyMap` writes land here, and a
+                    // group the map has lost reads as the placeholder 65535.
+                    let key_set = self
+                        .keys
+                        .borrow()
+                        .map()
+                        .iter()
+                        .find(|(f, g, _)| *f == entry.fabric_index && *g == entry.group)
+                        .map_or(0xFFFF, |(_, _, k)| *k);
+                    full(w.unsigned(Tag::Context(2), u64::from(key_set)))?;
                     if self.is_listener() {
                         full(w.bool(Tag::Context(3), entry.has_auxiliary_acl))?;
                     }
@@ -319,13 +464,25 @@ impl<C: Config, const M: usize, const E: usize, const K: usize, const G: usize> 
             .filter(|f| f.0 != 0)
             .ok_or(StatusIb::from(Status::UnsupportedAccess))?;
         let payload = fields.ok_or(StatusIb::from(Status::InvalidCommand))?;
-        match resolved.command.id {
+        let before = self.auxiliary_digest(fabric);
+        let outcome = match resolved.command.id {
             JOIN_GROUP => self.join(fabric, payload, ctx),
             LEAVE_GROUP => self.leave(fabric, payload, w, tag),
             UPDATE_GROUP_KEY => self.update_key(fabric, payload),
             CONFIGURE_AUXILIARY_ACL => self.configure_auxiliary_acl(fabric, payload),
+            GROUPCAST_TESTING => self.configure_testing(fabric, payload, ctx.now),
             _ => Err(Status::UnsupportedCommand.into()),
+        };
+        if self.auxiliary_digest(fabric) != before {
+            let mut updates = self.updates.borrow_mut();
+            if !updates.iter().any(|(f, _)| *f == fabric) {
+                if updates.is_full() {
+                    let _ = updates.remove(0);
+                }
+                let _ = updates.push((fabric, ctx.peer_node_id));
+            }
         }
+        outcome
     }
 }
 
@@ -595,6 +752,39 @@ impl<C: Config, const M: usize, const E: usize, const K: usize, const G: usize>
         Ok(None)
     }
 
+    /// §11.27.7.6. A new request replaces the old one, whoever sent it: "Testing events SHALL
+    /// only be reported for the last fabric for which testing was enabled."
+    fn configure_testing(
+        &self,
+        fabric: FabricIndex,
+        payload: &[u8],
+        now: Instant,
+    ) -> core::result::Result<Option<CommandId>, StatusIb> {
+        let decoded: spec_gc::GroupcastTestingFields = super::decode_fields(payload)?;
+        let mode = match decoded.test_operation {
+            GroupcastTestingEnum::DisableTesting => {
+                self.testing.set(None);
+                self.test_events.borrow_mut().clear();
+                return Ok(None);
+            }
+            // The enum's `LN` and `SD` conformance: a mode the node cannot be in.
+            GroupcastTestingEnum::EnableListenerTesting if self.is_listener() => TestMode::Listener,
+            GroupcastTestingEnum::EnableSenderTesting if self.is_sender() => TestMode::Sender,
+            _ => return Err(Status::ConstraintError.into()),
+        };
+        let seconds = decoded.duration_seconds.unwrap_or(60);
+        if !TEST_DURATION_SECONDS.contains(&seconds) {
+            return Err(Status::ConstraintError.into());
+        }
+        self.test_events.borrow_mut().retain(|(f, _)| *f == fabric);
+        self.testing.set(Some(Testing {
+            fabric,
+            mode,
+            until: now.saturating_add(Duration::from_secs(u64::from(seconds))),
+        }));
+        Ok(None)
+    }
+
     /// §11.27.7.1 steps 4 and 5, and §11.27.7.4 steps 2 and 3 — the same rule twice.
     ///
     /// A `Key` creates the key set; no `Key` requires one to exist already. Either way the
@@ -684,4 +874,87 @@ impl<C: Config, const M: usize, const E: usize, const K: usize, const G: usize> 
     for Groupcast<'_, C, M, E, K, G>
 {
     const ID: ClusterId = ID;
+}
+
+/// §11.27.10: every membership with `HasAuxiliaryACL` grants its group Operate on its
+/// endpoints, through the Access Control cluster's AuxiliaryACL.
+impl<C: Config, const M: usize, const E: usize, const K: usize, const G: usize>
+    crate::acl::Auxiliary for Groupcast<'_, C, M, E, K, G>
+{
+    fn each(&self, f: &mut dyn FnMut(FabricIndex, GroupId, &[EndpointId])) {
+        for m in self.memberships.borrow().iter() {
+            if m.has_auxiliary_acl && !m.endpoints.is_empty() {
+                f(m.fabric_index, m.group, &m.endpoints);
+            }
+        }
+    }
+
+    fn take_updates(&self, f: &mut dyn FnMut(FabricIndex, Option<crate::msg::NodeId>)) {
+        for (fabric, admin) in core::mem::take(&mut *self.updates.borrow_mut()) {
+            f(fabric, admin);
+        }
+    }
+}
+
+/// §11.2.6.2: with `GCAST`, Group Key Management's `GroupTable` holds "the Group mappings
+/// computed in equivalence to the Groupcast cluster's Membership attribute".
+impl<C: Config, const M: usize, const E: usize, const K: usize, const G: usize>
+    super::group_key_management::GroupTable for Groupcast<'_, C, M, E, K, G>
+{
+    fn memberships(&self, each: &mut dyn FnMut(FabricIndex, GroupId, EndpointId)) {
+        for m in self.memberships.borrow().iter() {
+            for endpoint in &m.endpoints {
+                each(m.fabric_index, m.group, *endpoint);
+            }
+        }
+    }
+}
+
+impl<C: Config, const M: usize, const E: usize, const K: usize, const G: usize> Groupcasting
+    for Groupcast<'_, C, M, E, K, G>
+{
+    fn addresses(
+        &self,
+        fabric_id: &dyn Fn(FabricIndex) -> Option<crate::msg::FabricId>,
+        each: &mut dyn FnMut(PeerAddr),
+    ) {
+        if !self.is_listener() {
+            return;
+        }
+        let memberships = self.memberships.borrow();
+        let listening = memberships.iter().filter(|m| !m.endpoints.is_empty());
+        if listening
+            .clone()
+            .any(|m| m.policy == MulticastAddrPolicyEnum::IanaAddr)
+        {
+            each(crate::group::IANA_MULTICAST);
+        }
+        for m in listening.filter(|m| m.policy == MulticastAddrPolicyEnum::PerGroup) {
+            if let Some(id) = fabric_id(m.fabric_index) {
+                each(crate::group::multicast_address(id, m.group));
+            }
+        }
+    }
+
+    fn under_test(&self, mode: TestMode, now: Instant) -> Option<FabricIndex> {
+        self.testing
+            .get()
+            .filter(|t| t.mode == mode && now < t.until)
+            .map(|t| t.fabric)
+    }
+
+    fn record(&self, fabric: FabricIndex, event: &TestEvent) {
+        let mut events = self.test_events.borrow_mut();
+        if events.is_full() {
+            let _ = events.remove(0);
+        }
+        let _ = events.push((fabric, *event));
+    }
+
+    fn take_test_events(&self, each: &mut dyn FnMut(FabricIndex, crate::error::Result<&[u8]>)) {
+        for (fabric, event) in core::mem::take(&mut *self.test_events.borrow_mut()) {
+            let mut buf = [0u8; 64];
+            each(fabric, event.encode(&mut buf));
+        }
+    }
 }

@@ -8,6 +8,7 @@ use super::{
     SUBSCRIPTION_PATHS,
 };
 use crate::acl::SubjectDescriptor;
+use crate::clusters::groupcast::{GroupcastTestResultEnum, TestEvent, TestMode};
 use crate::config::{Config, MAX_UDP_PAYLOAD};
 use crate::crypto::{KeyStore, SymmetricKey};
 use crate::error::{Error, ErrorCode, Result};
@@ -356,11 +357,42 @@ impl<
             &compressed,
             &mut self.buf.evict,
         );
+        // §11.27.7.6: while a fabric tests listening, what happens to its traffic is an event.
+        let testing = device
+            .groupcast
+            .and_then(|g| Some((g, g.under_test(TestMode::Listener, now)?)));
+        let observe = |event: TestEvent| {
+            if let Some((g, fabric)) = testing {
+                g.record(
+                    fabric,
+                    &TestEvent {
+                        source: Some(from.addr),
+                        ..event
+                    },
+                );
+            }
+        };
         let message = match opened {
             Ok(crate::group::wire::Received::Message(message)) => message,
+            Ok(crate::group::wire::Received::Duplicate(context)) => {
+                if testing.is_some_and(|(_, f)| f == context.fabric_index) {
+                    observe(TestEvent {
+                        group: Some(context.group),
+                        ..TestEvent::new(GroupcastTestResultEnum::MessageReplay)
+                    });
+                    self.audit(device, now);
+                }
+                return;
+            }
             Ok(_) => return,
             Err(e) => {
+                observe(TestEvent::new(match e.code() {
+                    ErrorCode::NoSession => GroupcastTestResultEnum::NoAvailableKey,
+                    ErrorCode::IntegrityCheckFailed => GroupcastTestResultEnum::FailedAuth,
+                    _ => GroupcastTestResultEnum::GeneralError,
+                }));
                 self.notify(Notice::Dropped(e));
+                self.audit(device, now);
                 return;
             }
         };
@@ -393,9 +425,43 @@ impl<
             &mut self.buf.scratch,
             &mut self.buf.payload,
         );
+        let invoked = message.protocol.opcode == opcode::INVOKE_REQUEST;
         match served {
             Ok(_) => self.notify(Notice::Groupcast(group)),
             Err(e) => self.notify(Notice::Refused(e)),
+        }
+        // The suppressed InvokeResponse is still in the buffer: one entry per concrete path.
+        if invoked && testing.is_some_and(|(_, f)| f == message.context.fabric_index) {
+            let payload = &self.buf.payload;
+            let mut reader = crate::tlv::TlvReader::new(payload);
+            let paths = reader
+                .next_element()
+                .and_then(|e| e.ok_or(Error::new(ErrorCode::TlvTruncated)))
+                .and_then(|e| reader.skip_value(&e))
+                .and_then(|()| {
+                    let len = reader.position();
+                    let message = payload
+                        .get(..len)
+                        .ok_or(Error::new(ErrorCode::TlvTruncated))?;
+                    crate::im::InvokeResponseMessage::decode(message)?.responses()
+                });
+            for response in paths.into_iter().flatten().flatten() {
+                let (path, allowed) = match response {
+                    crate::im::InvokeResponse::Command(data) => (data.path, true),
+                    crate::im::InvokeResponse::Status(status) => (
+                        status.path,
+                        status.status.status != Status::UnsupportedAccess,
+                    ),
+                };
+                observe(TestEvent {
+                    group: Some(group),
+                    endpoint: path.endpoint,
+                    cluster: path.cluster,
+                    element: path.command,
+                    access_allowed: Some(allowed),
+                    ..TestEvent::new(GroupcastTestResultEnum::Success)
+                });
+            }
         }
         let deferred = self.follow_up(device, crate::msg::SessionId(0), now);
         self.apply(deferred);

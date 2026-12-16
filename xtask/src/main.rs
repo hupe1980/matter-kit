@@ -18,7 +18,7 @@
 //! own internal purposes" and explicitly does not authorise republication — the same footing
 //! as the specification PDFs, which `.gitignore` already keeps out. Fetch them with
 //! clone `project-chip/connectedhomeip` and point `--dm` at its
-//! `data_model/1.6`.
+//! `data_model/1.6.1`.
 //!
 //! What *is* committed is this tool's output, under `src/clusters/generated/`. Identifiers,
 //! enumeration values and conformance rules are the functional interface every Matter
@@ -26,9 +26,9 @@
 //! `cargo build` cannot depend on a download, and docs.rs must show real types.
 //!
 //! ```text
-//! cargo xtask clusters --dm data_model/1.6    # XML → src/clusters/generated/
-//! cargo xtask check    --dm data_model/1.6    # regenerate and fail on any diff (the CI gate)
-//! cargo xtask report   --dm data_model/1.6    # what was generated, and what could not be
+//! cargo xtask clusters --dm data_model/1.6.1   # XML → src/clusters/generated/
+//! cargo xtask check    --dm data_model/1.6.1   # regenerate and fail on any diff (the CI gate)
+//! cargo xtask report   --dm data_model/1.6.1   # what was generated, and what could not be
 //! ```
 //!
 //! # Why this is an xtask and not a binary of the library
@@ -109,20 +109,20 @@ usage:
   cargo xtask cite     [--spec <dir>] [--strict]    every § citation and quotation
 
   --dm   the CSA data model directory, holding clusters/ and device_types/
-         (default: data_model/1.6)
+         (default: data_model/1.6.1)
   --out  where to write (default: src/clusters/generated)
 
 The XML is not in this repository; it carries the CSA's own copyright notice and is not
-redistributable. Clone project-chip/connectedhomeip and point --dm at data_model/1.6:
+redistributable. Clone project-chip/connectedhomeip and point --dm at data_model/1.6.1:
 
   git clone --filter=blob:none --sparse https://github.com/project-chip/connectedhomeip
-  git -C connectedhomeip sparse-checkout set data_model/1.6
-  cargo xtask clusters --dm connectedhomeip/data_model/1.6";
+  git -C connectedhomeip sparse-checkout set data_model/1.6.1
+  cargo xtask clusters --dm connectedhomeip/data_model/1.6.1";
 
 fn parse_args() -> Result<Command, String> {
     let mut args = std::env::args().skip(1);
     let verb = args.next().ok_or("no subcommand")?;
-    let mut dm = PathBuf::from("data_model/1.6");
+    let mut dm = PathBuf::from("data_model/1.6.1");
     let mut out = PathBuf::from("src/clusters/generated");
     let mut spec = PathBuf::from("concepts/references/1.6");
     let mut strict = false;
@@ -327,7 +327,7 @@ fn load(dm: &Path) -> Result<model::DataModel, String> {
         return Err(format!(
             "{} has no clusters/ directory.\n\nThe CSA data model is not vendored here — it \
              carries the CSA's own copyright notice and is not redistributable. Clone \
-             project-chip/connectedhomeip and pass --dm <checkout>/data_model/1.6.",
+             project-chip/connectedhomeip and pass --dm <checkout>/data_model/1.6.1.",
             dm.display()
         ));
     }

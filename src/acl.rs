@@ -744,7 +744,29 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> Acl<C, N, S, T> 
         endpoint: EndpointId,
         cluster: ClusterId,
     ) -> Granted {
+        self.granted_with(node, subject, endpoint, cluster, &())
+    }
+
+    /// [`granted`](Self::granted) over "the logical set of all entries from the ACL and
+    /// AuxiliaryACL (if present) attributes" (§6.6.6.2): `auxiliary` supplies the second.
+    #[must_use]
+    pub fn granted_with(
+        &self,
+        node: &Node<'_>,
+        subject: &SubjectDescriptor,
+        endpoint: EndpointId,
+        cluster: ClusterId,
+        auxiliary: &dyn Auxiliary,
+    ) -> Granted {
         let mut granted = Granted::NONE;
+        // `acl_feature_map & Auxiliary`: read off the node's own Access Control cluster, so
+        // the carve-out and the feature a controller reads cannot disagree.
+        let auxiliary_feature = node
+            .endpoint(0)
+            .and_then(|root| root.cluster(crate::clusters::access_control::ID))
+            .is_some_and(|acl| {
+                acl.feature_map & crate::clusters::access_control::FEATURE_AUXILIARY != 0
+            });
 
         // "PASE commissioning channel implicitly grants administer privilege to commissioner".
         // It is deliberately not an entry: it exists only while this session does.
@@ -782,7 +804,8 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> Acl<C, N, S, T> 
             if entry.targets.is_empty() {
                 // The Auxiliary feature's carve-out: a group may not reach endpoint 0, whose
                 // clusters administer the node itself.
-                if matches!(entry.auth_mode, AuthMode::Group) && C::ACL_AUXILIARY && endpoint == 0 {
+                if matches!(entry.auth_mode, AuthMode::Group) && auxiliary_feature && endpoint == 0
+                {
                     continue;
                 }
             } else {
@@ -800,6 +823,23 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> Acl<C, N, S, T> 
             // feature and is not served here, so there are no extensions to invalidate an
             // entry and the clause is vacuously true — not skipped.
             granted.add(entry.privilege);
+        }
+
+        // AuxiliaryACL entries (§11.27.10): Operate, AuthMode Group, the membership's group
+        // as subject and its endpoints as targets, on its fabric. Never a wildcard, so the
+        // endpoint-0 carve-out above has nothing to apply to.
+        if subject.auth_mode == Some(AuthMode::Group)
+            && subject.fabric_index.0 != 0
+            && !granted.has(Privilege::Operate)
+        {
+            auxiliary.each(&mut |fabric, group, endpoints| {
+                if fabric == subject.fabric_index
+                    && endpoints.contains(&endpoint)
+                    && subject.subjects.iter().any(|s| s.0 == u64::from(group.0))
+                {
+                    granted.add(Privilege::Operate);
+                }
+            });
         }
 
         // "Should never grant Administer privilege to a Group." An entry that could do so is
@@ -827,12 +867,53 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> Acl<C, N, S, T> 
         cluster: ClusterId,
         required: Privilege,
     ) -> crate::im::Outcome {
-        if self.granted(node, subject, endpoint, cluster).has(required) {
+        self.allows_with(node, subject, endpoint, cluster, required, &())
+    }
+
+    /// [`allows`](Self::allows), with the AuxiliaryACL entries `auxiliary` supplies.
+    #[must_use]
+    pub fn allows_with(
+        &self,
+        node: &Node<'_>,
+        subject: &SubjectDescriptor,
+        endpoint: EndpointId,
+        cluster: ClusterId,
+        required: Privilege,
+        auxiliary: &dyn Auxiliary,
+    ) -> crate::im::Outcome {
+        if self
+            .granted_with(node, subject, endpoint, cluster, auxiliary)
+            .has(required)
+        {
             crate::im::Outcome::Granted
         } else {
             crate::im::Outcome::Denied
         }
     }
+}
+
+/// Access a node grants through another feature's state rather than the `ACL` attribute —
+/// the `AuxiliaryACL` attribute (§9.10.6.10) of the Access Control cluster's `AUX` feature.
+///
+/// [`Groupcast`](crate::clusters::groupcast::Groupcast) implements it from its memberships
+/// (§11.27.10). The entries are derived on every call, never stored: a copy could outlive the
+/// membership it came from and keep granting access nobody can see or revoke.
+pub trait Auxiliary {
+    /// Calls `f` with each membership that generates entries: its fabric, its group, and the
+    /// endpoints the group may operate.
+    fn each(&self, f: &mut dyn FnMut(FabricIndex, crate::msg::GroupId, &[EndpointId]));
+
+    /// Takes the fabrics whose entries changed since the last call, each once, with the
+    /// administrator that changed them — §9.10.9.4's `AuxiliaryAccessUpdated`, "generated only
+    /// once per batch of changes".
+    fn take_updates(&self, f: &mut dyn FnMut(FabricIndex, Option<NodeId>)) {
+        let _ = f;
+    }
+}
+
+/// No auxiliary entries.
+impl Auxiliary for () {
+    fn each(&self, _f: &mut dyn FnMut(FabricIndex, crate::msg::GroupId, &[EndpointId])) {}
 }
 
 /// An [`Acl`] as the [`AccessControl`](crate::im::AccessControl) one interaction sees.
@@ -860,11 +941,22 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> Acl<C, N, S, T> 
 /// A path that is not concrete is denied. Every call the server makes passes a concrete one —
 /// a wildcard is expanded before it is checked — so this is unreachable in practice, and it
 /// fails closed rather than guessing which endpoint a caller meant.
-#[derive(Debug)]
 pub struct AclAccess<'a, C: Config, const N: usize, const S: usize, const T: usize> {
     acl: &'a core::cell::RefCell<Acl<C, N, S, T>>,
     node: Node<'a>,
     subject: &'a SubjectDescriptor,
+    auxiliary: &'a dyn Auxiliary,
+}
+
+impl<C: Config, const N: usize, const S: usize, const T: usize> core::fmt::Debug
+    for AclAccess<'_, C, N, S, T>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AclAccess")
+            .field("node", &self.node)
+            .field("subject", self.subject)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a, C: Config, const N: usize, const S: usize, const T: usize> AclAccess<'a, C, N, S, T> {
@@ -875,7 +967,19 @@ impl<'a, C: Config, const N: usize, const S: usize, const T: usize> AclAccess<'a
         node: Node<'a>,
         subject: &'a SubjectDescriptor,
     ) -> Self {
-        Self { acl, node, subject }
+        Self {
+            acl,
+            node,
+            subject,
+            auxiliary: &(),
+        }
+    }
+
+    /// Applies `auxiliary`'s AuxiliaryACL entries as well — a node serving Groupcast passes it.
+    #[must_use]
+    pub const fn with_auxiliary(mut self, auxiliary: &'a dyn Auxiliary) -> Self {
+        self.auxiliary = auxiliary;
+        self
     }
 }
 
@@ -886,9 +990,14 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> crate::im::Acces
         let (Some(endpoint), Some(cluster)) = (path.endpoint, path.cluster) else {
             return crate::im::Outcome::Denied;
         };
-        self.acl
-            .borrow()
-            .allows(&self.node, self.subject, endpoint, cluster, required)
+        self.acl.borrow().allows_with(
+            &self.node,
+            self.subject,
+            endpoint,
+            cluster,
+            required,
+            self.auxiliary,
+        )
     }
 }
 

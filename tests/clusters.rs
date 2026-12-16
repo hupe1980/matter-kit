@@ -102,13 +102,13 @@ fn basic_information_attribute_and_event_ids_match_section_11_1() {
 }
 
 #[test]
-fn specification_version_is_matter_1_6() {
+fn specification_version_is_matter_1_6_1() {
     // §11.1.5.22: "The format of this number is segmented as its four component bytes" —
     // major, minor, dot, reserved. The section's own worked example is 0x01040200 for 1.4.2.0
     // and it names 0x01030000 for 1.3.
-    assert_eq!(basic_information::SPECIFICATION_VERSION, 0x0106_0000);
+    assert_eq!(basic_information::SPECIFICATION_VERSION, 0x0106_0100);
     let bytes = basic_information::SPECIFICATION_VERSION.to_be_bytes();
-    assert_eq!(bytes, [1, 6, 0, 0]);
+    assert_eq!(bytes, [1, 6, 1, 0]);
 }
 
 #[test]
@@ -312,7 +312,8 @@ fn decode_u64_array(bytes: &[u8]) -> Vec<u64> {
 
 // --- Descriptor ------------------------------------------------------------------------------
 
-const DEVICE_TYPES: &[DeviceType] = &[DeviceType::new(0x0016, 3)];
+const DEVICE_TYPES: &[DeviceType] =
+    &[matter_kit::clusters::generated::device_types::ROOT_NODE.entry()];
 
 #[test]
 fn server_list_is_read_out_of_the_node_not_stored() {
@@ -353,7 +354,10 @@ fn device_type_list_carries_the_struct_of_section_9_5_5_1() {
     assert_eq!(device_type.unsigned().unwrap(), 0x0016);
     let revision = reader.next_element().unwrap().unwrap();
     assert_eq!(revision.tag, Tag::Context(1));
-    assert_eq!(revision.unsigned().unwrap(), 3);
+    assert_eq!(
+        revision.unsigned().unwrap(),
+        u64::from(matter_kit::clusters::generated::device_types::ROOT_NODE.revision)
+    );
 }
 
 #[test]
@@ -437,7 +441,7 @@ fn basic_information_serves_its_product_record() {
     assert_eq!(decode_utf8(&read(basic_information::SERIAL_NUMBER)), "SN-1");
     assert_eq!(
         decode_u64(&read(basic_information::SPECIFICATION_VERSION_ID)),
-        0x0106_0000
+        0x0106_0100
     );
     assert_eq!(
         decode_u64(&read(basic_information::MAX_PATHS_PER_INVOKE)),

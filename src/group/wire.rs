@@ -197,6 +197,10 @@ pub fn receive<
 
     // §4.17.3.6: every installed key whose session id matches, in turn.
     let candidates = keys.receiving_keys::<8>(compressed, head.session_id.0);
+    if candidates.is_empty() {
+        // No key to try: §11.27.7.6 tells this apart from a key that failed.
+        bail!(NoSession)
+    }
     let mut authenticated = None;
     for candidate in &candidates {
         let Ok(session_keys) = SessionKeys::from_encryption_key(candidate.key.clone()) else {

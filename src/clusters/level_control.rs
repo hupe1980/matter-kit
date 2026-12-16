@@ -287,13 +287,6 @@ impl<'a, H: LevelControlHooks, O: OnOffState> LevelControl<'a, H, O> {
         events: &[],
     };
 
-    /// Just the two range attributes, which a lighting device type requires.
-    pub const WITH_RANGE: Optional<'static> = Optional {
-        attributes: &[MIN_LEVEL, MAX_LEVEL],
-        commands: &[],
-        events: &[],
-    };
-
     /// §1.6.6.15's start-up behaviour.
     ///
     /// | `StartUpCurrentLevel` | what `CurrentLevel` becomes |

@@ -31,18 +31,18 @@ module anybody could point at. It is the one chapter whose coverage this index c
 | Chapter | Sections named | Modules |
 |---|---:|---|
 | 1 | 94 | `clusters::group_key_management`, `clusters::groupcast`, `clusters::groups`, `clusters::identify`, `clusters::level_control`, `clusters::mode`, and 8 more |
-| 2 | 31 | `acl`, `ca`, `clusters`, `clusters::basic_information`, `clusters::electrical_measurement`, `clusters::general_commissioning`, and 18 more |
+| 2 | 32 | `acl`, `ca`, `clusters::basic_information`, `clusters::electrical_measurement`, `clusters::general_commissioning`, `clusters::group_key_management`, and 18 more |
 | 3 | 16 | `attestation::nocsr`, `cert`, `cert::der`, `clusters::administrator_commissioning`, `commissioning::window`, `crypto`, and 8 more |
 | 4 | 166 | `bdx::transfer`, `bytes`, `clusters::group_key_management`, `clusters::groupcast`, `clusters::icd_management`, `clusters::network_commissioning`, and 48 more |
 | 5 | 28 | `bytes`, `clusters::administrator_commissioning`, `clusters::commissioner_control`, `clusters::general_commissioning`, `commissioning`, `commissioning::admission`, and 14 more |
-| 6 | 61 | `acl`, `attestation`, `attestation::chain`, `attestation::factory`, `attestation::nocsr`, `ca`, and 29 more |
+| 6 | 61 | `acl`, `attestation`, `attestation::chain`, `attestation::factory`, `attestation::nocsr`, `ca`, and 28 more |
 | 7 | 46 | `acl`, `clusters::access_control`, `clusters::basic_information`, `clusters::binding`, `clusters::bridged_device_basic_information`, `clusters::commissioner_control`, and 44 more |
 | 8 | 38 | `acl`, `clusters`, `clusters::administrator_commissioning`, `clusters::basic_information`, `clusters::general_commissioning`, `clusters::icd_management`, and 28 more |
-| 9 | 165 | `acl`, `clusters`, `clusters::access_control`, `clusters::binding`, `clusters::bridged_device_basic_information`, `clusters::descriptor`, and 17 more |
+| 9 | 191 | `acl`, `clusters`, `clusters::access_control`, `clusters::binding`, `clusters::bridged_device_basic_information`, `clusters::commodity_price`, and 24 more |
 | 10 | 44 | `acl`, `clusters`, `clusters::access_control`, `clusters::administrator_commissioning`, `clusters::basic_information`, `clusters::binding`, and 23 more |
-| 11 | 413 | `acl`, `attestation`, `attestation::nocsr`, `bdx::message`, `bdx::transfer`, `ca`, and 50 more |
+| 11 | 415 | `acl`, `attestation`, `attestation::nocsr`, `bdx::message`, `bdx::transfer`, `ca`, and 51 more |
 | 12 | 7 | `clusters::joint_fabric_administrator`, `clusters::joint_fabric_datastore`, `jf`, `msg::ids` |
-| 14 | 34 | `clusters::tls`, `clusters::tls::certificate_management`, `clusters::tls::client_management` |
+| 14 | 43 | `clusters::tls`, `clusters::tls::certificate_management`, `clusters::tls::client_management`, `energy`, `energy::compositions` |
 
 ## Every section, and where it is named
 
@@ -170,9 +170,10 @@ module anybody could point at. It is the one chapter whose coverage this index c
 | §2.11.2.1 | `clusters::basic_information`, `config` |
 | §2.11.2.2 | `clusters::basic_information`, `config`, `im::persist`, `im::subscription` |
 | §2.12 | `clusters::electrical_measurement` |
+| §2.12.2 | `clusters::group_key_management` |
 | §2.12.6.1 | `clusters::electrical_measurement` |
 | §2.12.6.6 | `clusters::electrical_measurement` |
-| §2.13 | `clusters`, `clusters::electrical_measurement`, `clusters::groupcast`, `clusters::thread_network_diagnostics`, `dm::conformance`, `dm::spec` |
+| §2.13 | `clusters::electrical_measurement`, `clusters::thread_network_diagnostics`, `dm::conformance`, `dm::spec` |
 | §2.13.2 | `im::path` |
 | §2.13.5.1 | `clusters::electrical_measurement` |
 | §2.13.5.2 | `clusters::electrical_measurement` |
@@ -469,7 +470,7 @@ module anybody could point at. It is the one chapter whose coverage this index c
 | §6.6.4 | `acl` |
 | §6.6.6 | `acl`, `clusters::access_control` |
 | §6.6.6.1.3 | `acl`, `im::server` |
-| §6.6.6.2 | `acl`, `clusters::descriptor`, `clusters::icd_management`, `config`, `dm::access`, `dm::meta`, `dm::node`, `im::server` |
+| §6.6.6.2 | `acl`, `clusters::descriptor`, `clusters::icd_management`, `dm::access`, `dm::meta`, `dm::node`, `im::server` |
 | §6.6.6.3 | `acl`, `cert::chain`, `clusters::access_control`, `clusters::general_commissioning`, `im::server`, `im::subscription`, `node::serve`, `session` |
 
 ### Chapter 7
@@ -478,7 +479,7 @@ module anybody could point at. It is the one chapter whose coverage this index c
 |---|---|
 | §7.1.1 | `lib`, `sc` |
 | §7.2 | `dm::node` |
-| §7.3 | `clusters::general_commissioning`, `clusters::groupcast`, `dm`, `dm::conformance`, `dm::spec` |
+| §7.3 | `clusters::general_commissioning`, `dm`, `dm::conformance`, `dm::spec` |
 | §7.5 | `fabric`, `im::path`, `msg::ids` |
 | §7.5.3 | `dm::access` |
 | §7.6 | `clusters::descriptor`, `dm`, `dm::access`, `dm::meta`, `dm::spec`, `im` |
@@ -500,7 +501,7 @@ module anybody could point at. It is the one chapter whose coverage this index c
 | §7.13.3 | `clusters::basic_information`, `clusters::descriptor`, `dm::global` |
 | §7.13.4 | `dm::device`, `dm::global`, `dm::meta` |
 | §7.13.5 | `dm::global`, `dm::meta`, `dm::spec` |
-| §7.14 | `clusters::access_control`, `clusters::bridged_device_basic_information`, `clusters::commissioner_control`, `clusters::device_energy_management`, `clusters::energy_evse`, `clusters::ota_requestor`, `clusters::water_heater_management`, `dm`, `dm::events`, `dm::meta`, `im::server`, `node` |
+| §7.14 | `clusters::access_control`, `clusters::bridged_device_basic_information`, `clusters::commissioner_control`, `clusters::device_energy_management`, `clusters::energy_evse`, `clusters::groupcast`, `clusters::ota_requestor`, `clusters::water_heater_management`, `dm`, `dm::events`, `dm::meta`, `im::server`, `node` |
 | §7.14.1 | `dm::events` |
 | §7.14.1.1 | `dm::events`, `im::ib`, `im::persist`, `im::server` |
 | §7.14.1.2 | `dm::events`, `im::ib` |
@@ -570,7 +571,7 @@ module anybody could point at. It is the one chapter whose coverage this index c
 
 | Section | Named in |
 |---|---|
-| §9.2 | `clusters`, `clusters::descriptor`, `clusters::device_energy_management`, `commissioning::commissioner`, `dm::device`, `dm::node` |
+| §9.2 | `clusters`, `clusters::descriptor`, `clusters::device_energy_management`, `commissioning::commissioner`, `dm::device`, `dm::node`, `energy` |
 | §9.2.3 | `clusters::descriptor` |
 | §9.2.4 | `clusters::device_energy_management` |
 | §9.2.5 | `clusters::device_energy_management`, `clusters::electrical_measurement` |
@@ -648,14 +649,14 @@ module anybody could point at. It is the one chapter whose coverage this index c
 | §9.5.3 | `clusters::descriptor` |
 | §9.5.4 | `clusters::descriptor` |
 | §9.5.5 | `clusters::water_heater_management`, `dm::device` |
-| §9.5.5.1 | `dm::meta` |
+| §9.5.5.1 | `dm::device`, `dm::meta` |
 | §9.5.6 | `clusters::descriptor` |
-| §9.5.6.1 | `acl`, `clusters::descriptor`, `dm::node` |
-| §9.5.6.2 | `clusters::descriptor` |
-| §9.5.6.3 | `clusters::descriptor`, `clusters::water_heater_management`, `dm::device`, `dm::node` |
+| §9.5.6.1 | `acl`, `clusters::descriptor`, `dm::node`, `energy` |
+| §9.5.6.2 | `clusters::descriptor`, `energy` |
+| §9.5.6.3 | `clusters::descriptor`, `clusters::water_heater_management`, `dm::device`, `dm::node`, `energy` |
 | §9.5.6.3.6 | `clusters::water_heater_management` |
-| §9.5.6.4 | `clusters::descriptor` |
-| §9.5.6.5 | `clusters::descriptor` |
+| §9.5.6.4 | `clusters::descriptor`, `energy` |
+| §9.5.6.5 | `clusters::descriptor`, `energy` |
 | §9.5.6.6 | `clusters::descriptor` |
 | §9.5.7.1 | `clusters::water_heater_management` |
 | §9.5.7.2 | `clusters::water_heater_management` |
@@ -678,17 +679,24 @@ module anybody could point at. It is the one chapter whose coverage this index c
 | §9.7.4.1 | `clusters::label` |
 | §9.7.5.1 | `clusters::label` |
 | §9.8 | `clusters::label` |
-| §9.8.1 | `clusters::descriptor`, `clusters::label` |
+| §9.8.1 | `clusters::descriptor`, `clusters::label`, `energy`, `energy::compositions` |
 | §9.8.3 | `clusters::label` |
 | §9.8.5 | `clusters::label` |
-| §9.9 | `clusters::label` |
+| §9.9 | `clusters::commodity_price`, `clusters::label`, `clusters::schedule` |
 | §9.9.1 | `clusters::label` |
 | §9.9.3 | `clusters::label` |
 | §9.9.5 | `clusters::label` |
+| §9.9.5.2 | `clusters::commodity_price` |
+| §9.9.5.3 | `clusters::commodity_price` |
+| §9.9.6 | `clusters::schedule` |
+| §9.9.6.2 | `clusters::commodity_price` |
+| §9.9.6.3 | `clusters::commodity_price` |
+| §9.9.6.4 | `clusters::commodity_price`, `clusters::schedule` |
+| §9.9.7 | `clusters::commodity_price` |
 | §9.10 | `clusters::access_control`, `im::server` |
 | §9.10.1 | `clusters::access_control` |
 | §9.10.3 | `clusters::access_control` |
-| §9.10.4.3 | `config` |
+| §9.10.4.3 | `clusters::access_control` |
 | §9.10.5.1 | `clusters::access_control` |
 | §9.10.5.2 | `acl`, `clusters::access_control`, `dm::access` |
 | §9.10.5.3 | `clusters::access_control` |
@@ -697,19 +705,38 @@ module anybody could point at. It is the one chapter whose coverage this index c
 | §9.10.5.7 | `acl`, `clusters::access_control` |
 | §9.10.6 | `acl`, `clusters::access_control` |
 | §9.10.6.1 | `acl` |
+| §9.10.6.3 | `clusters::access_control` |
 | §9.10.6.5 | `acl`, `clusters::access_control`, `config` |
 | §9.10.6.6 | `acl`, `clusters::access_control`, `config` |
 | §9.10.6.7 | `acl`, `clusters::access_control`, `config` |
+| §9.10.6.10 | `acl`, `clusters::access_control` |
 | §9.10.9 | `clusters::access_control` |
 | §9.10.9.1 | `clusters::access_control`, `node`, `node::followups`, `node::serve` |
-| §9.13 | `clusters::bridged_device_basic_information` |
+| §9.10.9.4 | `acl`, `clusters::access_control`, `clusters::groupcast`, `node` |
+| §9.12 | `clusters::commodity_tariff` |
+| §9.12.5.6.1 | `clusters::commodity_tariff` |
+| §9.12.5.9.2 | `clusters::commodity_tariff` |
+| §9.12.5.10.3 | `clusters::commodity_tariff` |
+| §9.12.5.10.4 | `clusters::commodity_tariff` |
+| §9.12.5.11.3 | `clusters::commodity_tariff` |
+| §9.12.5.12.3.1 | `clusters::commodity_tariff` |
+| §9.12.5.17.2 | `clusters::commodity_tariff` |
+| §9.12.6 | `clusters::commodity_tariff` |
+| §9.12.6.6 | `clusters::commodity_tariff` |
+| §9.12.6.12 | `clusters::commodity_tariff` |
+| §9.12.6.13 | `clusters::commodity_tariff` |
+| §9.12.9 | `clusters::commodity_tariff` |
+| §9.13 | `clusters::bridged_device_basic_information`, `clusters::electrical_grid_conditions`, `clusters::schedule` |
 | §9.13.5 | `clusters::bridged_device_basic_information` |
 | §9.13.5.1 | `clusters::bridged_device_basic_information` |
 | §9.13.5.2 | `clusters::bridged_device_basic_information` |
+| §9.13.5.2.5 | `clusters::electrical_grid_conditions` |
+| §9.13.5.2.6 | `clusters::electrical_grid_conditions` |
 | §9.13.5.3 | `clusters::bridged_device_basic_information` |
 | §9.13.5.4 | `clusters::bridged_device_basic_information` |
-| §9.13.6 | `clusters::bridged_device_basic_information` |
-| §9.13.6.1 | `clusters::bridged_device_basic_information` |
+| §9.13.6 | `clusters::bridged_device_basic_information`, `clusters::schedule` |
+| §9.13.6.1 | `clusters::bridged_device_basic_information`, `clusters::electrical_grid_conditions` |
+| §9.13.6.3 | `clusters::electrical_grid_conditions`, `clusters::schedule` |
 | §9.13.7.1 | `clusters::bridged_device_basic_information` |
 | §9.13.7.2 | `clusters::bridged_device_basic_information` |
 | §9.16 | `clusters::icd_management`, `icd` |
@@ -827,11 +854,11 @@ module anybody could point at. It is the one chapter whose coverage this index c
 | §11.1.6.3 | `clusters::basic_information` |
 | §11.1.6.4 | `clusters::basic_information` |
 | §11.2 | `clusters::group_key_management`, `clusters::groupcast`, `clusters::joint_fabric_datastore`, `group::keys` |
-| §11.2.4 | `acl` |
-| §11.2.5.4 | `group::keys` |
-| §11.2.6.1 | `group::keys` |
-| §11.2.6.2 | `clusters::group_key_management`, `config`, `group::keys` |
-| §11.2.6.3 | `config`, `group::keys` |
+| §11.2.4 | `acl`, `clusters::group_key_management` |
+| §11.2.5.4 | `clusters::group_key_management`, `group::keys` |
+| §11.2.6.1 | `clusters::groupcast`, `group::keys` |
+| §11.2.6.2 | `clusters::group_key_management`, `clusters::groupcast`, `config`, `group::keys` |
+| §11.2.6.3 | `clusters::group_key_management`, `config`, `group::keys` |
 | §11.2.7 | `clusters::group_key_management` |
 | §11.2.7.1 | `clusters::group_key_management`, `group::keys` |
 | §11.2.7.2 | `clusters::group_key_management` |
@@ -1183,7 +1210,7 @@ module anybody could point at. It is the one chapter whose coverage this index c
 | §11.26.6.8 | `clusters::commissioner_control` |
 | §11.26.7.1 | `clusters::commissioner_control` |
 | §11.26.7.3 | `clusters::commissioner_control` |
-| §11.27 | `clusters`, `clusters::groupcast` |
+| §11.27 | `clusters::group_key_management`, `clusters::groupcast`, `node` |
 | §11.27.4 | `clusters::groupcast` |
 | §11.27.4.1 | `clusters::groupcast` |
 | §11.27.4.2 | `clusters::groupcast` |
@@ -1193,15 +1220,17 @@ module anybody could point at. It is the one chapter whose coverage this index c
 | §11.27.6.2 | `clusters::groupcast` |
 | §11.27.6.3 | `clusters::groupcast` |
 | §11.27.6.4 | `clusters::groupcast` |
+| §11.27.6.5 | `clusters::groupcast` |
 | §11.27.7 | `clusters::groupcast` |
 | §11.27.7.1 | `clusters::groupcast`, `group::keys` |
 | §11.27.7.2 | `clusters::groupcast` |
 | §11.27.7.3 | `clusters::groupcast` |
 | §11.27.7.4 | `clusters::groupcast` |
 | §11.27.7.5 | `clusters::groupcast` |
-| §11.27.7.6 | `clusters::groupcast` |
+| §11.27.7.6 | `clusters::groupcast`, `group::wire`, `node::serve` |
+| §11.27.8.1 | `clusters::groupcast`, `node::followups` |
 | §11.27.9 | `clusters::groupcast` |
-| §11.27.10 | `clusters::groupcast` |
+| §11.27.10 | `acl`, `clusters::access_control`, `clusters::groupcast` |
 
 ### Chapter 12
 
@@ -1219,13 +1248,21 @@ module anybody could point at. It is the one chapter whose coverage this index c
 
 | Section | Named in |
 |---|---|
+| §14.1 | `energy`, `energy::compositions` |
+| §14.1.6 | `energy::compositions` |
+| §14.2 | `energy` |
 | §14.2.2.1 | `clusters::tls` |
-| §14.3.1 | `clusters::tls` |
+| §14.2.7 | `energy::compositions` |
+| §14.2.7.3 | `energy` |
+| §14.3 | `energy` |
+| §14.3.1 | `clusters::tls`, `energy` |
 | §14.3.1.2 | `clusters::tls` |
 | §14.3.3 | `clusters::tls` |
 | §14.3.3.1 | `clusters::tls` |
 | §14.3.3.2 | `clusters::tls` |
-| §14.4 | `clusters::tls`, `clusters::tls::certificate_management` |
+| §14.3.6 | `energy::compositions` |
+| §14.3.6.4 | `energy` |
+| §14.4 | `clusters::tls`, `clusters::tls::certificate_management`, `energy` |
 | §14.4.4.1 | `clusters::tls` |
 | §14.4.4.2 | `clusters::tls` |
 | §14.4.4.3 | `clusters::tls` |
@@ -1233,9 +1270,10 @@ module anybody could point at. It is the one chapter whose coverage this index c
 | §14.4.5.1 | `clusters::tls` |
 | §14.4.5.2 | `clusters::tls::certificate_management` |
 | §14.4.5.3 | `clusters::tls` |
-| §14.4.6 | `clusters::tls::certificate_management`, `clusters::tls::client_management` |
+| §14.4.6 | `clusters::tls::certificate_management`, `clusters::tls::client_management`, `energy`, `energy::compositions` |
 | §14.4.6.1 | `clusters::tls`, `clusters::tls::certificate_management` |
-| §14.4.6.3 | `clusters::tls::certificate_management` |
+| §14.4.6.2 | `energy` |
+| §14.4.6.3 | `clusters::tls::certificate_management`, `energy`, `energy::compositions` |
 | §14.4.6.5 | `clusters::tls`, `clusters::tls::certificate_management` |
 | §14.4.6.7 | `clusters::tls`, `clusters::tls::certificate_management` |
 | §14.4.6.8 | `clusters::tls`, `clusters::tls::certificate_management` |
@@ -1243,11 +1281,11 @@ module anybody could point at. It is the one chapter whose coverage this index c
 | §14.4.6.11 | `clusters::tls::certificate_management` |
 | §14.4.6.13 | `clusters::tls::certificate_management` |
 | §14.4.6.15 | `clusters::tls`, `clusters::tls::certificate_management` |
-| §14.5 | `clusters::tls::client_management` |
+| §14.5 | `clusters::tls::client_management`, `energy`, `energy::compositions` |
 | §14.5.4.1 | `clusters::tls` |
 | §14.5.4.2 | `clusters::tls`, `clusters::tls::client_management` |
 | §14.5.5.1 | `clusters::tls::client_management` |
-| §14.5.6 | `clusters::tls` |
+| §14.5.6 | `clusters::tls`, `energy::compositions` |
 | §14.5.6.1 | `clusters::tls` |
 | §14.5.7 | `clusters::tls::client_management` |
 | §14.5.7.1 | `clusters::tls`, `clusters::tls::client_management` |

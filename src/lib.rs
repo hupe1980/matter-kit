@@ -3,9 +3,9 @@
 //!
 //! [Matter](https://csa-iot.org/all-solutions/matter/) is the CSA's smart-home standard —
 //! the protocol behind Apple Home, Google Home, Alexa and SmartThings. This crate targets
-//! **specification 1.6** (approved 2026-06-16) and is built to be *certifiable* rather
-//! than merely interoperable: the same data model the certification Test Harness reads is
-//! the data model this crate is generated from.
+//! **Matter 1.6.1** (the 1.6 specification of 2026-06-16, data model 1.6.1) and is built to
+//! be *certifiable* rather than merely interoperable: the same data model the certification
+//! Test Harness reads is the data model this crate is generated from.
 //!
 //! # Status
 //!
@@ -166,6 +166,7 @@ pub mod crypto;
 pub mod der;
 pub mod discovery;
 pub mod dm;
+pub mod energy;
 pub mod error;
 pub mod exchange;
 #[cfg(feature = "rustcrypto")]
@@ -187,6 +188,10 @@ pub mod msg;
 #[cfg(feature = "rustcrypto")]
 #[cfg_attr(docsrs, doc(cfg(feature = "rustcrypto")))]
 pub mod node;
+// `log` is only reached through `node`, which needs `rustcrypto`. Naming it here keeps a build
+// with `log` and without `rustcrypto` from reporting an unused dependency.
+#[cfg(all(feature = "log", not(feature = "rustcrypto")))]
+use log as _;
 pub mod platform;
 pub mod sc;
 #[cfg(feature = "rustcrypto")]
@@ -201,9 +206,10 @@ pub use error::{Error, ErrorCode, Result};
 /// The Matter specification version this crate implements, in the encoding of the Basic
 /// Information cluster's `SpecificationVersion` attribute (Core §11.1.5.22).
 ///
-/// The four component bytes are major, minor, patch and reserved: `0x01_06_00_00` is
-/// 1.6.0. A larger value is newer.
-pub const SPECIFICATION_VERSION: u32 = 0x0106_0000;
+/// The four component bytes are major, minor, dot and reserved: `0x01_06_01_00` is 1.6.1.
+/// §11.1.5.22: "Comparison of SpecificationVersion SHALL always include the total value over 32
+/// bits, without masking reserved parts", so it is one constant, not four.
+pub const SPECIFICATION_VERSION: u32 = 0x0106_0100;
 
 /// The Data Model revision this crate implements — §7.1.1's revision 21, "Added Revision
 /// conformance".
@@ -236,8 +242,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn specification_version_is_1_6_0() {
-        assert_eq!(SPECIFICATION_VERSION.to_be_bytes(), [1, 6, 0, 0]);
+    fn specification_version_is_1_6_1() {
+        assert_eq!(SPECIFICATION_VERSION.to_be_bytes(), [1, 6, 1, 0]);
     }
 
     /// The three revisions a peer reads out of `session-parameter-struct` (§4.13.1) move
@@ -252,6 +258,6 @@ mod tests {
         // Core §8.1.1, last row: "13 — Added WildcardFilterConfigurationVersion (Matter 1.3)".
         assert_eq!(crate::im::INTERACTION_MODEL_REVISION, 13);
         // Core §11.1.5.22, as four component bytes.
-        assert_eq!(SPECIFICATION_VERSION, 0x0106_0000);
+        assert_eq!(SPECIFICATION_VERSION, 0x0106_0100);
     }
 }

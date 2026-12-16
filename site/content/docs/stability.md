@@ -1,5 +1,6 @@
 +++
 title = "Stability"
+description = "What a dependency on matter-kit promises: semver for a 0.x crate, the MSRV, provisional Matter features, and how breaking changes are announced."
 weight = 90
 +++
 

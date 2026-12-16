@@ -39,8 +39,9 @@ use matter_kit::clusters::general_commissioning::{self, GeneralCommissioning, Re
 use matter_kit::clusters::general_diagnostics::{
     self, BootReason, Diagnostics, GeneralDiagnostics,
 };
-use matter_kit::clusters::generated::device_types::ON_OFF_LIGHT;
+use matter_kit::clusters::generated::device_types as dt;
 use matter_kit::clusters::group_key_management::{self, GroupKeyManagement};
+use matter_kit::clusters::groupcast::{self, Groupcast};
 use matter_kit::clusters::groups::{self, Groups};
 use matter_kit::clusters::identify::{
     EffectIdentifierEnum, EffectVariantEnum, Identify, IdentifyHooks, IdentifyTypeEnum,
@@ -121,10 +122,10 @@ const CERTIFICATION_DECLARATION: &[u8] = &[
     0xd3, 0xfa, 0x25, 0xc1, 0x18, 0xc3, 0xf2, 0xb3, 0xf9, 0x03, 0x69,
 ];
 
-/// Endpoint 0 is the Root Node; endpoint 1 an On/Off Light (Device Library §4.1), a promise
-/// `tests/device_types.rs` checks this cluster list against.
-const ROOT_NODE: &[DeviceType] = &[DeviceType::new(0x0016, 3)];
-const ON_OFF_LIGHT_TYPE: &[DeviceType] = &[DeviceType::new(ON_OFF_LIGHT.id, ON_OFF_LIGHT.revision)];
+/// Endpoint 0 is the Root Node; endpoint 1 an On/Off Light (Device Library §4.1). Start-up
+/// checks the whole node against both with `validate_node`.
+const ROOT_NODE: &[DeviceType] = &[dt::ROOT_NODE.entry()];
+const ON_OFF_LIGHT: &[DeviceType] = &[dt::ON_OFF_LIGHT.entry()];
 
 const GROUPS_PER_FABRIC: usize = 4;
 const GROUP_SLOTS: usize = 16;
@@ -132,6 +133,13 @@ const GROUP_SLOTS: usize = 16;
 const SCENE_SLOTS: usize = 16;
 const SCENE_BYTES: usize = 128;
 const FABRICS: usize = DefaultConfig::FABRICS;
+/// §11.27.6.2's floor, and one endpoint per membership: the light has one.
+const GROUPCAST_SLOTS: usize = groupcast::MIN_MEMBERSHIP_COUNT as usize;
+/// The light's Groups server makes it a listener, its Binding server a sender (Device Library
+/// §2.1's `GroupcastListenerCond` and `GroupcastSenderCond`).
+const GROUPCAST_FEATURES: u32 = groupcast::FEATURE_LISTENER | groupcast::FEATURE_SENDER;
+
+type GroupcastCluster<'a> = Groupcast<'a, DefaultConfig, GROUPCAST_SLOTS, 1>;
 
 type GroupTable<'a> =
     Groups<'a, GROUP_SLOTS, Identify<'a, Lamp>, SceneTable<SCENE_SLOTS, SCENE_BYTES, FABRICS>>;
@@ -171,20 +179,24 @@ fn main() {
     let groups_descriptor =
         Groups::<GROUP_SLOTS>::conforming(groups::feature::GROUP_NAMES, &Optional::NONE)
             .expect("Groups set");
-    let group_key_descriptor =
-        GroupKeyManagement::<DefaultConfig, Memberships<'_>>::conforming(0, &Optional::NONE)
-            .expect("Group Key Management set");
+    let group_key_descriptor = GroupKeyManagement::<DefaultConfig, ()>::conforming(
+        group_key_management::FEATURE_GROUPCAST,
+        &Optional::NONE,
+    )
+    .expect("Group Key Management set");
     let scenes_descriptor =
         Scenes::<Lamp, GroupTable, SCENE_SLOTS, SCENE_BYTES, FABRICS>::conforming(
             scenes::feature::SCENE_NAMES,
             &Scenes::<Lamp, GroupTable, SCENE_SLOTS, SCENE_BYTES, FABRICS>::WITH_COPY_SCENE,
         )
         .expect("Scenes set");
+    let groupcast_descriptor =
+        GroupcastCluster::conforming(GROUPCAST_FEATURES, &Optional::NONE).expect("Groupcast set");
     // Sorted by cluster id: every lookup binary-searches, and `Node::validate` says so.
     let root_clusters = [
         descriptor::cluster(),
         binding::cluster(),
-        access_control::cluster(),
+        access_control::cluster_with_auxiliary(),
         attributes.cluster(),
         general_commissioning::cluster(),
         diagnostics_descriptor.descriptor(),
@@ -193,6 +205,7 @@ fn main() {
         group_key_descriptor.descriptor(),
         label::fixed_cluster(),
         label::user_cluster(),
+        groupcast_descriptor.descriptor(),
     ];
     let lamp_clusters = [
         identify_descriptor.descriptor(),
@@ -203,10 +216,17 @@ fn main() {
     ];
     let endpoints = [
         Endpoint::new(0, &root_clusters).with_device_types(ROOT_NODE),
-        Endpoint::new(1, &lamp_clusters).with_device_types(ON_OFF_LIGHT_TYPE),
+        Endpoint::new(1, &lamp_clusters).with_device_types(ON_OFF_LIGHT),
     ];
     let node = Node::new(&endpoints);
     node.validate().expect("the clusters are sorted by id");
+    // The Device Library's whole-node rules: with Groups on endpoint 1, the root owes Groupcast.
+    let mut conformant = true;
+    matter_kit::clusters::validate_node(&node, |defect| {
+        println!("{defect}");
+        conformant = false;
+    });
+    assert!(conformant, "the node breaks the Device Library");
 
     // --- Attestation (§6.2.2) ----------------------------------------------------------------
     // Generated at start-up so the example needs nothing vendored. A product's DAC is written
@@ -229,8 +249,11 @@ fn main() {
     );
     let admin_commissioning =
         AdministratorCommissioning::new(&window, &fail_safe, &vendor_of_fabric);
+    let group_keys = RefCell::new(matter_kit::group::GroupKeys::<DefaultConfig>::new());
+    // Groupcast's memberships grant Operate through the auxiliary ACL (§11.27.10).
+    let groupcast_cluster = GroupcastCluster::new(&group_keys, GROUPCAST_FEATURES);
     let acl = RefCell::new(Acl::<DefaultConfig, 20, 4, 3>::new());
-    let access_control_cluster = AccessControl::new(&acl);
+    let access_control_cluster = AccessControl::new(&acl).with_auxiliary(&groupcast_cluster);
     let bindings = Binding::<DefaultConfig, 8>::new(4);
     let user_labels = UserLabel::<4>::new();
     let diagnostics = Uptime::new(&timer);
@@ -260,8 +283,9 @@ fn main() {
         Groups::with(GROUPS_PER_FABRIC, true, &identify_cluster, &scene_table);
     let scenes_cluster = Scenes::new(&scene_table, &groups_cluster, &lamp, true);
     let memberships = Memberships(&groups_cluster);
-    let group_keys = RefCell::new(matter_kit::group::GroupKeys::<DefaultConfig>::new());
-    let group_keys_cluster = GroupKeyManagement::new(&group_keys, &memberships);
+    // Groups stays because the On/Off Light demands it; the group table shows both.
+    let group_table = (Memberships(&groups_cluster), &groupcast_cluster);
+    let group_keys_cluster = GroupKeyManagement::new(&group_keys, &group_table).with_groupcast();
 
     let handler = Endpoints((
         At::new(
@@ -278,6 +302,7 @@ fn main() {
                 &group_keys_cluster,
                 FixedLabel::new(FIXED_LABELS),
                 &user_labels,
+                &groupcast_cluster,
             ),
         ),
         At::new(
@@ -324,6 +349,7 @@ fn main() {
         verifier: &verifier,
         parameters: &parameters,
         memberships: Some(&memberships),
+        groupcast: Some(&groupcast_cluster),
     };
     let mut runtime = Box::new(
         Runtime::<DefaultConfig>::new(&rng)

@@ -88,6 +88,74 @@ fn the_light_example_furnishes_the_on_off_light_it_claims() {
     assert_eq!(defects(&endpoint, &ON_OFF_LIGHT), Vec::<String>::new());
 }
 
+/// The whole node `examples/light.rs` builds, checked the way the example checks it at
+/// start-up: the Groups server makes it a Groupcast listener and the Binding server a sender,
+/// so the root serves Groupcast with both features and Access Control with `AUX`.
+#[test]
+fn the_light_example_is_a_valid_node() {
+    use matter_kit::clusters::group_key_management::GroupKeyManagement;
+    use matter_kit::clusters::groupcast::{FEATURE_LISTENER, FEATURE_SENDER, Groupcast};
+    use matter_kit::clusters::{
+        access_control, administrator_commissioning, basic_information, binding,
+        general_commissioning, general_diagnostics, label, operational_credentials,
+    };
+    use matter_kit::config::DefaultConfig;
+    const PRODUCT: basic_information::Product<'static> = basic_information::Product::new(
+        "Example Vendor",
+        matter_kit::msg::VendorId(0xFFF1),
+        "matter-kit light",
+        0x8001,
+        "matter-kit-light-0001",
+    );
+    let basic = basic_information::Attributes::new(&PRODUCT, false, false);
+    let diagnostics = general_diagnostics::conforming(0, &Optional::NONE).unwrap();
+    let keys = GroupKeyManagement::<DefaultConfig, ()>::conforming(
+        matter_kit::clusters::group_key_management::FEATURE_GROUPCAST,
+        &Optional::NONE,
+    )
+    .unwrap();
+    let groupcast = Groupcast::<DefaultConfig, 10, 1>::conforming(
+        FEATURE_LISTENER | FEATURE_SENDER,
+        &Optional::NONE,
+    )
+    .unwrap();
+    let root = [
+        descriptor::cluster(),
+        binding::cluster(),
+        access_control::cluster_with_auxiliary(),
+        basic.cluster(),
+        general_commissioning::cluster(),
+        diagnostics.descriptor(),
+        administrator_commissioning::cluster(),
+        operational_credentials::cluster(),
+        keys.descriptor(),
+        label::fixed_cluster(),
+        label::user_cluster(),
+        groupcast.descriptor(),
+    ];
+    let identify = Identify::<Lamp>::conforming(&Identify::<Lamp>::WITH_TRIGGER_EFFECT).unwrap();
+    let group = Groups::<16>::conforming(groups::feature::GROUP_NAMES, &Optional::NONE).unwrap();
+    let lamp = OnOff::<Lamp>::conforming(on_off::feature::LIGHTING, &Optional::NONE).unwrap();
+    let scene = Lamps::conforming(scenes::feature::SCENE_NAMES, &Lamps::WITH_COPY_SCENE).unwrap();
+    let light = [
+        identify.descriptor(),
+        group.descriptor(),
+        lamp.descriptor(),
+        descriptor::cluster(),
+        scene.descriptor(),
+    ];
+    let root_type = [ROOT_NODE.entry()];
+    let light_type = [ON_OFF_LIGHT.entry()];
+    let endpoints = [
+        Endpoint::new(0, &root).with_device_types(&root_type),
+        Endpoint::new(1, &light).with_device_types(&light_type),
+    ];
+    let node = matter_kit::dm::Node::new(&endpoints);
+    let mut found = Vec::new();
+    matter_kit::clusters::validate_node(&node, |defect| found.push(defect.to_string()));
+    assert_eq!(found, Vec::<String>::new());
+}
+
 #[test]
 fn dropping_any_one_cluster_is_reported() {
     // The check earns its keep only if it fails when it should. Each of the four is mandatory
@@ -218,11 +286,7 @@ fn a_dimmable_light_is_an_on_off_light_plus_level_control() {
     let scene = Lamps::conforming(scenes::feature::SCENE_NAMES, &Lamps::WITH_COPY_SCENE).unwrap();
 
     let dimming = level_control::feature::LIGHTING | level_control::feature::ON_OFF;
-    let full = LevelControl::<Lamp, NoOnOff>::conforming(
-        dimming,
-        &LevelControl::<Lamp, NoOnOff>::WITH_RANGE,
-    )
-    .unwrap();
+    let full = LevelControl::<Lamp, NoOnOff>::conforming(dimming, &Optional::NONE).unwrap();
     let clusters = [
         identify.descriptor(), // 0x0003
         group.descriptor(),    // 0x0004
@@ -234,32 +298,22 @@ fn a_dimmable_light_is_an_on_off_light_plus_level_control() {
     let endpoint = Endpoint::new(1, &clusters);
     assert_eq!(defects(&endpoint, &DIMMABLE_LIGHT), Vec::<String>::new());
 
-    // Without MinLevel and MaxLevel, the same endpoint is not a Dimmable Light — a controller
-    // that could not read the range would have no idea what "50" means on this lamp.
+    // Level Control revision 7 makes MinLevel and MaxLevel mandatory, so a descriptor derived
+    // from the specification carries the range the Dimmable Light demands without asking.
     let bare = LevelControl::<Lamp, NoOnOff>::conforming(dimming, &Optional::NONE).unwrap();
-    let clusters = [
-        identify.descriptor(),
-        group.descriptor(),
-        lamp.descriptor(),
-        bare.descriptor(),
-        descriptor::cluster(),
-        scene.descriptor(),
-    ];
-    let endpoint = Endpoint::new(1, &clusters);
-    let reported = defects(&endpoint, &DIMMABLE_LIGHT);
     assert!(
-        reported.iter().any(|d| d.contains("MinLevel")),
-        "{reported:?}"
+        bare.descriptor()
+            .attribute(level_control::MIN_LEVEL)
+            .is_some()
     );
     assert!(
-        reported.iter().any(|d| d.contains("MaxLevel")),
-        "{reported:?}"
+        bare.descriptor()
+            .attribute(level_control::MAX_LEVEL)
+            .is_some()
     );
 
     // ...and without the two features it is not one either.
-    let featureless =
-        LevelControl::<Lamp, NoOnOff>::conforming(0, &LevelControl::<Lamp, NoOnOff>::WITH_RANGE)
-            .unwrap();
+    let featureless = LevelControl::<Lamp, NoOnOff>::conforming(0, &Optional::NONE).unwrap();
     let clusters = [
         identify.descriptor(),
         group.descriptor(),

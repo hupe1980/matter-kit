@@ -52,3 +52,6 @@ matter-kit.cdx.json
 /specs/
 /.specify/
 /.claude/
+
+# Draft reports for other projects; filed by the maintainer, never committed.
+FEEDBACK_*.md

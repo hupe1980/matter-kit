@@ -6,12 +6,12 @@ exclude = ["fuzz", "interop"]
 
 [package]
 name = "matter-kit"
-version = "0.4.0"
+version = "0.5.0"
 authors = ["hupe1980"]
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Matter (CSA smart-home standard) protocol implementation in Rust: no_std, no-alloc, executor-agnostic"
+description = "Matter 1.6.1 (CSA smart-home standard) protocol implementation in Rust: no_std, no-alloc, executor-agnostic"
 repository = "https://github.com/hupe1980/matter-kit"
 homepage = "https://hupe1980.github.io/matter-kit"
 documentation = "https://docs.rs/matter-kit"
@@ -42,7 +42,7 @@ rustcrypto = [
 # Devices are single-threaded and do not want it.
 sync-mutex = ["std"]
 
-# Core §2.13 provisional items: not certifiable, and may change in a 1.6.x revision.
+# Core §2.13 provisional items: not certifiable, and may change in a later revision.
 provisional = []
 
 # Wi-Fi Public Action Frame transport (Core §4.20), for chipsets that can send PAFs.
@@ -218,6 +218,10 @@ required-features = ["std", "rustcrypto"]
 [[example]]
 name = "bridge"
 required-features = ["std", "rustcrypto"]
+
+[[example]]
+name = "energy"
+required-features = ["std"]
 
 [profile.release]
 lto = true

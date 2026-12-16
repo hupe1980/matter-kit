@@ -1,6 +1,6 @@
 +++
 title = "Access control"
-description = "Who may do what to which element: the ACL entry, the privilege granting algorithm, CASE Authenticated Tags, and why an empty list is a wildcard."
+description = "Matter access control: the ACL entry, the privilege granting algorithm, CASE Authenticated Tags, group access through the auxiliary ACL, and why an empty list is a wildcard."
 weight = 8
 +++
 
@@ -165,6 +165,19 @@ zero", and a descriptor that carried fabric 0 anyway would merely fail to match 
 which looks exactly like a correct denial. Returning the "no auth" descriptor says what
 actually happened.
 
+## Groups operate through the auxiliary ACL
+
+A Groupcast membership joined with `UseAuxiliaryACL` grants its group Operate on the
+membership's endpoints, on its own fabric, without an entry in the list (Core §11.27.10). The
+grant is derived on every check from the live memberships, so `LeaveGroup` withdraws it in the
+same call. The entries do not count against a fabric's ACL capacity, a written entry may not
+claim to be one, and the `AuxiliaryACL` attribute lists them. Turning it on takes Administer.
+
+```rust,ignore
+let access_control = AccessControl::new(&acl).with_auxiliary(&groupcast);
+// …and serve `access_control::cluster_with_auxiliary()` on endpoint 0.
+```
+
 ## It governs subscriptions too, for as long as they live
 
 A subscription is established once and reports for hours. Resolving the privilege at subscribe
@@ -180,5 +193,4 @@ status rather than silence, so the client can tell "revoked" from "unchanged".
 
 §6.6.2.8's Access Restriction List belongs to the ManagedDevice feature and is not built, so
 `Outcome::Restricted` is never returned — inventing a restriction would deny access the
-specification grants. The `Extension` attribute (the `EXTS` feature) and `AuxiliaryACL` are
-likewise not served.
+specification grants. The `Extension` attribute (the `EXTS` feature) is likewise not served.

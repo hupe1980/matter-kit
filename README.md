@@ -1,6 +1,6 @@
 # matter-kit
 
-A [Matter](https://csa-iot.org/all-solutions/matter/) 1.6 implementation in Rust: one crate,
+A [Matter](https://csa-iot.org/all-solutions/matter/) 1.6.1 implementation in Rust: one crate,
 `no_std`, no allocation, no runtime of its own.
 
 [![Crates.io](https://img.shields.io/crates/v/matter-kit.svg)](https://crates.io/crates/matter-kit)
@@ -41,7 +41,7 @@ the other Rust one. This one is built around a few decisions that are hard to re
 - **⚙️ No executor.** `async` over `core::future` and small platform traits — sockets, timer,
   randomness, storage. `platform::os` and the simulated `platform::sim` implement them.
 
-A whole light for an nRF52840 links into **<!-- stats:flash-kib -->90<!-- /stats --> KiB of flash and <!-- stats:ram-kib -->39<!-- /stats --> KiB of RAM**
+A whole light for an nRF52840 links into **<!-- stats:flash-kib -->94<!-- /stats --> KiB of flash and <!-- stats:ram-kib -->39<!-- /stats --> KiB of RAM**
 (`./footprint/run.sh`; no radio in the image).
 
 ## 🚀 A device
@@ -72,6 +72,26 @@ block_on(runtime.run(&device, &udp, Mdns { socket: &mdns, group, interface }, &m
 Without the driver the runtime is sans-I/O: `receive` a datagram, `poll` on time, send what
 `transmit` hands out, sleep until `next_deadline`. `notice` reports what happened as values.
 
+## ⚡ An energy manager
+
+A home battery, a hybrid inverter's solar strings, a heat pump and a wall box are *composed*
+devices: what an energy manager reads lives on component endpoints, told apart by semantic tag.
+`energy` finds them in any node from the descriptor facts a controller already has, whichever
+client read them:
+
+```rust,ignore
+for device in matter_kit::energy::devices(&node) {
+    // Kind::BatteryStorage → grid sensor 4, battery sensor 5, state of charge on 3
+    println!("{:?}: {:?} {:?} {:?}", device.kind(), device.grid_sensor(),
+             device.battery_sensor(), device.battery_source());
+}
+matter_kit::energy::validate(&node, |defect| println!("{defect}"));
+```
+
+The Matter 1.5 tariff clusters serve a tariff, a price schedule and grid carbon intensity, and
+the same `Tariff::at` that derives `CurrentTariffComponents` on a meter resolves a tariff a
+controller read. [`examples/energy.rs`](examples/energy.rs) does both.
+
 ## 🧪 Testing a protocol made of timers
 
 `platform::sim` is an in-process IPv6 network with a virtual clock and seeded loss,
@@ -93,25 +113,26 @@ assert_eq!(Timer::now(&net).saturating_duration_since(start), Duration::from_sec
 
 ## 📊 Status
 
-| Area | Built | 1.6 |
+| Area | Built | Spec |
 |---|---|---|
 | Wire and message layer | TLV, message frame, counters, replay window, privacy, exchanges, MRP | App. A, §4.4–§4.12 |
 | Transports | UDP, TCP, BLE/BTP, Wi-Fi PAFTP, NFC/NTL | §4.5, §4.15, §4.19–§4.21 |
 | Secure channel | SPAKE2+, PASE, CASE, sessions, §5.5 admission (`sc::Channel`) | ch. 3, §4.11–§4.14, §5.5 |
 | Node runtime | the interaction loop, cascades and commissioning follow-ups (`node::Runtime`) | §4.10, §8.5, §10.2.3, §11.10, §11.18 |
-| Groupcast | group keys, group sessions, MCSP, the receive path | §4.16–§4.18 |
+| Groupcast | group keys, group sessions, MCSP, the Groupcast cluster, the auxiliary ACL | §4.16–§4.18, §11.27 |
 | Credentials | Matter certificates, DAC/PAI/PAA, Certification Declaration, NOCSR, a CA | ch. 6 |
 | Commissioning | onboarding payloads, fail-safe, both sides of §5.5, Network Recovery, Joint Fabric | ch. 5, ch. 12 |
 | Interaction model | all messages, Read/Write/Invoke, subscriptions, events, atomic writes, chunking | ch. 7, 8, 10 |
 | Access control | §6.6.6 clause by clause, CATs, fabric isolation | §6.6 |
 | Discovery | DNS-SD records, responder, probe/announce schedule, the advertisement set | §4.3 |
 | Large data | BDX, OTA provider and requestor, TLS certificate management | §11.20, §11.22, ch. 14 |
-| Clusters | the generated library and <!-- stats:cluster-behaviours -->36<!-- /stats --> hand-written cluster behaviours | App. Clusters, Device Library |
+| Energy | locating and validating composed energy devices; Device Energy Management, EVSE, Water Heater, measurement, Commodity Tariff, Commodity Price, Electrical Grid Conditions | App ch. 2, 9; DL §14 |
+| Clusters | the generated library and <!-- stats:cluster-behaviours -->40<!-- /stats --> hand-written cluster behaviours | App. Clusters, Device Library |
 
 **Not yet written:** most application-cluster behaviour, attestation revocation and the DCL,
 per-chip radio drivers, a typed client layer.
 
-<!-- stats:test-files -->77<!-- /stats --> test files and <!-- stats:fuzz-targets -->27<!-- /stats --> fuzz targets; builds for `thumbv7em-none-eabihf` and
+<!-- stats:test-files -->81<!-- /stats --> test files and <!-- stats:fuzz-targets -->28<!-- /stats --> fuzz targets; builds for `thumbv7em-none-eabihf` and
 `riscv32imac-unknown-none-elf`; the feature powerset is checked in full. The tests that matter
 most have something other than this crate on the other end: `./interop/chip/run.sh` has the
 CHIP SDK's `chip-tool` commission `examples/light`, and `./interop/chip/python.sh` runs the CSA
@@ -136,7 +157,8 @@ cargo +nightly fuzz run tlv
 - **[SECURITY.md](SECURITY.md)** — disclosure, guarantees and known limitations. Releases go out
   through crates.io Trusted Publishing with a CycloneDX SBOM.
 
-Source comments cite the specification as `Core §4.12`, `App §1.5`, `DL §4.2` (Matter 1.6). The
+Source comments cite the specification as `Core §4.12`, `App §1.5`, `DL §4.2`: the Matter 1.6
+documents, whose data model 1.6.1 revises. The
 documents are free from
 [csa-iot.org](https://csa-iot.org/developer-resource/specifications-download-request/) and not
 redistributable, so they are not in this repository.

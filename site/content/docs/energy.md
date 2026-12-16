@@ -1,6 +1,6 @@
 +++
 title = "Energy"
-description = "Device Energy Management, Energy EVSE, Water Heater Management and the measurement clusters — the ones an energy manager talks to."
+description = "Finding solar, battery, heat-pump and charger devices in a node; Device Energy Management, EVSE, Water Heater and the measurement clusters; tariffs, prices and grid conditions."
 weight = 6
 +++
 
@@ -154,3 +154,85 @@ Two endpoints, serving different clusters, which is what
 [routing by endpoint](@/docs/clusters.md#more-than-one-endpoint) is for.
 `tests/energy.rs` builds exactly that node and checks both endpoints against the Device Library
 before it asserts anything else.
+
+## Which endpoint is which
+
+Solar Power, Battery Storage and Heat Pump are *composed* device types — DL §14.3.1: "A Solar
+Power device is always defined via endpoint composition" — and in practice so are EVSE and Water
+Heater. The endpoint that claims the type is only the entry point. Power, energy, state of charge
+and flexibility live on the component endpoints its `PartsList` names. A battery has two Power
+Sources and two Electrical Sensors, and only their semantic tags (`Grid`, `Battery`) say which is
+the premises connection and which is the battery.
+
+`energy::devices` reads that from descriptor facts alone, so it works on a node you are building
+and on a node a controller read, over this crate's client or anything else:
+
+```rust,ignore
+use matter_kit::energy::{self, EndpointFacts};
+
+let node = [
+    EndpointFacts::new(1, &[dt::BATTERY_STORAGE.entry()], &[]).with_parts(&[2, 3, 4, 5, 6]),
+    EndpointFacts::new(2, &[dt::POWER_SOURCE.entry()], &[power_source::ID]).with_tags(&grid),
+    // …
+];
+let battery = energy::devices(&node).next().unwrap();
+battery.grid_sensor();      // the AC sensor at the connection point
+battery.battery_sensor();   // the DC sensor of the battery itself
+battery.battery_source();   // BatPercentRemaining, BatCapacity
+battery.energy_management(); // what to negotiate with
+```
+
+Three rules make the answer trustworthy:
+
+- **Direct parts only.** A hybrid inverter's Solar Power has sensors of its own, and a
+  `PartsList` written as the full family lists them under the battery too. A part that another
+  part lists is not the device's own component. `solar()` hands it back as a device of its own.
+- **Standard tags only.** A tag with a manufacturer code lives in the manufacturer's namespace
+  (Core §9.8.1), so it is never read as `Battery`.
+- **Ambiguity is `None`, not a guess.** Two endpoints that both claim to be the battery sensor
+  answer `None`. An energy manager that read the wrong one would steer a battery by its
+  inverter's numbers.
+
+`energy::validate` checks each device against its Device Type Requirements table: missing and
+duplicated components, and the clusters, features and attributes each component must carry
+(features and attributes only where the descriptors are known). Each defect prints as a
+sentence: `endpoint 20 has no Power Source component`.
+
+## Tariffs
+
+A Commodity Tariff (App §9.12) is a calendar. Day entries start at a minute past local midnight
+and are grouped into day patterns for days of the week. Calendar periods say which patterns hold
+from which date, individual days override them (a holiday, a critical-peak event), and tariff
+periods map each day entry to components: a price, a peak flag, a power threshold.
+
+`Tariff` holds that calendar as borrowed slices. `Tariff::check` enforces §9.12's rules, such as
+one pattern per weekday, the first entry at midnight, and every id resolving. `Tariff::at(utc,
+offset)` answers §9.12.9's question of which components are active at an instant. Minutes are
+counted in the meter's own time zone, so the UTC offset, daylight saving included, is an
+argument: the crate keeps no time-zone database.
+
+```rust,ignore
+use matter_kit::clusters::commodity_tariff::{CommodityTariff, feature};
+
+let tariff = CommodityTariff::new(feature::PRICING);
+tariff.load(&TARIFF)?;              // refused tariffs leave the old one served
+loop {
+    if tariff.tick(utc_now(), utc_offset()) {
+        versions.touch(endpoint, commodity_tariff::ID);
+    }
+    sleep_until(tariff.wake_at());   // NextDayEntryDate
+}
+```
+
+On a controller, the same `Tariff::at` resolves a tariff read from a meter, so the two ends
+cannot disagree about what the tariff means.
+
+**Commodity Price** (§9.9) and **Electrical Grid Conditions** (§9.13) take a schedule of periods
+instead: the one covering the clock is current, the ones after it are the forecast, and crossing
+into another arms the change event. A schedule out of order, overlapping, or longer than 56
+periods is refused. A price's components must sum to its price. While
+`LocalGenerationAvailable` is `false`, the local carbon figures are served equal to the grid's,
+as §9.13.5.2.5 requires.
+
+[`examples/energy.rs`](https://github.com/hupe1980/matter-kit/blob/main/examples/energy.rs)
+locates a battery, its solar strings and a wall box, then walks a day of a time-of-use tariff.

@@ -251,7 +251,6 @@ fn the_cluster_matches_the_specification_for_every_feature_combination() {
     ] {
         for optional in [
             Optional::NONE,
-            LevelControl::<Dimmer, NoOnOff>::WITH_RANGE,
             LevelControl::<Dimmer, NoOnOff>::WITH_ALL_OPTIONAL,
         ] {
             let built =

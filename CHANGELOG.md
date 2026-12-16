@@ -7,6 +7,86 @@ Notable changes to the published crate, newest first. The format follows
 [The stability policy](https://hupe1980.github.io/matter-kit/docs/stability/) has the rest, and
 `cargo-semver-checks` enforces it in CI.
 
+## [Unreleased]
+
+## [0.5.0] — 2026-12-16
+
+Matter 1.6.1: the cluster library and device types are generated from `data_model/1.6.1`, and
+Groupcast and the auxiliary ACL are no longer provisional.
+
+### Added
+
+- `clusters::validate_node` — checks a whole node against the Device Library, including the
+  conditions one device type sets on another: an On/Off Light makes the Root Node a Groupcast
+  listener, which then needs Groupcast, Access Control's `AUX` feature and Group Key
+  Management's `GCAST` feature. Each `NodeDefect` names its cause ("because
+  GroupcastListenerCond holds: endpoint 1 claims On/Off Light"). `dm::device::NodeConditions`,
+  `Conditions` and `ConditionRequirement`, and the `conditions` and `sets` fields of the
+  generated `DeviceType`, carry the rules.
+- The auxiliary ACL (Core §9.10.6.10, §11.27.10): a Groupcast membership with
+  `HasAuxiliaryACL` grants its group Operate on its endpoints. `acl::Auxiliary`,
+  `Acl::granted_with`, `Acl::allows_with`, `AclAccess::with_auxiliary`,
+  `access_control::cluster_with_auxiliary` and `AccessControl::with_auxiliary`; the cluster
+  serves `AuxiliaryACL` and records `AuxiliaryAccessUpdated` once per changed fabric.
+- Groupcast test mode (Core §11.27.7.6): `GroupcastTesting`, `FabricUnderTest` and the
+  `GroupcastTesting` event. `node::Runtime` records an event per invoke path and per message
+  that fails to open while a fabric tests listening; `groupcast::Groupcasting::record` takes a
+  sender's.
+- `node::Device::groupcast`: the driver joins `FF05::FA` and each `PerGroup` address of the
+  Groupcast memberships.
+- `group_key_management::FEATURE_GROUPCAST` and `GroupKeyManagement::with_groupcast`
+  (§11.2.4's `GCAST`), and `GroupTable` for `&T`, for pairs, and for `Groupcast`.
+- `energy` — energy devices as an energy manager finds them. `energy::devices` locates every
+  Solar Power, Battery Storage, Heat Pump, EVSE and Water Heater in a node from descriptor facts
+  alone (`DeviceTypeList`, `PartsList`, `TagList`, `ServerList`), and names the endpoint for each
+  role: grid and battery sensors, per-phase sensors, power sources, Device Energy Management.
+  `energy::validate` checks a composition against the Device Library's Device Type Requirements
+  (DL §14.1.6–§14.5.6), down to features and attributes for a node being built. Two components
+  that claim one role answer `None` and are reported as a defect, never guessed between.
+- `clusters::commodity_tariff` — the Commodity Tariff cluster (App §9.12) and `Tariff`, its
+  calendar as borrowed slices. `Tariff::check` enforces §9.12's rules; `Tariff::at` resolves the
+  active components for any instant and UTC offset (§9.12.9), on a server or on a client that has
+  read the attributes. `CommodityTariff` derives `CurrentDay`, `CurrentDayEntry`,
+  `CurrentTariffComponents` and their `Next*` counterparts from `tick`, and wakes at
+  `NextDayEntryDate`.
+- `clusters::commodity_price` (App §9.9) and `clusters::electrical_grid_conditions` (App §9.13):
+  a schedule in, the current period, forecast and change event out.
+- `clusters::generated::namespaces` — the 28 semantic tag namespaces of the Standard Namespaces
+  document, generated with the clusters.
+- `dm::device::DeviceType::entry` — the `DeviceTypeList` entry that claims a device type.
+- `examples/energy.rs`.
+
+### Changed
+
+- **Breaking.** Root Node is revision 5 and many device types moved a revision; claim them with
+  `DeviceType::entry` rather than a literal. Group Key Management is revision 4.
+- **Breaking.** Revision-gated conformance is evaluated: Level Control's `MinLevel` and
+  `MaxLevel` are mandatory at revision 7, so `LevelControl::WITH_RANGE` is gone.
+- **Breaking.** `Config::ACL_AUXILIARY` is gone: the root endpoint's Access Control feature map
+  decides whether auxiliary entries count.
+- **Breaking.** `groupcast::OPTIONAL` is gone (every element is mandatory now), and the
+  `groupcast` module no longer needs the `provisional` feature.
+- **Breaking.** Renames from 1.6.1: `door_lock` `Duplicate` and `Occupied`;
+  `ambient_context_sensing::attribute::OBJECT_COUNT_THRESHOLD_REACHED`.
+- **Breaking.** `node::AccessList::drain_changes` hands over the event id with each change
+  (`node::AuditSink`).
+- **Breaking.** Generated identifiers spell a plural acronym as one word: `day_entry_ids`, not
+  `day_entry_i_ds` (60 identifiers across Commodity Tariff, Commodity Metering, Messages, Group
+  Key Management, Ecosystem Information and Operational Credentials), and
+  `operational_credentials::attribute::NOCS`, not `NO_CS`.
+- A group message no key matches fails with `NoSession`, so it is told apart from one a key
+  failed to open.
+- `examples/light.rs` is a 1.6.1 node: Groupcast, the auxiliary ACL and `GCAST`, checked with
+  `validate_node` at start-up. The footprint image serves Groupcast too: 94 KiB of flash, 39 KiB
+  of RAM.
+- `ecdsa` 0.17.1 and `elliptic-curve` 0.14.3: `ecdsa` 0.17.0 was yanked.
+
+### Fixed
+
+- A written ACL entry carrying `AuxiliaryType` is refused with `CONSTRAINT_ERROR` (Core
+  §9.10.6.3).
+- A build with `log` and without `rustcrypto` no longer reports `log` as an unused dependency.
+
 ## [0.4.0] — 2026-11-22
 
 ### Added
@@ -40,7 +120,7 @@ Notable changes to the published crate, newest first. The format follows
 - **Breaking.** `UpdateNOC` keeps the replaced operational key until the fail-safe resolves;
   `CommissioningComplete` (through `Lifecycle`) destroys it. A device that does not route
   `Lifecycle` to `OperationalCredentials` keeps the old key until the next update.
-- `examples/light` runs on `node::Runtime`: 519 lines, down from 2 235.
+- `examples/light` runs on `node::Runtime`: 528 lines, down from 2 235.
 
 ### Security
 
@@ -245,6 +325,9 @@ commissioning and the fail-safe; the interaction model with subscriptions, event
 access control; DNS-SD discovery; BDX and OTA; groupcast; and the cluster library generated from
 the CSA data model with the conformance expression for every element.
 
+[Unreleased]: https://github.com/hupe1980/matter-kit/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/hupe1980/matter-kit/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/hupe1980/matter-kit/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/hupe1980/matter-kit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hupe1980/matter-kit/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/hupe1980/matter-kit/releases/tag/v0.1.0

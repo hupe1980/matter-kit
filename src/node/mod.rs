@@ -115,6 +115,9 @@ mod sealed {
     pub trait Sealed {}
 }
 
+/// Receives one audit event: which event, the fabric it belongs to, and its encoded data.
+pub type AuditSink<'s> = dyn FnMut(crate::im::EventId, FabricIndex, Result<&[u8]>) + 's;
+
 /// The Access Control cluster, as the runtime reaches it.
 ///
 /// Implemented for [`AccessControl`](crate::clusters::access_control::AccessControl) and
@@ -133,9 +136,9 @@ pub trait AccessList: sealed::Sealed {
         subject: NodeId,
         ctx: &InteractionContext<'_>,
     ) -> Result<()>;
-    /// Every change since the last call, each as an encoded `AccessControlEntryChanged` payload
-    /// and the fabric it belongs to (§9.10.9.1).
-    fn drain_changes(&self, each: &mut dyn FnMut(FabricIndex, Result<&[u8]>));
+    /// Every change since the last call: the event (`AccessControlEntryChanged`, §9.10.9.1, or
+    /// `AuxiliaryAccessUpdated`, §9.10.9.4), the fabric it belongs to, and its encoded data.
+    fn drain_changes(&self, each: &mut AuditSink<'_>);
 }
 
 impl<C: Config, const N: usize, const S: usize, const T: usize> sealed::Sealed
@@ -152,7 +155,11 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> AccessList
         Self: 'b;
 
     fn access<'b>(&'b self, node: Node<'b>, subject: &'b SubjectDescriptor) -> Self::Access<'b> {
-        AclAccess::new(self.acl(), node, subject)
+        let access = AclAccess::new(self.acl(), node, subject);
+        match self.auxiliary() {
+            Some(auxiliary) => access.with_auxiliary(auxiliary),
+            None => access,
+        }
     }
 
     fn grant_admin(
@@ -164,7 +171,14 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> AccessList
         self.add_admin_for_fabric(fabric, subject, ctx)
     }
 
-    fn drain_changes(&self, each: &mut dyn FnMut(FabricIndex, Result<&[u8]>)) {
+    fn drain_changes(&self, each: &mut AuditSink<'_>) {
+        self.take_auxiliary_updates(&mut |fabric, encoded| {
+            each(
+                crate::clusters::access_control::AUXILIARY_ACCESS_UPDATED,
+                fabric,
+                encoded,
+            );
+        });
         for change in self.take_changes() {
             let mut buf = [0u8; crate::dm::events::EVENT_DATA_MAX];
             let mut w =
@@ -172,7 +186,11 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> AccessList
             let encoded = change
                 .encode(&mut w, crate::tlv::Tag::Context(7))
                 .and_then(|()| w.finish());
-            each(change.fabric_index, encoded);
+            each(
+                crate::clusters::access_control::ACCESS_CONTROL_ENTRY_CHANGED,
+                change.fabric_index,
+                encoded,
+            );
         }
     }
 }
@@ -310,6 +328,9 @@ where
     /// Which groups the node's endpoints are in, so the driver can join their multicast
     /// addresses (§2.5.6.2). `None` for a node with no Groups cluster.
     pub memberships: Option<&'a dyn GroupTable>,
+    /// The Groupcast cluster (§11.27), so the driver joins its addresses and the runtime
+    /// reports its test mode. `None` for a node without one.
+    pub groupcast: Option<&'a dyn crate::clusters::groupcast::Groupcasting>,
 }
 
 impl<C, K, G, H, Ac, Gk, Ev, V, const F: usize> core::fmt::Debug
@@ -328,6 +349,7 @@ where
         f.debug_struct("Device")
             .field("node", &self.node)
             .field("groups", &self.memberships.is_some())
+            .field("groupcast", &self.groupcast.is_some())
             .finish_non_exhaustive()
     }
 }

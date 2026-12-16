@@ -7,7 +7,8 @@ weight = 1
 Matter is a smart-home application protocol published by the Connectivity Standards
 Alliance. It is the layer that lets a light bulb from one vendor be controlled by a hub from
 another, and it is what "Works with Apple Home / Google Home / Alexa / SmartThings" means
-when a box says so. This crate targets **specification 1.6**, approved 2026-06-16.
+when a box says so. This crate targets **Matter 1.6.1**: the 1.6 specification of 2026-06-16 and its 1.6.1 data
+model.
 
 Matter does not invent a radio. It runs over Wi-Fi, Ethernet and Thread, all carried on
 IPv6, and uses Bluetooth Low Energy only to get a device onto a network in the first place.

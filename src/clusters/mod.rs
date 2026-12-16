@@ -26,6 +26,7 @@
 //!     self as netcomm, Capabilities, EthernetDriver, NetworkCommissioning,
 //! };
 //! use matter_kit::clusters::Descriptor;
+//! use matter_kit::clusters::generated::device_types;
 //! use matter_kit::commissioning::window::CommissioningWindow;
 //! use matter_kit::commissioning::failsafe::{BasicCommissioningInfo, FailSafe};
 //! use matter_kit::dm::{Endpoint, Node};
@@ -48,7 +49,7 @@
 //! // §9.5 requires every endpoint to declare at least one device type. It lives on the
 //! // endpoint rather than on the Descriptor cluster, because access control matches ACL
 //! // targets against it too and the two must not be able to disagree.
-//! const ROOT_NODE: &[DeviceType] = &[DeviceType::new(0x0016, 3)];
+//! const ROOT_NODE: &[DeviceType] = &[device_types::ROOT_NODE.entry()];
 //! let endpoints = [Endpoint::new(0, &clusters).with_device_types(ROOT_NODE)];
 //! let node = Node::new(&endpoints);
 //! node.validate().expect("sorted, so the binary searches cannot silently miss");
@@ -108,8 +109,11 @@ pub mod basic_information;
 pub mod binding;
 pub mod bridged_device_basic_information;
 pub mod commissioner_control;
+pub mod commodity_price;
+pub mod commodity_tariff;
 pub mod descriptor;
 pub mod device_energy_management;
+pub mod electrical_grid_conditions;
 pub mod electrical_measurement;
 pub mod energy_evse;
 pub mod ethernet_network_diagnostics;
@@ -119,9 +123,9 @@ pub mod generated;
 #[cfg(feature = "rustcrypto")]
 #[cfg_attr(docsrs, doc(cfg(feature = "rustcrypto")))]
 pub mod group_key_management;
-/// §11.27 is provisional (Core §2.13), and its key material is [`group`](crate::group)'s.
-#[cfg(all(feature = "rustcrypto", feature = "provisional"))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "rustcrypto", feature = "provisional"))))]
+/// Groupcast's key material is [`group`](crate::group)'s, which is cryptography.
+#[cfg(feature = "rustcrypto")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rustcrypto")))]
 pub mod groupcast;
 pub mod groups;
 /// ICD Management needs [`icd`](crate::icd)'s Check-In Protocol, which is cryptography.
@@ -148,6 +152,7 @@ pub mod operational_credentials;
 pub mod ota_provider;
 pub mod ota_requestor;
 pub mod scenes;
+pub mod schedule;
 pub mod software_diagnostics;
 pub mod thermostat_suggestions;
 pub mod thread_network_diagnostics;
@@ -475,6 +480,67 @@ pub fn validate_endpoint(
     found: impl FnMut(crate::dm::device::Defect),
 ) {
     device_type.validate(endpoint, generated::find, found);
+}
+
+/// Checks every endpoint of a node against every device type it claims (§9.2), with the
+/// conditions the node's own structure settles.
+///
+/// What [`validate_endpoint`] cannot see: a device type on one endpoint can make a cluster
+/// mandatory on another. An On/Off Light on endpoint 1 sets the Root Node's
+/// `GroupcastListenerCond`, so endpoint 0 must serve Groupcast with its Listener feature and
+/// Access Control with `AUX`. Also reports a `DeviceTypeList` revision other than the
+/// library's, and a standard device type id the library does not define.
+///
+/// Like [`validate_endpoint`], it is for a device's tests: it reaches the whole generated
+/// library.
+///
+/// ```
+/// # use matter_kit::clusters::{validate_node, descriptor};
+/// # use matter_kit::clusters::generated::device_types as dt;
+/// # use matter_kit::dm::{Endpoint, Node};
+/// let root = [descriptor::cluster()];
+/// let types = [dt::ROOT_NODE.entry()];
+/// let endpoints = [Endpoint::new(0, &root).with_device_types(&types)];
+/// let mut defects = Vec::new();
+/// validate_node(&Node::new(&endpoints), |d| defects.push(d.to_string()));
+/// assert!(defects.iter().any(|d| d.contains("Access Control")));
+/// ```
+pub fn validate_node(
+    node: &crate::dm::Node<'_>,
+    mut found: impl FnMut(crate::dm::device::NodeDefect),
+) {
+    use crate::dm::device::{NodeConditions, NodeDefect};
+    let conditions = NodeConditions::new(node, generated::device_types::find);
+    for endpoint in node.endpoints {
+        for claimed in endpoint.device_types {
+            let Some(device_type) = generated::device_types::find(claimed.device_type) else {
+                // The top 16 bits are a vendor prefix: a manufacturer-specific device type
+                // has no entry here, and that is not a defect.
+                if claimed.device_type >> 16 == 0 {
+                    found(NodeDefect::UnknownDeviceType {
+                        endpoint: endpoint.id,
+                        device_type: claimed.device_type,
+                    });
+                }
+                continue;
+            };
+            if claimed.revision != device_type.revision {
+                found(NodeDefect::WrongRevision {
+                    endpoint: endpoint.id,
+                    device_type,
+                    found: claimed.revision,
+                });
+            }
+            device_type.validate_with(endpoint, generated::find, &conditions, |defect| {
+                found(NodeDefect::Furnishing {
+                    endpoint: endpoint.id,
+                    device_type,
+                    defect,
+                    because: conditions.because(device_type, &defect),
+                });
+            });
+        }
+    }
 }
 
 /// Whether an endpoint is furnished for a device type it claims.

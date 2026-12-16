@@ -142,3 +142,9 @@ pre code { background: none; border: 0; padding: 0; }
 .site-footer { border-top: 1px solid var(--border); padding-block: 2rem 3rem; color: var(--fg-muted); font-size: .9rem; }
 .site-footer p { margin: .35rem 0; }
 .fine { font-size: .82rem; max-width: 70ch; }
+
+// The landing page's questions: closed by default, one line each until opened.
+.faq { padding-block: 2rem; }
+.faq details { border-bottom: 1px solid var(--border); padding-block: .75rem; }
+.faq summary { cursor: pointer; font-weight: 600; }
+.faq details p { color: var(--fg-muted); margin: .5rem 0 0; max-width: 70ch; }

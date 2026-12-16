@@ -40,6 +40,9 @@ pub fn words(name: &str) -> Vec<String> {
             Some(chars[index - 1])
         };
         let next = chars.get(index + 1).copied();
+        // A plural acronym — "DayEntryIDs", "NOCs" — is one word: the lowercase that follows
+        // the run is a lone `s` closing it, not the start of the next word.
+        let plural = next == Some('s') && chars.get(index + 2).is_none_or(|c| !c.is_lowercase());
         let starts_word = match previous {
             None => false,
             Some(previous) => {
@@ -49,7 +52,8 @@ pub fn words(name: &str) -> Vec<String> {
                     || (previous.is_numeric() && ch.is_alphabetic())
                     || (previous.is_uppercase()
                         && ch.is_uppercase()
-                        && next.is_some_and(char::is_lowercase))
+                        && next.is_some_and(char::is_lowercase)
+                        && !plural)
             }
         };
         if starts_word && !current.is_empty() {
@@ -173,6 +177,9 @@ mod tests {
     #[test]
     fn identifiers_come_out_legal() {
         assert_eq!(snake("On/Off"), "on_off");
+        assert_eq!(snake("DayEntryIDs"), "day_entry_ids");
+        assert_eq!(screaming("NOCs"), "NOCS");
+        assert_eq!(snake("IDsUsed"), "ids_used");
         assert_eq!(snake("Level Control"), "level_control");
         assert_eq!(screaming("StartUpOnOff"), "START_UP_ON_OFF");
         assert_eq!(pascal("Level Control"), "LevelControl");

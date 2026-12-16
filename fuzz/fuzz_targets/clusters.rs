@@ -263,7 +263,7 @@ fuzz_target!(|data: &[u8]| {
 });
 
 const DEVICE_TYPES: &[matter_kit::clusters::descriptor::DeviceType] =
-    &[matter_kit::clusters::descriptor::DeviceType::new(0x0016, 3)];
+    &[matter_kit::clusters::generated::device_types::ROOT_NODE.entry()];
 
 fn request_context<'a>(
     request: &InvokeRequest<'_>,

@@ -379,10 +379,9 @@ fn check(verdict: Conformance, present: bool, element: Element, found: &mut impl
         Conformance::Mandatory if !present => found(Defect::Missing(element)),
         Conformance::Disallowed if present => found(Defect::Disallowed(element)),
         // "Provisional means off" is the crate's ninth rule, and this is the only place it can
-        // be enforced rather than asserted. The `provisional` feature gates the modules whose
-        // *whole* subject is provisional — the Groupcast cluster — but most provisional elements
-        // sit inside a cluster that is otherwise certifiable, and for those the feature has
-        // nothing to gate. So the verdict does the work: a `P` element a device furnishes is a
+        // be enforced rather than asserted. The `provisional` feature gates the constructors that
+        // furnish provisional elements, but most provisional elements sit inside a cluster that
+        // is otherwise certifiable, and for those the feature has nothing to gate. So the verdict does the work: a `P` element a device furnishes is a
         // defect unless the build asked for provisional mechanisms.
         #[cfg(not(feature = "provisional"))]
         Conformance::Provisional if present => found(Defect::Provisional(element)),

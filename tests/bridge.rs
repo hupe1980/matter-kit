@@ -108,7 +108,9 @@ fn bridge(lamps: &[Lamp; 2]) -> Bridge<'_> {
         descriptor::cluster(), // 0x001D
         basic.descriptor(),    // 0x0039
     ]));
-    let types: &'static [DeviceType] = Box::leak(Box::new([DeviceType::new(0x0013, 3)]));
+    let types: &'static [DeviceType] = Box::leak(Box::new([
+        matter_kit::clusters::generated::device_types::BRIDGED_NODE.entry(),
+    ]));
     let endpoints: &'static [Endpoint<'static>] = Box::leak(Box::new([
         Endpoint::new(0, root),
         Endpoint::new(1, root),

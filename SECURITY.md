@@ -56,13 +56,14 @@ specification forbids or refuses one it requires.
 | Property | How | Checked by |
 |---|---|---|
 | No memory-unsafe code | `unsafe_code = "forbid"` crate-wide, with **no exception** anywhere | the compiler, on every build |
-| No panic on network input | `unwrap`, `expect`, `panic`, slice indexing and unchecked arithmetic are `deny` in the manifest; every parser returns an error | clippy in CI, and <!-- stats:fuzz-targets -->27<!-- /stats --> fuzz targets |
+| No panic on network input | `unwrap`, `expect`, `panic`, slice indexing and unchecked arithmetic are `deny` in the manifest; every parser returns an error | clippy in CI, and <!-- stats:fuzz-targets -->28<!-- /stats --> fuzz targets |
 | Keys are handles | signing and ECDH happen behind `KeyStore`; an operational private key can live in a secure element and never enter the crate's address space | the type — there is no accessor that yields one |
 | Secrets do not outlive their use | `zeroize` on every key type; `subtle` for every comparison that could leak a MIC one byte at a time | review, and the types themselves |
 | Resource exhaustion is a value, not an abort | fixed-capacity tables answer `NoSpace`/`Busy`, which become `RESOURCE_EXHAUSTED` on the wire | the fuzz targets assert the tables stay inside their capacity |
 | A build that cannot be certified does not compile | every table asserts, at compile time, that it can keep the per-fabric promises the node advertises | `tests/capacity.rs`, and a `compile_fail` doctest |
 | A removed or rolled-back fabric leaves nothing | `node::Runtime` drops its sessions (after the reply), subscriptions and window, and every cluster forgets it through `Lifecycle`; a lapsed fail-safe is rolled back on its own timer | `tests/node_runtime.rs` |
 | One session's state is never another's | chunked reads, CSR state and attestation challenges are keyed to the exchange or session they belong to | `tests/node_runtime.rs` |
+| Groupcast test mode reports to one fabric | a test-mode event is recorded only for traffic on the fabric that started the test, and is fabric-sensitive in the event log | `tests/node_runtime.rs` |
 | Provisional mechanisms are off unless asked for | `Cluster::validate` reports a defect for any element the specifications call provisional, unless the `provisional` feature is on | `tests/provisional.rs` |
 | Dependencies are few and checked | <!-- stats:deps-no-std -->12<!-- /stats --> crates in a `no_std` build, <!-- stats:deps-rustcrypto -->48<!-- /stats --> with the software cryptographic backend; `cargo-deny` gates licences and advisories, with `yanked = "deny"` | CI |
 | Builds are hermetic | generated code is committed and diff-checked; no `build.rs`, no code generation and no network in `cargo build` | CI |

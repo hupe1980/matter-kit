@@ -54,10 +54,10 @@
  "url":{{ config.base_url | json_encode | safe }},
  "codeRepository":{{ config.extra.repo | json_encode | safe }},
  "programmingLanguage":{"@type":"ComputerLanguage","name":"Rust"},
- "license":"https://spdx.org/licenses/Apache-2.0.html",
+ "license":["https://spdx.org/licenses/MIT.html","https://spdx.org/licenses/Apache-2.0.html"],
  "author":{"@type":"Person","name":{{ config.author | json_encode | safe }}},
  "applicationCategory":"DeveloperApplication",
- "keywords":"Matter, CSA, smart home, Rust, no_std, embedded, Thread, IoT, protocol"}
+ "keywords":"Matter, Matter 1.6.1, CSA, smart home, Rust, no_std, embedded, Thread, IoT, protocol, energy management, EVSE"}
 </script>
 {%- endif %}
 </head>

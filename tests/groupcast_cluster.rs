@@ -1,4 +1,4 @@
-//! The Groupcast cluster (Core §11.27). **Provisional.**
+//! The Groupcast cluster (Core §11.27).
 //!
 //! One command where there used to be three clusters' worth of choreography: `JoinGroup` takes
 //! the group, the endpoints, the key set and the key, and leaves the node able to send and
@@ -14,7 +14,7 @@
 //! * One fabric may use at most **half** the membership table (§11.27.6.1), so the first
 //!   ecosystem to commission cannot leave the second unable to form a group at all.
 
-#![cfg(all(feature = "std", feature = "rustcrypto", feature = "provisional"))]
+#![cfg(all(feature = "std", feature = "rustcrypto"))]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -34,6 +34,7 @@ use matter_kit::clusters::groupcast::{
     MulticastAddrPolicyEnum,
 };
 use matter_kit::dm::access::Privilege;
+use matter_kit::dm::spec::Optional;
 use matter_kit::dm::{ClusterDescriptor, Endpoint, Node};
 use matter_kit::fabric::CompressedFabricId;
 use matter_kit::group::keys::GroupKeys;
@@ -74,9 +75,7 @@ struct Fixture {
 
 fn fixture(feature_map: u32) -> Fixture {
     let conforming = Box::leak(Box::new(
-        // Every element of §11.27 is `P`, so a device that implements the cluster has to say
-        // which of it it serves — there is no mandatory core to fall back on.
-        Cluster::conforming(feature_map, &gc::OPTIONAL).expect("sized"),
+        Cluster::conforming(feature_map, &Optional::NONE).expect("sized"),
     ));
     let clusters: &'static [ClusterDescriptor<'static>] =
         Box::leak(Box::new([conforming.descriptor()]));
@@ -900,5 +899,178 @@ fn a_command_with_no_accessing_fabric_is_refused() {
             &InteractionContext::default()
         ),
         Err(Status::UnsupportedAccess)
+    );
+}
+
+// --- §11.27.7.6: test mode --------------------------------------------------------------------
+
+/// A `GroupcastTesting` payload.
+fn testing(operation: u8, seconds: Option<u16>) -> Vec<u8> {
+    let mut buf = [0u8; 32];
+    let mut w = TlvWriter::new_in(&mut buf, ContainerKind::Structure);
+    w.start_structure(Tag::Context(1)).unwrap();
+    w.unsigned(Tag::Context(0), u64::from(operation)).unwrap();
+    if let Some(seconds) = seconds {
+        w.unsigned(Tag::Context(1), u64::from(seconds)).unwrap();
+    }
+    w.end_container().unwrap();
+    w.finish().unwrap().to_vec()
+}
+
+fn fabric_under_test(
+    fixture: &Fixture,
+    cluster: &Cluster<'_>,
+    ctx: &InteractionContext<'_>,
+) -> u64 {
+    let bytes = fixture.read(cluster, gc::FABRIC_UNDER_TEST, ctx).unwrap();
+    match TlvReader::new(&bytes)
+        .next_element()
+        .unwrap()
+        .unwrap()
+        .value
+    {
+        Value::Unsigned(v) => v,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn test_mode_names_its_fabric_until_it_runs_out() {
+    use matter_kit::clusters::groupcast::{Groupcasting, TestMode};
+    use matter_kit::platform::{Duration, Instant};
+    let fixture = fixture(FEATURE_LISTENER);
+    let cluster = fixture.cluster();
+    let start = Instant::from_micros(1_000_000);
+    let ctx = admin(F2).at(start);
+    assert_eq!(fabric_under_test(&fixture, &cluster, &ctx), 0);
+
+    fixture
+        .invoke(&cluster, gc::GROUPCAST_TESTING, &testing(1, Some(10)), &ctx)
+        .unwrap();
+    assert_eq!(fabric_under_test(&fixture, &cluster, &ctx), u64::from(F2.0));
+    assert_eq!(cluster.under_test(TestMode::Listener, start), Some(F2));
+    assert_eq!(cluster.under_test(TestMode::Sender, start), None);
+
+    let later = admin(F2).at(start.saturating_add(Duration::from_secs(10)));
+    assert_eq!(
+        fabric_under_test(&fixture, &cluster, &later),
+        0,
+        "ten seconds, then off"
+    );
+}
+
+#[test]
+fn test_mode_is_refused_outside_its_range_and_its_features() {
+    let fixture = fixture(FEATURE_LISTENER);
+    let cluster = fixture.cluster();
+    let ctx = admin(F1);
+    for (operation, seconds) in [(1, Some(9)), (1, Some(1201)), (2, None), (3, None)] {
+        assert_eq!(
+            fixture.invoke(
+                &cluster,
+                gc::GROUPCAST_TESTING,
+                &testing(operation, seconds),
+                &ctx
+            ),
+            Err(Status::ConstraintError),
+            "operation {operation}, {seconds:?} seconds"
+        );
+    }
+    assert_eq!(fabric_under_test(&fixture, &cluster, &ctx), 0);
+}
+
+#[test]
+fn disabling_test_mode_drops_what_it_queued() {
+    use matter_kit::clusters::groupcast::{GroupcastTestResultEnum, Groupcasting, TestEvent};
+    let fixture = fixture(FEATURE_LISTENER | FEATURE_SENDER);
+    let cluster = fixture.cluster();
+    let ctx = admin(F1);
+    fixture
+        .invoke(&cluster, gc::GROUPCAST_TESTING, &testing(2, None), &ctx)
+        .unwrap();
+    cluster.record(F1, &TestEvent::new(GroupcastTestResultEnum::SendFailure));
+    fixture
+        .invoke(&cluster, gc::GROUPCAST_TESTING, &testing(0, None), &ctx)
+        .unwrap();
+    let mut drained = 0;
+    cluster.take_test_events(&mut |_, _| drained += 1);
+    assert_eq!(drained, 0);
+    assert_eq!(fabric_under_test(&fixture, &cluster, &ctx), 0);
+}
+
+#[test]
+fn a_test_event_encodes_only_what_it_knows() {
+    use matter_kit::clusters::groupcast::{GroupcastTestResultEnum, Groupcasting, TestEvent};
+    let fixture = fixture(FEATURE_LISTENER);
+    let cluster = fixture.cluster();
+    cluster.record(
+        F1,
+        &TestEvent {
+            group: Some(GroupId(7)),
+            endpoint: Some(1),
+            access_allowed: Some(false),
+            ..TestEvent::new(GroupcastTestResultEnum::Success)
+        },
+    );
+    let mut fields = Vec::new();
+    cluster.take_test_events(&mut |fabric, encoded| {
+        assert_eq!(fabric, F1);
+        let mut reader = TlvReader::new_in(encoded.unwrap(), ContainerKind::Structure);
+        reader.next_element().unwrap().unwrap();
+        loop {
+            let field = reader.next_element().unwrap().unwrap();
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            let value = match field.value {
+                Value::Unsigned(v) => v,
+                Value::Bool(b) => u64::from(b),
+                other => panic!("unexpected {other:?}"),
+            };
+            fields.push((field.tag.context().unwrap(), value));
+        }
+    });
+    assert_eq!(
+        fields,
+        [(2, 7), (3, 1), (6, 0), (7, 0)],
+        "group, endpoint, access denied, Success"
+    );
+}
+
+#[test]
+fn a_listener_joins_one_address_for_every_iana_group_and_one_per_per_group_group() {
+    use matter_kit::clusters::groupcast::Groupcasting;
+    let fixture = fixture(FEATURE_LISTENER | FEATURE_PER_GROUP_ADDRESS);
+    let cluster = fixture.cluster();
+    let ctx = admin(F1);
+    for (group, policy) in [(1u16, 0u8), (2, 0), (3, 1)] {
+        fixture
+            .invoke(
+                &cluster,
+                gc::JOIN_GROUP,
+                &join(
+                    group,
+                    &[1],
+                    group,
+                    Some(&[group as u8; 16]),
+                    None,
+                    Some(policy),
+                    None,
+                ),
+                &ctx,
+            )
+            .unwrap();
+    }
+    let mut addresses = Vec::new();
+    cluster.addresses(&|_| Some(matter_kit::msg::FabricId(0x1122)), &mut |a| {
+        addresses.push(a.addr)
+    });
+    assert_eq!(
+        addresses,
+        [
+            matter_kit::group::IANA_MULTICAST.addr,
+            matter_kit::group::multicast_address(matter_kit::msg::FabricId(0x1122), GroupId(3))
+                .addr,
+        ]
     );
 }

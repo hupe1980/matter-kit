@@ -60,9 +60,9 @@ use crate::tlv::{ContainerKind, Tag, TlvWriter};
 
 /// Who is asking, and what they may have.
 ///
-/// A trait rather than a concrete type because the answer comes from the Access Control
-/// cluster (§9.10), which does not exist yet — and because making it a parameter is what
-/// lets §8.4.3.2's check *ordering* be tested without one.
+/// A trait rather than a concrete type so that §8.4.3.2's check *ordering* can be tested
+/// without an Access Control List. A node answers it with [`AclAccess`](crate::acl::AclAccess),
+/// which consults the entries the Access Control cluster (§9.10) manages.
 pub trait AccessControl {
     /// Whether the subject holds `required` over this path.
     ///

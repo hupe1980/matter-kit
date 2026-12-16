@@ -1,6 +1,6 @@
 +++
 title = "Groups"
-description = "Groupcast: one multicast message to twenty lights, the keys that secure it, and the replay protection that replaces a session."
+description = "Matter Groupcast: one multicast message to twenty lights, the keys that secure it, the replay protection that replaces a session, and the auxiliary ACL."
 weight = 12
 +++
 
@@ -64,23 +64,28 @@ that is established; it is a membership that happens to still hold.
 
 ## Configuring it
 
-Two clusters, and in 1.6 a third that replaces both.
+Two clusters, and a third that replaces both.
 
 **Group Key Management** (§11.2) is where an administrator installs key sets and maps groups to
 them. The rule that matters is what comes back out: §11.2.7.2 replaces every epoch key with null
 in a `KeySetRead`. An administrator can write a key and learn that one exists; it cannot read it
 back.
 
-**Groupcast** (§11.27, provisional) is 1.6's replacement for the pair. `JoinGroup` takes the
-group, the endpoints, the key set and the key in one command, and the node is immediately part of
-the group at the message layer. Two of its rules are worth knowing:
+**Groupcast** (§11.27) replaces the pair. `JoinGroup` takes the group, the endpoints, the key set
+and the key in one command, and the node is immediately part of the group at the message layer.
+Four of its rules are worth knowing:
 
 * A **sender** joins with an empty endpoint list and a **listener** with at least one. §11.27.4.2:
   "Being a sender does not imply the ability to listen." Accepting either shape from either kind
   of device makes a group that looks configured and never works.
 * Every group may share the IANA-assigned `FF05::FA`, so three groups cost one multicast
   subscription rather than three. `PerGroup` addresses stay available for listeners whose radio
-  should do the filtering.
+  should do the filtering. Give the cluster to `node::Device::groupcast` and the driver joins
+  them.
+* A membership with `HasAuxiliaryACL` lets its group operate its endpoints without an ACL entry
+  (§11.27.10). Build Access Control `with_auxiliary` and serve `cluster_with_auxiliary()`.
+* Since Matter 1.6.1 a node whose endpoints serve Groups must serve Groupcast as a listener, and
+  one that serves Binding as a sender. `clusters::validate_node` says which endpoint demanded it.
 
 ## Read next
 
