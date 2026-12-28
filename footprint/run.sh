@@ -23,8 +23,8 @@ IMAGE="$HERE/target/$TARGET/release/matter-kit-footprint"
 
 # Regression gates, not specification limits: a little above what it costs today, so that a
 # change which adds ten kilobytes has to say so out loud. Raise them deliberately.
-FLASH_BUDGET=${FLASH_BUDGET:-102400}   # 100 KiB of .text + .rodata
-RAM_BUDGET=${RAM_BUDGET:-49152}        # 48 KiB of .bss
+FLASH_BUDGET=${FLASH_BUDGET:-245760}   # 240 KiB of .text + .rodata
+RAM_BUDGET=${RAM_BUDGET:-94208}        # 92 KiB of .bss
 
 # `llvm-size` and `llvm-nm` come with the `llvm-tools` rustup component rather than with
 # cargo, so they are found through the toolchain rather than on PATH.
@@ -85,7 +85,7 @@ printf '\n%-28s %9s  %s\n' "section" "bytes" "what it is"
 printf '%-28s %9d  %s\n' ".text" "$text" "code"
 printf '%-28s %9d  %s\n' ".rodata" "$rodata" "the const data model, and every specification table"
 printf '%-28s %9d  %s\n' ".data" "$data" "initialised statics"
-printf '%-28s %9d  %s\n' ".bss" "$bss" "the node's tables, sized by Config, plus four buffers"
+printf '%-28s %9d  %s\n' ".bss" "$bss" "the node's tables, sized by Config, and the buffers"
 printf '\n%-28s %9d  (budget %d)\n' "flash" "$flash" "$FLASH_BUDGET"
 printf '%-28s %9d  (budget %d)\n' "RAM" "$ram" "$RAM_BUDGET"
 

@@ -102,6 +102,24 @@ impl Identifying for NeverIdentifying {
     }
 }
 
+/// What this node knows about group keys, for §1.3.7.1.3's step 2.
+///
+/// A groupcast is encrypted, so an endpoint that joined a group with no key would report a
+/// membership that can never be used. [`crate::group::GroupKeys`] in a `RefCell` answers this.
+pub trait GroupMaterial: core::fmt::Debug {
+    /// Whether `fabric` has mapped `group` to a key set this node holds.
+    fn has_key(&self, fabric: FabricIndex, group: GroupId) -> bool;
+}
+
+#[cfg(feature = "rustcrypto")]
+impl<C: crate::config::Config, const KS: usize, const GM: usize> GroupMaterial
+    for RefCell<crate::group::GroupKeys<C, KS, GM>>
+{
+    fn has_key(&self, fabric: FabricIndex, group: GroupId) -> bool {
+        self.borrow().is_mapped(fabric, group)
+    }
+}
+
 /// The Groups cluster's table.
 ///
 /// `N` is the total across every fabric. §1.3 gives no minimum, but a device type usually
@@ -114,6 +132,7 @@ pub struct Groups<'a, const N: usize, I: Identifying = NeverIdentifying, S: Scen
     names: bool,
     identifying: &'a I,
     scenes: &'a S,
+    keys: Option<&'a dyn GroupMaterial>,
 }
 
 impl<const N: usize> Groups<'static, N, NeverIdentifying, NoScenes> {
@@ -140,7 +159,18 @@ impl<'a, const N: usize, I: Identifying, S: ScenePurge> Groups<'a, N, I, S> {
             names,
             identifying,
             scenes,
+            keys: None,
         }
+    }
+
+    /// Refuses a group `keys` has no key for with `UNSUPPORTED_ACCESS`, as §1.3.7.1.3 asks of
+    /// every node that needs a key to hear one.
+    ///
+    /// On a node built from [`crate::node::Tables`] that is `&tables.group_keys`.
+    #[must_use]
+    pub const fn with_keys(mut self, keys: &'a dyn GroupMaterial) -> Self {
+        self.keys = Some(keys);
+        self
     }
 
     /// The descriptor for an instance, derived from the specification's tables.
@@ -216,11 +246,16 @@ impl<'a, const N: usize, I: Identifying, S: ScenePurge> Groups<'a, N, I, S> {
         self.scenes.remove_grouped_scenes(fabric);
     }
 
-    /// §1.3.7.1's steps 1–5.
-    fn add(&self, fabric: FabricIndex, group: GroupId, name: &str) -> Status {
+    /// §1.3.7.1.3's steps 1–5, and §1.3.7.6.3's 2–6. They differ for a group the endpoint is
+    /// already in: `AddGroup` renames it, `AddGroupIfIdentifying` leaves it as it is.
+    fn add(&self, fabric: FabricIndex, group: GroupId, name: &str, rename: bool) -> Status {
         // Step 1. "min 1": group 0 is the null group and is not a group to join.
         if group.0 == 0 || name.len() > NAME_MAX {
             return Status::ConstraintError;
+        }
+        // Step 2.
+        if self.keys.is_some_and(|keys| !keys.has_key(fabric, group)) {
+            return Status::UnsupportedAccess;
         }
         let mut stored = [0u8; NAME_MAX];
         // "If the server does not support group names, the GroupName field SHALL be ignored."
@@ -237,8 +272,10 @@ impl<'a, const N: usize, I: Identifying, S: ScenePurge> Groups<'a, N, I, S> {
             .iter_mut()
             .find(|m| m.fabric == fabric && m.group == group)
         {
-            existing.name = stored;
-            existing.name_len = len;
+            if rename {
+                existing.name = stored;
+                existing.name_len = len;
+            }
             return Status::Success;
         }
         // Step 4.
@@ -326,17 +363,20 @@ impl<const N: usize, I: Identifying, S: ScenePurge> ClusterHandler for Groups<'_
                 let decoded: spec_groups::AddGroupIfIdentifyingFields<'_> =
                     super::decode_fields(fields.ok_or(StatusIb::from(Status::InvalidCommand))?)?;
                 // §1.3.7.6: the conditional form does nothing at all unless the endpoint is
-                // identifying itself, and says nothing either way — the specification defines
-                // no response command for it, so even a unicast gets only a status.
-                if self.identifying.is_identifying() {
-                    self.add(fabric, decoded.group_id, decoded.group_name);
+                // identifying itself, and there is no response command for it: the outcome is the
+                // command's status.
+                if !self.identifying.is_identifying() {
+                    return Ok(None);
                 }
-                Ok(None)
+                match self.add(fabric, decoded.group_id, decoded.group_name, false) {
+                    Status::Success => Ok(None),
+                    status => Err(status.into()),
+                }
             }
             ADD_GROUP => {
                 let decoded: spec_groups::AddGroupFields<'_> =
                     super::decode_fields(fields.ok_or(StatusIb::from(Status::InvalidCommand))?)?;
-                let status = self.add(fabric, decoded.group_id, decoded.group_name);
+                let status = self.add(fabric, decoded.group_id, decoded.group_name, true);
                 if !answer {
                     return Ok(None);
                 }
@@ -445,6 +485,51 @@ impl<const N: usize, I: Identifying, S: ScenePurge> ClusterHandler for Groups<'_
             }
             _ => Err(Status::UnsupportedCommand.into()),
         }
+    }
+}
+
+#[cfg(feature = "rustcrypto")]
+impl<const N: usize, I: Identifying, S: ScenePurge> Groups<'_, N, I, S> {
+    /// The groups `endpoint` is in, as Group Key Management reports them and the node joins them
+    /// (Core §11.2.7.4). `endpoint` is where this cluster is.
+    #[must_use]
+    pub const fn on_endpoint(&self, endpoint: crate::im::EndpointId) -> OnEndpoint<'_, Self> {
+        OnEndpoint {
+            groups: self,
+            endpoint,
+        }
+    }
+}
+
+#[cfg(feature = "rustcrypto")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rustcrypto")))]
+/// A [`Groups`] cluster and the endpoint it is on, made by [`Groups::on_endpoint`].
+#[derive(Debug)]
+pub struct OnEndpoint<'g, T> {
+    groups: &'g T,
+    endpoint: crate::im::EndpointId,
+}
+
+#[cfg(feature = "rustcrypto")]
+impl<const N: usize, I: Identifying, S: ScenePurge> super::group_key_management::GroupTable
+    for OnEndpoint<'_, Groups<'_, N, I, S>>
+{
+    fn memberships(&self, each: &mut dyn FnMut(FabricIndex, GroupId, crate::im::EndpointId)) {
+        for membership in self.groups.memberships().iter() {
+            each(membership.fabric, membership.group, self.endpoint);
+        }
+    }
+
+    fn name(
+        &self,
+        fabric: FabricIndex,
+        group: GroupId,
+    ) -> Option<super::group_key_management::GroupName> {
+        self.groups
+            .memberships()
+            .iter()
+            .find(|m| self.groups.names && m.fabric == fabric && m.group == group)
+            .and_then(|m| m.name().try_into().ok())
     }
 }
 

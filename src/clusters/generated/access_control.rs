@@ -430,7 +430,9 @@ impl<'a> FromTlv<'a> for AccessControlEntryStruct<'a> {
             subjects: subjects.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             targets: targets.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             auxiliary_type,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
@@ -480,7 +482,9 @@ impl<'a> FromTlv<'a> for AccessControlExtensionStruct<'a> {
         }
         Ok(Self {
             data: data.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
@@ -600,7 +604,9 @@ impl<'a> FromTlv<'a> for AccessRestrictionEntryStruct<'a> {
             endpoint: endpoint.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             cluster: cluster.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             restrictions: restrictions.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
@@ -799,6 +805,266 @@ impl<'a> FromTlv<'a> for ReviewFabricRestrictionsResponseFields {
             token: token.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
         })
     }
+}
+
+/// The data of `AccessControlEntryChanged` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AccessControlEntryChangedEvent<'a> {
+    /// `AdminNodeID`, field 1.
+    pub admin_node_id: Nullable<crate::msg::NodeId>,
+    /// `AdminPasscodeID`, field 2.
+    pub admin_passcode_id: Nullable<u16>,
+    /// `ChangeType`, field 3.
+    pub change_type: ChangeTypeEnum,
+    /// `LatestValue`, field 4.
+    pub latest_value: Nullable<AccessControlEntryStruct<'a>>,
+}
+
+impl<'a> ToTlv for AccessControlEntryChangedEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.admin_node_id.to_tlv(w, Tag::Context(1))?;
+        self.admin_passcode_id.to_tlv(w, Tag::Context(2))?;
+        self.change_type.to_tlv(w, Tag::Context(3))?;
+        self.latest_value.to_tlv(w, Tag::Context(4))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for AccessControlEntryChangedEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut admin_node_id = None;
+        let mut admin_passcode_id = None;
+        let mut change_type = None;
+        let mut latest_value = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(1) => {
+                    admin_node_id = Some(<Nullable<crate::msg::NodeId>>::from_tlv(reader, &field)?)
+                }
+                Some(2) => admin_passcode_id = Some(<Nullable<u16>>::from_tlv(reader, &field)?),
+                Some(3) => change_type = Some(<ChangeTypeEnum>::from_tlv(reader, &field)?),
+                Some(4) => {
+                    latest_value = Some(<Nullable<AccessControlEntryStruct<'a>>>::from_tlv(
+                        reader, &field,
+                    )?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            admin_node_id: admin_node_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            admin_passcode_id: admin_passcode_id
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            change_type: change_type.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            latest_value: latest_value.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for AccessControlEntryChangedEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `AccessControlExtensionChanged` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AccessControlExtensionChangedEvent<'a> {
+    /// `AdminNodeID`, field 1.
+    pub admin_node_id: Nullable<crate::msg::NodeId>,
+    /// `AdminPasscodeID`, field 2.
+    pub admin_passcode_id: Nullable<u16>,
+    /// `ChangeType`, field 3.
+    pub change_type: ChangeTypeEnum,
+    /// `LatestValue`, field 4.
+    pub latest_value: Nullable<AccessControlExtensionStruct<'a>>,
+}
+
+impl<'a> ToTlv for AccessControlExtensionChangedEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.admin_node_id.to_tlv(w, Tag::Context(1))?;
+        self.admin_passcode_id.to_tlv(w, Tag::Context(2))?;
+        self.change_type.to_tlv(w, Tag::Context(3))?;
+        self.latest_value.to_tlv(w, Tag::Context(4))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for AccessControlExtensionChangedEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut admin_node_id = None;
+        let mut admin_passcode_id = None;
+        let mut change_type = None;
+        let mut latest_value = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(1) => {
+                    admin_node_id = Some(<Nullable<crate::msg::NodeId>>::from_tlv(reader, &field)?)
+                }
+                Some(2) => admin_passcode_id = Some(<Nullable<u16>>::from_tlv(reader, &field)?),
+                Some(3) => change_type = Some(<ChangeTypeEnum>::from_tlv(reader, &field)?),
+                Some(4) => {
+                    latest_value = Some(<Nullable<AccessControlExtensionStruct<'a>>>::from_tlv(
+                        reader, &field,
+                    )?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            admin_node_id: admin_node_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            admin_passcode_id: admin_passcode_id
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            change_type: change_type.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            latest_value: latest_value.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for AccessControlExtensionChangedEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `FabricRestrictionReviewUpdate` (event `0x02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabricRestrictionReviewUpdateEvent<'a> {
+    /// `Token`, field 0.
+    pub token: u64,
+    /// `Instruction`, field 1.
+    pub instruction: Option<&'a str>,
+    /// `ARLRequestFlowUrl`, field 2.
+    pub arl_request_flow_url: Option<&'a str>,
+}
+
+impl<'a> ToTlv for FabricRestrictionReviewUpdateEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.token.to_tlv(w, Tag::Context(0))?;
+        if let Some(value) = &self.instruction {
+            value.to_tlv(w, Tag::Context(1))?;
+        }
+        if let Some(value) = &self.arl_request_flow_url {
+            value.to_tlv(w, Tag::Context(2))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for FabricRestrictionReviewUpdateEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut token = None;
+        let mut instruction = None;
+        let mut arl_request_flow_url = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => token = Some(<u64>::from_tlv(reader, &field)?),
+                Some(1) => instruction = Some(<&'a str>::from_tlv(reader, &field)?),
+                Some(2) => arl_request_flow_url = Some(<&'a str>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            token: token.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            instruction,
+            arl_request_flow_url,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for FabricRestrictionReviewUpdateEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x02;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `AuxiliaryAccessUpdated` (event `0x03`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AuxiliaryAccessUpdatedEvent {
+    /// `AdminNodeID`, field 0.
+    pub admin_node_id: Nullable<crate::msg::NodeId>,
+}
+
+impl ToTlv for AuxiliaryAccessUpdatedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.admin_node_id.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for AuxiliaryAccessUpdatedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut admin_node_id = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    admin_node_id = Some(<Nullable<crate::msg::NodeId>>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            admin_node_id: admin_node_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for AuxiliaryAccessUpdatedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x03;
+    const PRIORITY: EventPriority = EventPriority::Info;
 }
 
 /// Every attribute the specification defines, with its conformance.

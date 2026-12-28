@@ -22,8 +22,8 @@
 use core::cell::Cell;
 
 use matter_kit::clusters::general_diagnostics::{
-    self, BootReason, DeviceLoad, Diagnostics, GeneralDiagnostics, HardwareFault, InterfaceType,
-    NetworkFault, NetworkInterface, RadioFault, Unknown,
+    self, BootReason, Diagnostics, GeneralDiagnostics, HardwareFault, InterfaceType, NetworkFault,
+    NetworkInterface, RadioFault, Unknown,
 };
 use matter_kit::clusters::software_diagnostics::{
     self, NoMetrics, SoftwareDiagnostics, SoftwareMetrics, ThreadMetrics,
@@ -31,8 +31,8 @@ use matter_kit::clusters::software_diagnostics::{
 use matter_kit::crypto::SymmetricKey;
 use matter_kit::dm::{ClusterDescriptor, Endpoint, Node};
 use matter_kit::im::{
-    AllowAll, ClusterHandler, CommandData, CommandPath, InteractionContext, InvokeResponse,
-    InvokeResponseMessage, Server, Status,
+    AllowAll, ClusterHandler, CommandData, CommandPath, DeviceLoad, InteractionContext,
+    InvokeResponse, InvokeResponseMessage, Server, Status,
 };
 use matter_kit::platform::Instant;
 use matter_kit::tlv::{ContainerKind, Tag, TlvReader, TlvWriter, Value};
@@ -97,17 +97,6 @@ impl Diagnostics for Talkative {
 
     fn active_network_faults(&self, emit: &mut dyn FnMut(NetworkFault)) {
         emit(NetworkFault::NetworkJammed);
-    }
-
-    fn device_load(&self, ctx: &InteractionContext<'_>) -> Option<DeviceLoad> {
-        Some(DeviceLoad {
-            current_subscriptions: 3,
-            // "If no accessing fabric is available, this field SHALL be set to zero."
-            current_subscriptions_for_fabric: if ctx.fabric_index.is_some() { 2 } else { 0 },
-            total_subscriptions_established: 9,
-            total_im_messages_sent: 100,
-            total_im_messages_received: 101,
-        })
     }
 
     fn enable_key(&self) -> Option<&SymmetricKey> {
@@ -461,37 +450,31 @@ fn an_unknown_off_premise_reachability_is_null_and_not_false() {
 }
 
 #[test]
-fn device_load_reports_zero_for_the_fabric_when_there_is_no_accessing_fabric() {
-    // §11.12.5.7: "If no accessing fabric is available, this field SHALL be set to zero." The
-    // other fields are node-wide and stay as they are.
-    let device = Talkative::new();
-    let cluster = GeneralDiagnostics::new(&device, 0);
-    let node = Node::new(general_endpoints());
-
-    let for_fabric = |ctx: &InteractionContext| {
-        let bytes = read(
-            &cluster,
-            node,
-            general_diagnostics::ID,
-            general_diagnostics::DEVICE_LOAD_STATUS,
-            ctx,
-        )
-        .expect("read");
-        let mut reader = TlvReader::new(&bytes);
-        reader.next_element().unwrap().unwrap(); // the struct
-        reader.next_element().unwrap().unwrap(); // CurrentSubscriptions
-        reader
-            .next_element()
-            .unwrap()
-            .unwrap()
-            .unsigned()
-            .expect("CurrentSubscriptionsForFabric")
-    };
-    assert_eq!(
-        for_fabric(&InteractionContext::new().with_fabric(matter_kit::msg::FabricIndex(1))),
-        2
-    );
-    assert_eq!(for_fabric(&InteractionContext::new()), 0);
+fn the_device_load_is_served_even_by_a_device_that_supplies_nothing() {
+    // §11.12.6 makes DeviceLoadStatus mandatory, so it has to answer with no help from the
+    // product. The figures are the ones whoever ran the interaction put in the context.
+    let cluster = GeneralDiagnostics::new(&general_diagnostics::Unknown, 0);
+    let ctx = InteractionContext::new().under(DeviceLoad {
+        current_subscriptions: 3,
+        current_subscriptions_for_fabric: 2,
+        total_subscriptions_established: 9,
+        total_im_messages_sent: 100,
+        total_im_messages_received: 101,
+    });
+    let bytes = read(
+        &cluster,
+        Node::new(general_endpoints()),
+        general_diagnostics::ID,
+        general_diagnostics::DEVICE_LOAD_STATUS,
+        &ctx,
+    )
+    .expect("read");
+    let mut reader = TlvReader::new(&bytes);
+    reader.next_element().unwrap().unwrap(); // the struct
+    for expected in [3, 2, 9, 100, 101] {
+        let field = reader.next_element().unwrap().unwrap();
+        assert_eq!(field.unsigned().unwrap(), expected);
+    }
 }
 
 #[test]

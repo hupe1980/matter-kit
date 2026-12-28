@@ -227,8 +227,11 @@ impl HandshakeRequest {
 pub struct HandshakeResponse {
     /// "the BTP protocol version selected by the server".
     pub version: u8,
-    /// "the maximum ATT_MTU for the connection selected by the server".
-    pub att_mtu: u16,
+    /// The largest packet of the session, header included: what the response table calls
+    /// "Selected ATT_MTU" and §4.19.4.3 the "maximum BTP packet size". It is the segment size,
+    /// with the GATT header already taken off; an ATT_MTU here would have the client write three
+    /// octets more than a characteristic value holds.
+    pub segment_size: u16,
     /// "the maximum receive window size supported by the server".
     pub window: u8,
 }
@@ -244,7 +247,7 @@ impl HandshakeResponse {
         w.u8(OPCODE_HANDSHAKE)?;
         // "Final Protocol Version" in the low nibble; "Reserved … SHALL be set to 0".
         w.u8(self.version & 0x0F)?;
-        w.u16(self.att_mtu)?;
+        w.u16(self.segment_size)?;
         w.u8(self.window)?;
         Ok(w.position())
     }
@@ -257,35 +260,28 @@ impl HandshakeResponse {
         }
         Ok(Self {
             version: r.read_u8()? & 0x0F,
-            att_mtu: r.read_u16()?,
+            segment_size: r.read_u16()?,
             window: r.read_u8()?,
         })
     }
 
     /// What a [`Session`] needs from this handshake.
+    ///
+    /// Held to [`MAX_SEGMENT`] and to what the smallest ATT_MTU carries, whatever a server wrote.
     #[must_use]
     pub const fn params(&self) -> SessionParams {
+        let smallest = MIN_ATT_MTU.saturating_sub(GATT_HEADER);
+        let size = if self.segment_size > MAX_SEGMENT {
+            MAX_SEGMENT
+        } else if self.segment_size < smallest {
+            smallest
+        } else {
+            self.segment_size
+        };
         SessionParams {
-            segment_size: self.segment_size(),
+            segment_size: size as usize,
             window: self.window,
         }
-    }
-
-    /// The segment payload size this session allows: `ATT_MTU - 3`, capped at
-    /// [`MAX_SEGMENT`].
-    #[must_use]
-    pub const fn segment_size(&self) -> usize {
-        let mtu = if self.att_mtu < MIN_ATT_MTU {
-            MIN_ATT_MTU
-        } else {
-            self.att_mtu
-        };
-        let usable = mtu.saturating_sub(GATT_HEADER);
-        (if usable > MAX_SEGMENT {
-            MAX_SEGMENT
-        } else {
-            usable
-        }) as usize
     }
 }
 
@@ -298,7 +294,7 @@ impl HandshakeResponse {
 /// is the seam that says so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionParams {
-    /// The largest segment payload, header excluded.
+    /// The largest packet, header included.
     pub segment_size: usize,
     /// The receive window, in packets.
     pub window: u8,
@@ -330,7 +326,12 @@ pub fn negotiate(
     }
     Ok(HandshakeResponse {
         version,
-        att_mtu: requested.max(MIN_ATT_MTU),
+        // §4.19.4.3: "the minimum of 244 bytes (the maximum characteristic value length of C1
+        // and C2), server's ATT_MTU-3 and ATT_MTU-3 as declared by the client".
+        segment_size: requested
+            .max(MIN_ATT_MTU)
+            .saturating_sub(GATT_HEADER)
+            .min(MAX_SEGMENT),
         window,
     })
 }
@@ -913,7 +914,7 @@ mod tests {
     fn agreed() -> HandshakeResponse {
         HandshakeResponse {
             version: VERSION,
-            att_mtu: 247,
+            segment_size: 244,
             window: 6,
         }
     }
@@ -948,7 +949,7 @@ mod tests {
         let mut buf = [0u8; 16];
         assert_eq!(agreed().encode(&mut buf).expect("encode"), 6);
         assert_eq!(&buf[..3], &[0x65, 0x6C, 4], "version in the low nibble");
-        assert_eq!(&buf[3..5], &[247, 0]);
+        assert_eq!(&buf[3..5], &[244, 0]);
         assert_eq!(buf[5], 6);
         assert_eq!(HandshakeResponse::decode(&buf).expect("decode"), agreed());
     }
@@ -959,12 +960,12 @@ mod tests {
         // BLE chip cannot receive — and §4.19.4.7 says those are lost with no error anywhere.
         let bigger = HandshakeRequest::new(512, 10);
         let result = negotiate(&bigger, 247, 6).expect("negotiate");
-        assert_eq!(result.att_mtu, 247, "the server's is smaller");
+        assert_eq!(result.segment_size, 244, "the server's is smaller");
         assert_eq!(result.window, 6);
 
         // "If the client has no preference, the value may be set to 0."
         let none = HandshakeRequest::new(0, 4);
-        assert_eq!(negotiate(&none, 247, 6).expect("ok").att_mtu, 247);
+        assert_eq!(negotiate(&none, 247, 6).expect("ok").segment_size, 244);
         assert_eq!(negotiate(&none, 247, 6).expect("ok").window, 4);
 
         let mut future = HandshakeRequest::new(247, 4);
@@ -979,17 +980,17 @@ mod tests {
     fn the_segment_size_is_capped_at_the_characteristic_length() {
         // §4.19.4.2 limits C1 and C2 to 244 octets, so a larger ATT_MTU buys nothing and
         // sending more would overrun conformant hardware.
-        assert_eq!(agreed().segment_size(), 244);
+        assert_eq!(agreed().params().segment_size, 244);
         let huge = HandshakeResponse {
-            att_mtu: 517,
+            segment_size: 517,
             ..agreed()
         };
-        assert_eq!(huge.segment_size(), 244);
+        assert_eq!(huge.params().segment_size, 244);
         let minimum = HandshakeResponse {
-            att_mtu: MIN_ATT_MTU,
+            segment_size: 0,
             ..agreed()
         };
-        assert_eq!(minimum.segment_size(), 20, "the BLE 4.0 floor");
+        assert_eq!(minimum.params().segment_size, 20, "the BLE 4.0 floor");
     }
 
     #[test]
@@ -1564,7 +1565,7 @@ mod tests {
         // the configuration where an off-by-one in the header arithmetic turns into an
         // infinite loop rather than a wrong answer.
         let tiny = HandshakeResponse {
-            att_mtu: MIN_ATT_MTU,
+            segment_size: 0,
             ..agreed()
         };
         let mut client = Session::<1280>::new(Role::Client, &tiny.params(), at(0));

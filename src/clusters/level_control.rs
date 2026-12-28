@@ -176,7 +176,12 @@ struct State {
     level: Option<u8>,
     motion: Motion,
     next_tick: Option<Instant>,
+    /// The level last reported, and when.
+    reported: (Option<u8>, Instant),
 }
+
+/// §1.6.6.2: the level is reported at most once a second while it moves.
+const REPORT_EVERY: Duration = Duration::from_secs(1);
 
 /// Level Control, with the device's hooks and whatever On/Off cluster shares the endpoint.
 #[derive(Debug)]
@@ -228,6 +233,7 @@ impl<'a, H: LevelControlHooks, O: OnOffState> LevelControl<'a, H, O> {
                 level: None,
                 motion: Motion::Idle,
                 next_tick: None,
+                reported: (None, Instant::ZERO),
             }),
             options: Cell::new(OptionsBitmap::empty()),
             on_off_transition_time: Cell::new(0),
@@ -643,6 +649,32 @@ impl<H: LevelControlHooks, O: OnOffState> LevelControl<'_, H, O> {
 }
 
 impl<H: LevelControlHooks, O: OnOffState> ClusterHandler for LevelControl<'_, H, O> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        let now = turn.now();
+        self.poll(now);
+        let due = {
+            let mut state = self.state.borrow_mut();
+            let (level, at) = state.reported;
+            // "At most once per second, or at the end of the movement/transition".
+            let due = state.level != level
+                && (state.motion == Motion::Idle
+                    || state.level.is_none()
+                    || level.is_none()
+                    || now >= at.saturating_add(REPORT_EVERY));
+            if due {
+                state.reported = (state.level, now);
+            }
+            due
+        };
+        if due {
+            turn.changed(ID);
+        }
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        self.wake_at()
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,

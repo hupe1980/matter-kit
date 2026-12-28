@@ -15,17 +15,21 @@
     clippy::cast_possible_truncation
 )]
 
+mod common;
+
 use core::cell::RefCell;
 
 use matter_kit::DefaultConfig;
 use matter_kit::acl::{Acl, AuthMode, Auxiliary, Entry, SubjectDescriptor};
 use matter_kit::clusters::access_control::{self, AccessControl};
+use matter_kit::clusters::generated::access_control::AuxiliaryAccessUpdatedEvent;
 use matter_kit::clusters::groupcast::{self as gc, FEATURE_LISTENER, Groupcast};
 use matter_kit::dm::access::Privilege;
 use matter_kit::dm::{ClusterDescriptor, Endpoint, Node};
 use matter_kit::group::keys::GroupKeys;
 use matter_kit::im::{ClusterHandler, InteractionContext, Outcome, Status, WriteOp};
 use matter_kit::msg::{FabricIndex, GroupId, NodeId};
+use matter_kit::platform::Instant;
 use matter_kit::tlv::{ContainerKind, Tag, TlvReader, TlvWriter, Value};
 
 const F1: FabricIndex = FabricIndex(1);
@@ -363,18 +367,17 @@ fn auxiliary_entries_do_not_count_against_the_fabric_limit() {
 fn updates(
     cluster: &AccessControl<'_, DefaultConfig, 20, 4, 3>,
 ) -> Vec<(FabricIndex, Option<u64>)> {
-    let mut found = Vec::new();
-    cluster.take_auxiliary_updates(&mut |fabric, encoded| {
-        let mut reader = TlvReader::new_in(encoded.unwrap(), ContainerKind::Structure);
-        reader.next_element().unwrap().unwrap();
-        let admin = reader.next_element().unwrap().unwrap();
-        let admin = match admin.value {
-            Value::Null => None,
-            _ => Some(admin.unsigned().unwrap()),
-        };
-        found.push((fabric, admin));
-    });
-    found
+    common::events(cluster, Instant::ZERO)
+        .iter()
+        .filter(|event| event.is::<AuxiliaryAccessUpdatedEvent>())
+        .map(|event| {
+            let update = event.get::<AuxiliaryAccessUpdatedEvent>();
+            (
+                event.fabric_index.expect("a fabric-sensitive event"),
+                update.admin_node_id.0.map(|id| id.0),
+            )
+        })
+        .collect()
 }
 
 #[test]

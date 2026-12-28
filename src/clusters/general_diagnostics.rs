@@ -31,8 +31,8 @@ use crate::crypto::{SYMMETRIC_KEY_LENGTH_BYTES, SymmetricKey, ct_eq};
 use crate::dm::spec::{Conforming, Optional};
 use crate::dm::{Resolved, ResolvedCommand};
 use crate::im::{
-    AttributeId, ClusterHandler, ClusterId, CommandId, EventId, InteractionContext, Status,
-    StatusIb,
+    AttributeId, ClusterHandler, ClusterId, CommandId, DeviceLoad, EventId, InteractionContext,
+    Status, StatusIb,
 };
 use crate::tlv::{ContainerKind, Tag, TlvReader, TlvWriter, Value};
 
@@ -252,42 +252,21 @@ impl NetworkInterface<'_> {
     }
 }
 
-/// §11.12.5.7's `DeviceLoadStruct` — how hard the node is working.
-///
-/// "For all the fields, the value SHALL remain at the maximum representable (clamp to max) if
-/// the maximum value is reached." Saturating rather than wrapping, because a counter that
-/// wraps reports a node under no load at the moment it is under the most.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DeviceLoad {
-    /// Active subscriptions across every fabric.
-    pub current_subscriptions: u16,
-    /// Active subscriptions for the accessing fabric alone. "If no accessing fabric is
-    /// available, this field SHALL be set to zero."
-    pub current_subscriptions_for_fabric: u16,
-    /// Subscriptions successfully established since start-up, across every fabric.
-    pub total_subscriptions_established: u32,
-    /// Interaction Model messages sent since start-up, "excluding any retries".
-    pub total_im_messages_sent: u32,
-    /// Interaction Model messages received since start-up, excluding retries.
-    pub total_im_messages_received: u32,
-}
-
-impl DeviceLoad {
-    fn encode(&self, w: &mut TlvWriter<'_>, tag: Tag) -> crate::error::Result<()> {
-        w.start_structure(tag)?;
-        w.unsigned(Tag::Context(0), u64::from(self.current_subscriptions))?;
-        w.unsigned(
-            Tag::Context(1),
-            u64::from(self.current_subscriptions_for_fabric),
-        )?;
-        w.unsigned(
-            Tag::Context(2),
-            u64::from(self.total_subscriptions_established),
-        )?;
-        w.unsigned(Tag::Context(3), u64::from(self.total_im_messages_sent))?;
-        w.unsigned(Tag::Context(4), u64::from(self.total_im_messages_received))?;
-        w.end_container()
-    }
+/// Encodes a [`DeviceLoad`] as §11.12.5.7's `DeviceLoadStruct`.
+fn encode_load(load: &DeviceLoad, w: &mut TlvWriter<'_>, tag: Tag) -> crate::error::Result<()> {
+    w.start_structure(tag)?;
+    w.unsigned(Tag::Context(0), u64::from(load.current_subscriptions))?;
+    w.unsigned(
+        Tag::Context(1),
+        u64::from(load.current_subscriptions_for_fabric),
+    )?;
+    w.unsigned(
+        Tag::Context(2),
+        u64::from(load.total_subscriptions_established),
+    )?;
+    w.unsigned(Tag::Context(3), u64::from(load.total_im_messages_sent))?;
+    w.unsigned(Tag::Context(4), u64::from(load.total_im_messages_received))?;
+    w.end_container()
 }
 
 /// What the device knows about itself, and this crate cannot.
@@ -346,11 +325,6 @@ pub trait Diagnostics {
     /// The network faults currently raised (§11.12.6.8).
     fn active_network_faults(&self, emit: &mut dyn FnMut(NetworkFault)) {
         let _ = emit;
-    }
-
-    /// The node's current load (§11.12.5.7), or `None` to omit the attribute.
-    fn device_load(&self, _ctx: &InteractionContext<'_>) -> Option<DeviceLoad> {
-        None
     }
 
     /// The 128-bit `EnableKey` this device was provisioned with, if any (§11.12.7.1).
@@ -440,6 +414,34 @@ pub const ALL_OPTIONAL: Optional<'static> = Optional {
     ],
 };
 
+/// [`Diagnostics`] for a device that knows how long it has been running and nothing more: a
+/// process on a host, or a first prototype.
+#[derive(Debug)]
+pub struct Uptime<'a, T> {
+    timer: &'a T,
+    started: crate::platform::Instant,
+}
+
+impl<'a, T: crate::platform::Timer> Uptime<'a, T> {
+    /// Counts from now. `timer` is the one the node runs on.
+    #[must_use]
+    pub fn new(timer: &'a T) -> Self {
+        Self {
+            timer,
+            started: timer.now(),
+        }
+    }
+}
+
+impl<T: crate::platform::Timer> Diagnostics for Uptime<'_, T> {
+    fn up_time(&self) -> u64 {
+        self.timer
+            .now()
+            .saturating_duration_since(self.started)
+            .as_secs()
+    }
+}
+
 /// The General Diagnostics cluster (§11.12).
 #[derive(Debug)]
 pub struct GeneralDiagnostics<'a, D: Diagnostics> {
@@ -450,6 +452,8 @@ pub struct GeneralDiagnostics<'a, D: Diagnostics> {
     /// Mutable because a device may be told to leave test mode, and read by both
     /// `TestEventTrigger` and `PayloadTestRequest`.
     triggers_enabled: RefCell<bool>,
+    /// Whether `BootReason` has been raised.
+    started: core::cell::Cell<bool>,
 }
 
 impl<'a, D: Diagnostics> GeneralDiagnostics<'a, D> {
@@ -465,6 +469,7 @@ impl<'a, D: Diagnostics> GeneralDiagnostics<'a, D> {
             device,
             features,
             triggers_enabled: RefCell::new(enabled),
+            started: core::cell::Cell::new(false),
         }
     }
 
@@ -609,6 +614,28 @@ fn decode_payload_test(fields: &[u8]) -> Result<(heapless::Vec<u8, 32>, u8, u16)
 }
 
 impl<D: Diagnostics> ClusterHandler for GeneralDiagnostics<'_, D> {
+    /// Raises `BootReason` (§11.12.8.4) on the first turn, which is the node's start.
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        if !self.started.replace(true) {
+            turn.raise_with(
+                ID,
+                BOOT_REASON_EVENT,
+                crate::dm::EventPriority::Critical,
+                None,
+                |w| {
+                    w.start_structure(Tag::Context(7))?;
+                    w.unsigned(Tag::Context(0), self.device.boot_reason() as u64)?;
+                    w.end_container()
+                },
+            );
+        }
+        turn.sample(ID);
+    }
+
+    fn next_turn(&self) -> Option<crate::platform::Instant> {
+        (!self.started.get()).then_some(crate::platform::Instant::ZERO)
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,
@@ -678,12 +705,7 @@ impl<D: Diagnostics> ClusterHandler for GeneralDiagnostics<'_, D> {
                 full(w.end_container())
             }
             TEST_EVENT_TRIGGERS_ENABLED => full(w.bool(tag, self.triggers_enabled())),
-            DEVICE_LOAD_STATUS => {
-                let Some(load) = self.device.device_load(ctx) else {
-                    return Err(Status::UnsupportedAttribute);
-                };
-                full(load.encode(w, tag))
-            }
+            DEVICE_LOAD_STATUS => full(encode_load(&ctx.load, w, tag)),
             _ => Err(Status::UnsupportedAttribute),
         }
     }

@@ -32,10 +32,10 @@ use matter_kit::clusters::electrical_measurement::{
     ElectricalEnergyMeasurement, ElectricalPowerMeasurement, EnergyMeterHooks, PowerMeterHooks,
     PowerTopology, energy, power, topology,
 };
-use matter_kit::clusters::energy_evse::{self as evse, EnergyEvse, EvseHooks, StateEnum};
+use matter_kit::clusters::energy_evse::{self as evse, EnergyEvse, EvseHooks, StateEnum, Supply};
 use matter_kit::clusters::generated::device_types::{ELECTRICAL_SENSOR, ENERGY_EVSE};
 use matter_kit::clusters::generated::{energy_evse_mode, water_heater_mode};
-use matter_kit::clusters::mode::{Mode, ModeHooks, ModeOptionStruct, status};
+use matter_kit::clusters::mode::{self, Mode, ModeHooks, ModeOptionStruct, status};
 use matter_kit::clusters::water_heater_management::{
     WaterHeaterBoostInfoStruct, WaterHeaterHeatSourceBitmap, WaterHeaterHooks,
 };
@@ -107,6 +107,14 @@ impl DemHooks for Appliance {
         ESATypeEnum::EVSE
     }
 
+    fn utc(&self) -> Option<u32> {
+        None
+    }
+
+    fn net_energy(&self) -> i64 {
+        0
+    }
+
     fn base_state(&self) -> ESAStateEnum {
         ESAStateEnum::Online
     }
@@ -141,7 +149,11 @@ impl EvseHooks for Appliance {
         Some(0)
     }
 
-    fn enable_charging(&self, _minimum_ma: i64, _maximum_ma: i64) -> bool {
+    fn utc(&self) -> Option<u32> {
+        None
+    }
+
+    fn apply(&self, _supply: &Supply) -> bool {
         true
     }
 }
@@ -149,6 +161,10 @@ impl EvseHooks for Appliance {
 impl WaterHeaterHooks for Appliance {
     fn heat_demand(&self) -> WaterHeaterHeatSourceBitmap {
         WaterHeaterHeatSourceBitmap::empty()
+    }
+
+    fn setpoint_limits(&self) -> (i16, i16) {
+        (4_000, 6_500)
     }
 
     fn boost(&self, _info: &WaterHeaterBoostInfoStruct) -> Result<(), Status> {
@@ -174,7 +190,7 @@ const EVSE_MODES: &[ModeOptionStruct<'static>] = &[
     ModeOptionStruct {
         label: "Manual",
         mode: 0,
-        mode_tags: TlvList::from_members(&[]),
+        mode_tags: TlvList::from_members(const { &mode::tag(0x4000) }),
     },
     ModeOptionStruct {
         label: "Time of Use",
@@ -184,6 +200,19 @@ const EVSE_MODES: &[ModeOptionStruct<'static>] = &[
         mode_tags: TlvList::from_members(&[0x15, 0x25, 0x01, 0x01, 0x40, 0x18]),
     },
 ];
+
+const WATER_MODES: &[ModeOptionStruct<'static>] = &[
+    option("Off", 0, const { &mode::tag(0x4000) }),
+    option("Manual", 1, const { &mode::tag(0x4001) }),
+];
+
+const fn option(label: &'static str, mode: u8, tags: &'static [u8]) -> ModeOptionStruct<'static> {
+    ModeOptionStruct {
+        label,
+        mode,
+        mode_tags: TlvList::from_members(tags),
+    }
+}
 
 // --- The device types -------------------------------------------------------------------------
 
@@ -294,7 +323,7 @@ fn one_mode_implementation_serves_every_derived_cluster() {
     let water_mode = Mode::<Appliance, { water_heater_mode::ID }>::new(
         &water_heater_mode::CLUSTER,
         &appliance,
-        EVSE_MODES,
+        WATER_MODES,
         0,
     )
     .expect("valid");
@@ -320,55 +349,48 @@ fn a_mode_table_that_breaks_the_uniqueness_rules_is_refused() {
     // distinct. A device that shipped two modes a controller could not tell apart would leave
     // the user picking between two identical entries in a list.
     let appliance = Appliance::default();
-    const SAME_MODE: &[ModeOptionStruct<'static>] = &[
-        ModeOptionStruct {
-            label: "A",
-            mode: 0,
-            mode_tags: TlvList::from_members(&[]),
-        },
-        ModeOptionStruct {
-            label: "B",
-            mode: 0,
-            mode_tags: TlvList::from_members(&[]),
-        },
+    const MANUAL: &[u8] = &mode::tag(0x4000);
+    const TIMED: &[u8] = &mode::tag(0x4001);
+    const SAME_MODE: &[ModeOptionStruct<'static>] =
+        &[option("A", 0, MANUAL), option("B", 0, TIMED)];
+    const SAME_LABEL: &[ModeOptionStruct<'static>] =
+        &[option("A", 0, MANUAL), option("A", 1, TIMED)];
+    const SAME_TAGS: &[ModeOptionStruct<'static>] =
+        &[option("A", 0, MANUAL), option("B", 1, MANUAL)];
+    const ONE_MODE: &[ModeOptionStruct<'static>] = &[option("A", 0, MANUAL)];
+    // The rules on tags: at least one standard one, none twice, and what the derived cluster
+    // demands of the list.
+    const NO_TAG: &[ModeOptionStruct<'static>] = &[option("A", 0, MANUAL), option("B", 1, &[])];
+    const TWICE: &[ModeOptionStruct<'static>] = &[
+        option("A", 0, MANUAL),
+        option(
+            "B",
+            1,
+            &[0x15, 0x25, 1, 1, 0x40, 0x18, 0x15, 0x25, 1, 1, 0x40, 0x18],
+        ),
     ];
-    const SAME_LABEL: &[ModeOptionStruct<'static>] = &[
-        ModeOptionStruct {
-            label: "A",
-            mode: 0,
-            mode_tags: TlvList::from_members(&[]),
-        },
-        ModeOptionStruct {
-            label: "A",
-            mode: 1,
-            mode_tags: TlvList::from_members(&[]),
-        },
+    const NO_MANUAL: &[ModeOptionStruct<'static>] = &[
+        option("A", 0, TIMED),
+        option("B", 1, const { &mode::tag(0x4002) }),
     ];
-    // Both empty, so the sets are equal — which §1.10.6.1 forbids even though the labels and
-    // modes differ.
-    const SAME_TAGS: &[ModeOptionStruct<'static>] = &[
-        ModeOptionStruct {
-            label: "A",
-            mode: 0,
-            mode_tags: TlvList::from_members(&[]),
-        },
-        ModeOptionStruct {
-            label: "B",
-            mode: 1,
-            mode_tags: TlvList::from_members(&[]),
-        },
+    const MANUAL_AND_TIMED: &[ModeOptionStruct<'static>] = &[
+        option("A", 0, MANUAL),
+        option(
+            "B",
+            1,
+            &[0x15, 0x25, 1, 0, 0x40, 0x18, 0x15, 0x25, 1, 1, 0x40, 0x18],
+        ),
     ];
-    const ONE_MODE: &[ModeOptionStruct<'static>] = &[ModeOptionStruct {
-        label: "A",
-        mode: 0,
-        mode_tags: TlvList::from_members(&[]),
-    }];
 
     for (name, table) in [
         ("a repeated Mode", SAME_MODE),
         ("a repeated Label", SAME_LABEL),
         ("an identical tag set", SAME_TAGS),
         ("only one mode", ONE_MODE),
+        ("a mode without a tag", NO_TAG),
+        ("a tag given twice", TWICE),
+        ("no Manual mode", NO_MANUAL),
+        ("Manual and Time of Use in one mode", MANUAL_AND_TIMED),
     ] {
         assert!(
             Mode::<Appliance, { energy_evse_mode::ID }>::new(

@@ -78,7 +78,11 @@ fn build(
             .map(|n| n.cluster)
             .filter(|c| drop != Some((row, *c)))
             .collect();
-        let tags = vec![tag(component.tag.unwrap_or(LEFT))];
+        // An untagged sensor is the whole device's; any other tag would make it a part's.
+        let tags = match component.tag {
+            None if component.device_type == dt::ELECTRICAL_SENSOR.id => vec![],
+            named => vec![tag(named.unwrap_or(LEFT))],
+        };
         node.push(
             EndpointFacts::new(id, types(component.device_type), leak(servers))
                 .with_tags(leak(tags)),
@@ -387,4 +391,167 @@ fn a_heat_pumps_thermostat_water_heater_and_temperature_sensors_are_found() {
     assert_eq!(pump.temperature_sensors().collect::<Vec<_>>(), [4, 5]);
     // The water heater's own sensor is not the heat pump's.
     assert_eq!(pump.grid_sensor(), None);
+}
+
+/// Device Library Figure 18: one endpoint is the Solar Power device, its Power Source, its
+/// Electrical Sensor and its Device Energy Management device.
+#[test]
+fn the_composed_endpoint_may_carry_its_utility_devices_itself() {
+    let grid = leak(vec![tag(Tag::GRID)]);
+    let clusters = leak(vec![
+        generated::descriptor::ID,
+        generated::power_source::ID,
+        generated::electrical_power_measurement::ID,
+        generated::electrical_energy_measurement::ID,
+        generated::device_energy_management::ID,
+    ]);
+    let all = leak(vec![
+        dt::SOLAR_POWER.entry(),
+        dt::POWER_SOURCE.entry(),
+        dt::ELECTRICAL_SENSOR.entry(),
+        dt::DEVICE_ENERGY_MANAGEMENT.entry(),
+    ]);
+    let node = [EndpointFacts::new(1, all, clusters).with_tags(grid)];
+    assert_eq!(defects(&node), []);
+    let solar = energy::devices(&node).next().unwrap();
+    assert_eq!(solar.grid_source(), Some(1));
+    assert_eq!(solar.grid_sensor(), Some(1));
+    assert_eq!(solar.energy_management(), Some(1));
+}
+
+/// Device Library Figure 21: the battery's grid side is on the composed endpoint, its own side
+/// on a part.
+#[test]
+fn a_batterys_two_sides_may_be_the_composed_endpoint_and_one_part() {
+    let clusters = leak(vec![
+        generated::descriptor::ID,
+        generated::power_source::ID,
+        generated::electrical_power_measurement::ID,
+        generated::electrical_energy_measurement::ID,
+        generated::device_energy_management::ID,
+    ]);
+    let grid_side = leak(vec![
+        dt::BATTERY_STORAGE.entry(),
+        dt::POWER_SOURCE.entry(),
+        dt::ELECTRICAL_SENSOR.entry(),
+        dt::DEVICE_ENERGY_MANAGEMENT.entry(),
+    ]);
+    let battery_side = leak(vec![
+        dt::POWER_SOURCE.entry(),
+        dt::ELECTRICAL_SENSOR.entry(),
+    ]);
+    let node = [
+        EndpointFacts::new(1, grid_side, clusters)
+            .with_parts(&[2])
+            .with_tags(leak(vec![tag(Tag::GRID)])),
+        EndpointFacts::new(2, battery_side, clusters).with_tags(leak(vec![tag(Tag::BATTERY)])),
+    ];
+    assert_eq!(defects(&node), []);
+    let battery = energy::devices(&node).next().unwrap();
+    assert_eq!(battery.grid_sensor(), Some(1));
+    assert_eq!(battery.battery_sensor(), Some(2));
+    assert_eq!(battery.battery_source(), Some(2));
+}
+
+/// §14.5.6.3 tags a heat pump's Power Source `Grid`, and §14.5.6.2's rules are for "Any
+/// Thermostat", not for one of them.
+#[test]
+fn a_heat_pumps_source_is_the_grid_and_every_thermostat_is_labelled() {
+    use generated::{
+        descriptor, device_energy_management as dem, electrical_energy_measurement as eem,
+        electrical_power_measurement as epm, power_source, thermostat, user_label,
+    };
+    let left = leak(vec![tag(LEFT)]);
+    let labelled = leak(vec![thermostat::ID, descriptor::ID, user_label::ID]);
+    let pump = |source: Tag, second: &'static [ClusterId]| {
+        [
+            EndpointFacts::new(1, types(dt::HEAT_PUMP.id), &[]).with_parts(&[2, 3, 4, 5, 6]),
+            EndpointFacts::new(
+                2,
+                types(dt::POWER_SOURCE.id),
+                &[power_source::ID, descriptor::ID],
+            )
+            .with_tags(leak(vec![tag(source)])),
+            EndpointFacts::new(3, types(dt::DEVICE_ENERGY_MANAGEMENT.id), &[dem::ID]),
+            EndpointFacts::new(4, types(dt::ELECTRICAL_SENSOR.id), &[epm::ID, eem::ID]),
+            EndpointFacts::new(5, types(dt::THERMOSTAT.id), labelled).with_tags(left),
+            EndpointFacts::new(6, types(dt::THERMOSTAT.id), second).with_tags(left),
+        ]
+    };
+    assert_eq!(defects(&pump(Tag::GRID, labelled)), []);
+    assert_eq!(
+        defects(&pump(Tag::BATTERY, labelled)),
+        [Defect::MissingComponent {
+            device: 1,
+            device_type: dt::POWER_SOURCE.id,
+            tag: Some(Tag::GRID),
+        }]
+    );
+    assert_eq!(
+        defects(&pump(Tag::GRID, &[thermostat::ID, descriptor::ID])),
+        [Defect::MissingCluster {
+            component: 6,
+            cluster: user_label::ID,
+        }]
+    );
+}
+
+#[test]
+fn a_phase_sensor_does_not_stand_in_for_the_whole_device() {
+    use generated::{
+        device_energy_management as dem, electrical_energy_measurement as eem,
+        electrical_power_measurement as epm, power_source,
+    };
+    let node = [
+        EndpointFacts::new(1, types(dt::ENERGY_EVSE.id), &[]).with_parts(&[2, 3, 4]),
+        EndpointFacts::new(2, types(dt::POWER_SOURCE.id), &[power_source::ID]),
+        EndpointFacts::new(3, types(dt::DEVICE_ENERGY_MANAGEMENT.id), &[dem::ID]),
+        EndpointFacts::new(4, types(dt::ELECTRICAL_SENSOR.id), &[epm::ID, eem::ID])
+            .with_tags(leak(vec![tag(phase(1))])),
+    ];
+    assert_eq!(
+        defects(&node),
+        [Defect::MissingComponent {
+            device: 1,
+            device_type: dt::ELECTRICAL_SENSOR.id,
+            tag: None,
+        }]
+    );
+}
+
+/// §14.1.6.2: an EVSE that discharges the car has to be adjustable.
+#[test]
+fn a_bidirectional_evse_owes_power_adjustment() {
+    use generated::{device_energy_management as dem, energy_evse as evse};
+    let served = |features: u32, adjusts: u32| {
+        let charger = Box::leak(Box::new(
+            Conforming::<24, 8, 0, 8>::new(&evse::CLUSTER, features, &Optional::NONE).unwrap(),
+        ));
+        let management = Box::leak(Box::new(
+            Conforming::<8, 8, 0, 4>::new(
+                &dem::CLUSTER,
+                dem::feature::POWER_FORECAST_REPORTING | adjusts,
+                &Optional::NONE,
+            )
+            .unwrap(),
+        ));
+        let ends = leak(vec![
+            Endpoint::new(1, leak(vec![charger.descriptor()]))
+                .with_device_types(types(dt::ENERGY_EVSE.id)),
+            Endpoint::new(3, leak(vec![management.descriptor()]))
+                .with_device_types(types(dt::DEVICE_ENERGY_MANAGEMENT.id)),
+        ]);
+        let node = [
+            EndpointFacts::served(&ends[0]).with_parts(&[3]),
+            EndpointFacts::served(&ends[1]),
+        ];
+        defects(&node).contains(&Defect::MissingFeature {
+            component: 3,
+            cluster: dem::ID,
+            features: dem::feature::POWER_ADJUSTMENT,
+        })
+    };
+    assert!(served(evse::feature::V2_X, 0));
+    assert!(!served(evse::feature::V2_X, dem::feature::POWER_ADJUSTMENT));
+    assert!(!served(0, 0));
 }

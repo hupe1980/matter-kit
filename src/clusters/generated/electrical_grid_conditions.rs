@@ -192,6 +192,59 @@ impl<'a> FromTlv<'a> for ElectricalGridConditionsStruct {
     }
 }
 
+/// The data of `CurrentConditionsChanged` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CurrentConditionsChangedEvent {
+    /// `CurrentConditions`, field 0.
+    pub current_conditions: Nullable<ElectricalGridConditionsStruct>,
+}
+
+impl ToTlv for CurrentConditionsChangedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.current_conditions.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for CurrentConditionsChangedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut current_conditions = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    current_conditions = Some(<Nullable<ElectricalGridConditionsStruct>>::from_tlv(
+                        reader, &field,
+                    )?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            current_conditions: current_conditions
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for CurrentConditionsChangedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

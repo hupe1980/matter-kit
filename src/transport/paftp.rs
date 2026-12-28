@@ -168,23 +168,19 @@ impl HandshakeResponse {
     #[must_use]
     pub const fn params(&self) -> SessionParams {
         SessionParams {
-            segment_size: self.segment_size(),
+            segment_size: self.packet_size() as usize,
             window: self.window,
         }
     }
 
-    /// The segment payload size: the Service Specific Info length less the PAFTP header.
-    ///
-    /// §4.20.3.1: the window is "specified in units of PAFTP packets where each packet length
-    /// may be up to Supported Maximum Service Specific Info Length bytes minus PAFTP header".
-    #[must_use]
-    pub const fn segment_size(&self) -> usize {
-        let length = if self.ssi_length == 0 {
+    /// The largest packet of the session, header included: the selected Service Specific Info
+    /// length, which §4.20.3.3 calls the "maximum PAFTP Segment Size including PAFTP header".
+    const fn packet_size(&self) -> u16 {
+        if self.ssi_length == 0 {
             DEFAULT_SSI_LENGTH
         } else {
             self.ssi_length
-        };
-        length.saturating_sub(HEADER_MAX) as usize
+        }
     }
 }
 
@@ -283,7 +279,7 @@ mod tests {
             ssi_length: 350,
             window: 4,
         };
-        assert_eq!(response.segment_size(), 345);
+        assert_eq!(response.params().segment_size, 350);
         assert_eq!(response.params().window, 4);
 
         // §4.20.3.1's fallback applies to a zero as well.
@@ -291,7 +287,7 @@ mod tests {
             ssi_length: 0,
             ..response
         };
-        assert_eq!(unknown.segment_size(), 345);
+        assert_eq!(unknown.params().segment_size, 350);
     }
 
     #[test]

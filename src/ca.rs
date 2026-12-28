@@ -19,9 +19,9 @@
 //!
 //! # Keys stay in the store
 //!
-//! Nothing here takes a private key. [`CertAuthority`](crate::ca::CertAuthority) holds a [`KeyHandle`](crate::crypto::KeyHandle)
-//! and signs through the [`KeyStore`](crate::crypto::KeyStore), so a deployment with the CA key in a secure element works the same way as
-//! one with it in RAM — which is the case that matters, because this key is the fabric.
+//! Nothing here takes a private key. [`CertAuthority`] holds a [`KeyHandle`] and signs through the
+//! [`KeyStore`], so a deployment with the CA key in a secure element works the same way as one with
+//! it in RAM — which is the case that matters, because this key is the fabric.
 //!
 //! ```rust,ignore
 //! use matter_kit::ca::{CertAuthority, Validity};

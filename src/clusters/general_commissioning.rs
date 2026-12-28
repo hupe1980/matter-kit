@@ -720,10 +720,7 @@ impl ClusterHandler for GeneralCommissioning<'_> {
                     request.expiry_length_seconds,
                     request.breadcrumb,
                     ctx.fabric_index,
-                    // §11.10.7.2's window rule turns on "the command was received over a CASE
-                    // session". An accessing fabric is exactly what a CASE session has and a
-                    // PASE session does not (§6.6.6.3).
-                    ctx.fabric_index.is_some(),
+                    ctx.is_case(),
                     ctx.now,
                 );
                 if let Some(cleanup) = outcome.cleanup {
@@ -744,9 +741,8 @@ impl ClusterHandler for GeneralCommissioning<'_> {
             }
             COMMISSIONING_COMPLETE => {
                 let completion = self.commissioning_complete(
-                    // §8.8.2.3 step b.v has already refused this fabric-scoped command over a
-                    // session with no accessing fabric, so reaching here with one means CASE.
-                    ctx.fabric_index.is_some(),
+                    // Not "has a fabric": a PASE session has one too once `AddNOC` has run.
+                    ctx.is_case(),
                     ctx.fabric_index,
                     ctx.now,
                 );

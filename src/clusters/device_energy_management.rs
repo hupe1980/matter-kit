@@ -50,7 +50,7 @@ use core::cell::{Cell, RefCell};
 use crate::clusters::generated::device_energy_management as spec_dem;
 use crate::dm::spec::{Conforming, Optional};
 use crate::dm::{Resolved, ResolvedCommand};
-use crate::im::{ClusterHandler, ClusterId, CommandId, InteractionContext, Status, StatusIb};
+use crate::im::{ClusterHandler, ClusterId, CommandId, InteractionContext, Status, StatusIb, Turn};
 use crate::platform::{Duration, Instant};
 use crate::tlv::{Tag, TlvList, TlvWriter, ToTlv};
 
@@ -75,6 +75,9 @@ pub use spec_dem::{
 /// §9.2.9.6's constraint on `SlotAdjustments`, and §9.2.9.7's on `Constraints`: "max 10".
 pub const ADJUSTMENTS_MAX: usize = 10;
 
+/// §9.2.7.16's limit on a constraint's `Duration`: a day.
+pub const CONSTRAINT_DURATION_MAX: u32 = 86_400;
+
 /// What the appliance must tell the cluster about the forecast it is running.
 ///
 /// The `Forecast` attribute itself is a list of slots this cluster cannot size, so it is
@@ -88,7 +91,7 @@ pub struct ForecastSummary {
     pub start_time: u32,
     /// `EndTime`.
     pub end_time: u32,
-    /// `EarliestStartTime` (§9.2.7.13.5) — `None` when the forecast cannot be moved earlier.
+    /// `EarliestStartTime` (§9.2.7.13.5) — `None` when it can start at once.
     pub earliest_start_time: Option<u32>,
     /// `LatestEndTime` (§9.2.7.13.6).
     pub latest_end_time: Option<u32>,
@@ -98,9 +101,10 @@ pub struct ForecastSummary {
     pub min_pause_duration: u32,
     /// `MaxPauseDuration`.
     pub max_pause_duration: u32,
-    /// `ForecastUpdateReason` (§9.2.7.13.9), which decides whether `CancelRequest` has
-    /// anything to cancel.
-    pub adjusted: bool,
+    /// Who asked for the current plan (§9.2.7.13.9), or `None` when it is the appliance's own.
+    /// It decides whether `CancelRequest` has anything to cancel, and whether an opt-out
+    /// withdraws the plan.
+    pub adjusted_for: Option<AdjustmentCauseEnum>,
 }
 
 /// What the appliance knows and decides.
@@ -118,6 +122,17 @@ pub trait DemHooks {
     /// `Offline` and `Fault` are the appliance's to report and nothing here overrides them:
     /// §9.2.9.1.4 requires "the ESAState is Online" before an adjustment can start at all.
     fn base_state(&self) -> ESAStateEnum;
+
+    /// The current time as `epoch-s` in UTC, or `None` while the clock has not been set.
+    ///
+    /// Forecasts are in UTC and a client may only ask for the future (§9.2.9.3.1, §9.2.9.7.1),
+    /// so without a clock those requests are refused.
+    fn utc(&self) -> Option<u32>;
+
+    /// The appliance's net energy, in mWh, counted from any fixed moment: imported less
+    /// exported. The difference over an adjustment is what `PowerAdjustEnd` reports as
+    /// `EnergyUse` (§9.2.10.2.3), so the meter's running total is the right answer.
+    fn net_energy(&self) -> i64;
 
     /// `AbsMinPower` and `AbsMaxPower` (§9.2.8.3, §9.2.8.4), in mW.
     fn abs_min_power(&self) -> i64;
@@ -231,16 +246,29 @@ pub trait DemHooks {
     }
 }
 
-/// An event this cluster produced, for the device to record in its own store (§7.14).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    /// §9.2.10.1 — the adjustment began, carrying its power and duration.
-    PowerAdjustStart,
-    /// §9.2.10.2 — the adjustment ended, and why.
-    PowerAdjustEnd(CauseEnum),
-    /// §9.2.10.3 — the appliance paused.
+/// A power adjustment that is running.
+#[derive(Debug, Clone, Copy)]
+struct Adjustment {
+    cause: AdjustmentCauseEnum,
+    since: Instant,
+    until: Instant,
+    /// [`DemHooks::net_energy`] when it began.
+    energy: i64,
+}
+
+/// A pause that is running.
+#[derive(Debug, Clone, Copy)]
+struct Pause {
+    cause: AdjustmentCauseEnum,
+    until: Instant,
+}
+
+/// What happened since the last turn, in order.
+#[derive(Debug, Clone, Copy)]
+enum Event {
+    AdjustStart,
+    AdjustEnd(spec_dem::PowerAdjustEndEvent),
     Paused,
-    /// §9.2.10.4 — it resumed, however that came about.
     Resumed(CauseEnum),
 }
 
@@ -249,10 +277,8 @@ pub enum Event {
 pub struct DeviceEnergyManagement<'a, H: DemHooks> {
     hooks: &'a H,
     feature_map: u32,
-    /// The reason a power adjustment is running, or `NoAdjustment` (§9.2.7.12.1).
-    adjust_reason: Cell<PowerAdjustReasonEnum>,
-    adjust_until: Cell<Option<Instant>>,
-    paused_until: Cell<Option<Instant>>,
+    adjustment: Cell<Option<Adjustment>>,
+    pause: Cell<Option<Pause>>,
     events: RefCell<heapless::Vec<Event, 8>>,
 }
 
@@ -263,9 +289,8 @@ impl<'a, H: DemHooks> DeviceEnergyManagement<'a, H> {
         Self {
             hooks,
             feature_map,
-            adjust_reason: Cell::new(PowerAdjustReasonEnum::NoAdjustment),
-            adjust_until: Cell::new(None),
-            paused_until: Cell::new(None),
+            adjustment: Cell::new(None),
+            pause: Cell::new(None),
             events: RefCell::new(heapless::Vec::new()),
         }
     }
@@ -290,10 +315,10 @@ impl<'a, H: DemHooks> DeviceEnergyManagement<'a, H> {
         if base != ESAStateEnum::Online {
             return base;
         }
-        if self.paused_until.get().is_some() {
+        if self.pause.get().is_some() {
             return ESAStateEnum::Paused;
         }
-        if self.adjust_reason.get() != PowerAdjustReasonEnum::NoAdjustment {
+        if self.adjustment.get().is_some() {
             return ESAStateEnum::PowerAdjustActive;
         }
         ESAStateEnum::Online
@@ -302,59 +327,59 @@ impl<'a, H: DemHooks> DeviceEnergyManagement<'a, H> {
     /// `PowerAdjustmentCapability`'s `Cause` field (§9.2.7.12.1).
     #[must_use]
     pub fn adjust_reason(&self) -> PowerAdjustReasonEnum {
-        self.adjust_reason.get()
-    }
-
-    /// When [`DeviceEnergyManagement::poll`] next has something to do.
-    #[must_use]
-    pub fn wake_at(&self) -> Option<Instant> {
-        match (self.adjust_until.get(), self.paused_until.get()) {
-            (Some(a), Some(p)) => Some(if a < p { a } else { p }),
-            (Some(a), None) => Some(a),
-            (None, Some(p)) => Some(p),
-            (None, None) => None,
+        match self.adjustment.get().map(|a| a.cause) {
+            None => PowerAdjustReasonEnum::NoAdjustment,
+            Some(AdjustmentCauseEnum::LocalOptimization) => {
+                PowerAdjustReasonEnum::LocalOptimizationAdjustment
+            }
+            Some(AdjustmentCauseEnum::GridOptimization) => {
+                PowerAdjustReasonEnum::GridOptimizationAdjustment
+            }
         }
     }
 
-    /// Ends an adjustment or a pause whose duration has run out.
-    pub fn poll(&self, now: Instant) {
-        if let Some(until) = self.adjust_until.get()
-            && now >= until
-        {
-            // §9.2.9.1.4: "After the elapsed duration, the ESA SHALL revert to normal (or idle)
-            // power levels. The ESA SHALL also generate a PowerAdjustEnd Event with a cause
-            // code to indicate a 'Normal completion'."
-            self.finish_adjust(CauseEnum::NormalCompletion);
-        }
-        if let Some(until) = self.paused_until.get()
-            && now >= until
-        {
-            // §9.2.9.4.3: "When the Pause timer expires the ESA SHALL automatically resume
-            // operation. When it does this, then it SHALL also generate a Resumed Event."
-            self.paused_until.set(None);
-            let _ = self.hooks.resume();
-            self.push(Event::Resumed(CauseEnum::NormalCompletion));
-        }
-    }
-
-    /// The householder changed their mind, or the appliance failed (§9.2.9.1.4).
+    /// Why whatever was asked for `cause` has to end now, if it has to.
     ///
-    /// > If during the power adjustment session a failure or other condition occurs (such as the
-    /// > user deciding to opt-out by updating the OptOutState) then the ESA SHALL generate a
-    /// > PowerAdjustEnd Event to indicate the end of the session, with the appropriate cause
-    /// > code.
-    pub fn abort(&self, cause: CauseEnum) {
-        if self.paused_until.take().is_some() {
-            // §9.2.9.4.3: "On change of ESAState (from Paused to another state), the ESA SHALL
-            // generate a Resumed Event."
+    /// §9.2.9.1.4: "If during the power adjustment session a failure or other condition occurs
+    /// (such as the user deciding to opt-out by updating the OptOutState) then the ESA SHALL
+    /// generate a PowerAdjustEnd Event", and §9.2.9.4.3 says the same of a pause. An opt-out
+    /// ends only what it forbids (§9.2.8.8).
+    fn ending(
+        &self,
+        cause: AdjustmentCauseEnum,
+        until: Instant,
+        now: Instant,
+    ) -> Option<CauseEnum> {
+        match self.hooks.base_state() {
+            ESAStateEnum::Fault => Some(CauseEnum::Fault),
+            ESAStateEnum::Offline => Some(CauseEnum::Offline),
+            _ if !self.permits(cause) => Some(CauseEnum::UserOptOut),
+            _ => (now >= until).then_some(CauseEnum::NormalCompletion),
+        }
+    }
+
+    /// Ends what has run out, failed, or been opted out of.
+    fn advance(&self, now: Instant) {
+        if let Some(pause) = self.pause.get()
+            && let Some(cause) = self.ending(pause.cause, pause.until, now)
+        {
+            self.pause.set(None);
+            // The appliance is told whatever the cause: only it can let go of a pause.
+            let _ = self.hooks.resume();
             self.push(Event::Resumed(cause));
         }
-        self.finish_adjust(cause);
-    }
-
-    /// Takes the event records the cluster has collected.
-    pub fn take_events(&self) -> heapless::Vec<Event, 8> {
-        core::mem::take(&mut self.events.borrow_mut())
+        if let Some(adjustment) = self.adjustment.get()
+            && let Some(cause) = self.ending(adjustment.cause, adjustment.until, now)
+        {
+            self.finish_adjust(cause, now);
+        }
+        // §9.2.8.8: a plan made for a reason now opted out of goes, "as if it had received a
+        // CancelRequest command".
+        if let Some(cause) = self.hooks.forecast().and_then(|f| f.adjusted_for)
+            && !self.permits(cause)
+        {
+            let _ = self.hooks.cancel_adjustments();
+        }
     }
 
     fn push(&self, event: Event) {
@@ -365,14 +390,43 @@ impl<'a, H: DemHooks> DeviceEnergyManagement<'a, H> {
         let _ = events.push(event);
     }
 
-    fn finish_adjust(&self, cause: CauseEnum) {
-        if self.adjust_reason.get() == PowerAdjustReasonEnum::NoAdjustment {
+    fn finish_adjust(&self, cause: CauseEnum, now: Instant) {
+        let Some(adjustment) = self.adjustment.take() else {
             return;
-        }
-        self.adjust_reason.set(PowerAdjustReasonEnum::NoAdjustment);
-        self.adjust_until.set(None);
+        };
         self.hooks.end_power_adjust(cause);
-        self.push(Event::PowerAdjustEnd(cause));
+        let lasted = now.saturating_duration_since(adjustment.since).as_secs();
+        self.push(Event::AdjustEnd(spec_dem::PowerAdjustEndEvent {
+            cause,
+            duration: u32::try_from(lasted).unwrap_or(u32::MAX),
+            energy_use: self.hooks.net_energy().saturating_sub(adjustment.energy),
+        }));
+    }
+
+    /// The UTC clock, without which a request about the future cannot be judged.
+    fn clock(&self) -> Result<u32, StatusIb> {
+        self.hooks.utc().ok_or(StatusIb::from(Status::Failure))
+    }
+
+    /// §9.2.9.7.1: the constraints "SHALL be in the future, SHALL be in chronological order,
+    /// starting with the earliest start time, and SHALL NOT overlap in time", and §9.2.7.16's
+    /// limits on each.
+    fn check_constraints(&self, constraints: &[ConstraintsStruct], utc: u32) -> bool {
+        let mut free_from = utc.saturating_add(1);
+        constraints.iter().all(|c| {
+            let ok = c.start_time >= free_from
+                && c.duration <= CONSTRAINT_DURATION_MAX
+                && c.nominal_power.is_none_or(|p| self.can_run_at(p))
+                && c.nominal_power.is_some() == self.supports(feature::POWER_FORECAST_REPORTING)
+                && c.load_control.is_none_or(|l| (-100..=100).contains(&l))
+                && c.load_control.is_some() == self.supports(feature::STATE_FORECAST_REPORTING);
+            free_from = c.start_time.saturating_add(c.duration);
+            ok
+        })
+    }
+
+    fn can_run_at(&self, power: i64) -> bool {
+        (self.hooks.abs_min_power()..=self.hooks.abs_max_power()).contains(&power)
     }
 
     /// §9.2.9 makes every command conditional on a feature: `PA` for the two power-adjust
@@ -420,6 +474,25 @@ fn collect<'a, T: crate::tlv::FromTlv<'a> + Copy, const N: usize>(
 }
 
 impl<H: DemHooks> ClusterHandler for DeviceEnergyManagement<'_, H> {
+    fn turn(&self, turn: &mut Turn<'_>) {
+        self.advance(turn.now());
+        for event in core::mem::take(&mut *self.events.borrow_mut()) {
+            match event {
+                Event::AdjustStart => turn.raise(&spec_dem::PowerAdjustStartEvent),
+                Event::AdjustEnd(end) => turn.raise(&end),
+                Event::Paused => turn.raise(&spec_dem::PausedEvent),
+                Event::Resumed(cause) => turn.raise(&spec_dem::ResumedEvent { cause }),
+            }
+        }
+        turn.sample(ID);
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        let adjustment = self.adjustment.get().map(|a| a.until);
+        let pause = self.pause.get().map(|p| p.until);
+        adjustment.into_iter().chain(pause).min()
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,
@@ -436,9 +509,9 @@ impl<H: DemHooks> ClusterHandler for DeviceEnergyManagement<'_, H> {
             ABS_MAX_POWER => full(w.signed(tag, self.hooks.abs_max_power())),
             POWER_ADJUSTMENT_CAPABILITY => {
                 let ranges = self.hooks.power_adjust_ranges();
-                // §9.2.7.12: null when the appliance is offering nothing right now, which is a
-                // different thing from an empty list of ranges.
-                if ranges.is_empty() {
+                // §9.2.8.6: null means "no power adjustment is currently possible, and nor is any
+                // adjustment currently active".
+                if ranges.is_empty() && self.adjustment.get().is_none() {
                     return full(w.null(tag));
                 }
                 full(w.start_structure(tag))?;
@@ -450,7 +523,7 @@ impl<H: DemHooks> ClusterHandler for DeviceEnergyManagement<'_, H> {
                 // §9.2.9.1.4: "the PowerAdjustmentCapability attribute SHALL be updated to set
                 // the Cause value from the Cause field of this command" — so the cause belongs
                 // to the cluster, and the ranges to the appliance.
-                full(w.unsigned(Tag::Context(1), u64::from(self.adjust_reason.get().value())))?;
+                full(w.unsigned(Tag::Context(1), u64::from(self.adjust_reason().value())))?;
                 full(w.end_container())
             }
             FORECAST => self
@@ -483,49 +556,50 @@ impl<H: DemHooks> ClusterHandler for DeviceEnergyManagement<'_, H> {
                 }
                 // §9.2.9.1.4: "the ESAState is Online". `PowerAdjustActive` is the one exception
                 // — that is the overlapping-request case below.
-                let running = self.adjust_reason.get() != PowerAdjustReasonEnum::NoAdjustment;
-                if self.hooks.base_state() != ESAStateEnum::Online {
+                // A paused appliance "SHALL NOT consume or produce significant power".
+                let running = self.adjustment.get();
+                if !matches!(
+                    self.state(),
+                    ESAStateEnum::Online | ESAStateEnum::PowerAdjustActive
+                ) {
                     return Err(Status::Failure.into());
                 }
                 // "the ESA SHALL validate that the Power and Duration specified in the command
                 // are within the limits of its ... advertised PowerAdjustmentCapability".
-                let power = i64::from(decoded.power);
+                let power = decoded.power;
                 let fits = self.hooks.power_adjust_ranges().iter().any(|range| {
-                    power >= i64::from(range.min_power)
-                        && power <= i64::from(range.max_power)
+                    power >= range.min_power
+                        && power <= range.max_power
                         && decoded.duration >= range.min_duration
                         && decoded.duration <= range.max_duration
                 });
                 if !fits {
                     return Err(Status::ConstraintError.into());
                 }
-                if running && !self.hooks.may_interrupt_adjustment() {
+                if running.is_some() && !self.hooks.may_interrupt_adjustment() {
                     // §9.2.9.1.4: "If the ESA does not permit this new PowerAdjustmentRequest
                     // command to interrupt the adjustment that is in progress, it SHALL return
                     // BUSY."
                     return Err(Status::Busy.into());
                 }
+                let energy = running.map_or_else(|| self.hooks.net_energy(), |a| a.energy);
                 self.hooks
                     .power_adjust(power, decoded.duration, decoded.cause)
                     .map_err(StatusIb::from)?;
-                self.adjust_reason.set(match decoded.cause {
-                    AdjustmentCauseEnum::LocalOptimization => {
-                        PowerAdjustReasonEnum::LocalOptimizationAdjustment
-                    }
-                    AdjustmentCauseEnum::GridOptimization => {
-                        PowerAdjustReasonEnum::GridOptimizationAdjustment
-                    }
-                });
-                self.adjust_until
-                    .set(Some(ctx.now.saturating_add(Duration::from_secs(
-                        u64::from(decoded.duration),
-                    ))));
+                self.adjustment.set(Some(Adjustment {
+                    cause: decoded.cause,
+                    since: running.map_or(ctx.now, |a| a.since),
+                    until: ctx
+                        .now
+                        .saturating_add(Duration::from_secs(u64::from(decoded.duration))),
+                    energy,
+                }));
                 // "Note that if the new command is accepted, then the ESA SHALL NOT generate a
                 // new PowerAdjustEnd Event until the new duration has elapsed" — and no new
                 // *Start* either, or a battery inverter retuned every five seconds would emit
                 // twelve events a minute and push everything else out of the event ring.
-                if !running {
-                    self.push(Event::PowerAdjustStart);
+                if running.is_none() {
+                    self.push(Event::AdjustStart);
                 }
                 Ok(None)
             }
@@ -535,10 +609,10 @@ impl<H: DemHooks> ClusterHandler for DeviceEnergyManagement<'_, H> {
                 }
                 // §9.2.9.2.1: "If the ESAState is not PowerAdjustActive, then the command SHALL
                 // be rejected with INVALID_IN_STATE."
-                if self.adjust_reason.get() == PowerAdjustReasonEnum::NoAdjustment {
+                if self.state() != ESAStateEnum::PowerAdjustActive {
                     return Err(Status::InvalidInState.into());
                 }
-                self.finish_adjust(CauseEnum::Cancelled);
+                self.finish_adjust(CauseEnum::Cancelled, ctx.now);
                 Ok(None)
             }
             START_TIME_ADJUST_REQUEST => {
@@ -553,14 +627,20 @@ impl<H: DemHooks> ClusterHandler for DeviceEnergyManagement<'_, H> {
                 let Some(forecast) = self.hooks.forecast() else {
                     return Err(Status::Failure.into());
                 };
-                // §9.2.9.3.1: "This value SHALL be after the EarliestStartTime in the Forecast
+                let utc = self.clock()?;
+                // §9.2.9.3: only "a Forecast sequence that has not yet started operation".
+                if forecast.start_time <= utc {
+                    return Err(Status::Failure.into());
+                }
+                // §9.2.9.3.1: "This value SHALL be in the future", and "after the EarliestStartTime in the Forecast
                 // attribute. The new EndTime, that can be computed from the RequestedStartTime
                 // and the Forecast sequence duration, SHALL be before the LatestEndTime."
                 let span = forecast.end_time.saturating_sub(forecast.start_time);
                 let new_end = decoded.requested_start_time.saturating_add(span);
-                let too_early = forecast
-                    .earliest_start_time
-                    .is_some_and(|earliest| decoded.requested_start_time < earliest);
+                let too_early = decoded.requested_start_time <= utc
+                    || forecast
+                        .earliest_start_time
+                        .is_some_and(|earliest| decoded.requested_start_time < earliest);
                 let too_late = forecast
                     .latest_end_time
                     .is_some_and(|latest| new_end > latest);
@@ -614,12 +694,12 @@ impl<H: DemHooks> ClusterHandler for DeviceEnergyManagement<'_, H> {
                 // already in the paused state ... the pause timer SHALL be extended by the new
                 // Duration" — extended, not replaced.
                 let extra = Duration::from_secs(u64::from(decoded.duration));
-                let already_paused = self.paused_until.get();
-                self.paused_until.set(Some(match already_paused {
-                    Some(until) => until.saturating_add(extra),
-                    None => ctx.now.saturating_add(extra),
+                let already = self.pause.get();
+                self.pause.set(Some(Pause {
+                    cause: decoded.cause,
+                    until: already.map_or(ctx.now, |p| p.until).saturating_add(extra),
                 }));
-                if already_paused.is_none() {
+                if already.is_none() {
                     self.push(Event::Paused);
                 }
                 Ok(None)
@@ -630,11 +710,11 @@ impl<H: DemHooks> ClusterHandler for DeviceEnergyManagement<'_, H> {
                 }
                 // §9.2.9.5.1: "the command SHALL be rejected with the response INVALID_IN_STATE
                 // if the ESA is not currently Paused".
-                if self.paused_until.get().is_none() {
+                if self.pause.get().is_none() {
                     return Err(Status::InvalidInState.into());
                 }
                 self.hooks.resume().map_err(StatusIb::from)?;
-                self.paused_until.set(None);
+                self.pause.set(None);
                 self.push(Event::Resumed(CauseEnum::Cancelled));
                 Ok(None)
             }
@@ -659,6 +739,14 @@ impl<H: DemHooks> ClusterHandler for DeviceEnergyManagement<'_, H> {
                 if forecast.forecast_id != decoded.forecast_id {
                     return Err(Status::Failure.into());
                 }
+                // The slots' own limits are the appliance's to check; no slot can ask for more
+                // than the appliance can do at all.
+                if adjustments
+                    .iter()
+                    .any(|a| a.nominal_power.is_some_and(|p| !self.can_run_at(p)))
+                {
+                    return Err(Status::ConstraintError.into());
+                }
                 self.hooks
                     .modify_forecast(&adjustments, decoded.cause)
                     .map_err(StatusIb::from)?;
@@ -675,6 +763,9 @@ impl<H: DemHooks> ClusterHandler for DeviceEnergyManagement<'_, H> {
                 }
                 let constraints: heapless::Vec<ConstraintsStruct, ADJUSTMENTS_MAX> =
                     collect(decoded.constraints).map_err(StatusIb::from)?;
+                if !self.check_constraints(&constraints, self.clock()?) {
+                    return Err(Status::ConstraintError.into());
+                }
                 self.hooks
                     .constraint_based_forecast(&constraints, decoded.cause)
                     .map_err(StatusIb::from)?;
@@ -692,7 +783,10 @@ impl<H: DemHooks> ClusterHandler for DeviceEnergyManagement<'_, H> {
                 // §9.2.9.8.1: "If the ESA ForecastUpdateReason was already Internal
                 // Optimization, then the command SHALL be rejected with INVALID_IN_STATE."
                 // There is nothing to cancel: the plan is already the appliance's own.
-                let adjusted = self.hooks.forecast().is_some_and(|f| f.adjusted);
+                let adjusted = self
+                    .hooks
+                    .forecast()
+                    .is_some_and(|f| f.adjusted_for.is_some());
                 if !adjusted {
                     return Err(Status::InvalidInState.into());
                 }

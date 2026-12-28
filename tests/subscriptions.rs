@@ -284,7 +284,7 @@ fn overflowing_the_dirty_set_re_primes_rather_than_truncating() {
     assert!(set.must_reprime(), "one too many re-primes");
     assert!(set.is_dirty());
     assert!(
-        set.paths().is_empty(),
+        set.paths().len() == 0,
         "and the partial list is discarded rather than sent"
     );
 
@@ -310,7 +310,7 @@ fn a_lost_acknowledgement_re_primes_the_subscription() {
         .expect("subscribe");
     assert!(!table.find(id).expect("subscription").dirty.is_dirty());
 
-    table.reprime_all();
+    table.find_mut(id).expect("subscription").reprime();
     let subscription = table.find(id).expect("subscription");
     assert!(subscription.dirty.must_reprime());
     assert_eq!(subscription.due(at(0)), Some(ReportReason::Data));
@@ -698,10 +698,6 @@ mod wire {
             w.unsigned(tag, u64::from(resolved.attribute))
                 .map_err(|_| Status::Failure)
         }
-
-        fn data_version(&self, _resolved: &Resolved<'_>) -> Option<u32> {
-            Some(3)
-        }
     }
 
     struct AllowAll;
@@ -848,6 +844,38 @@ mod wire {
     }
 
     #[test]
+    fn building_a_report_settles_the_urgency_and_leaves_an_untouched_bookmark_alone() {
+        let mut table = Table::new();
+        let events = [EventPath {
+            cluster: Some(ON_OFF),
+            is_urgent: Some(true),
+            ..EventPath::default()
+        }];
+        let id = table
+            .subscribe(&with_events(&events, 0, 60), at(0))
+            .expect("subscribe");
+        table.note_event(1, ON_OFF, 0);
+        assert!(table.find(id).expect("subscription").has_pending());
+
+        let access = AllowAll;
+        let server = Server::new(Node::new(ENDPOINTS), &access, &Fake, 24);
+        let (mut scratch, mut buf) = ([0u8; 512], [0u8; 512]);
+        let subscription = table.find_mut(id).expect("subscription");
+        server
+            .report(
+                subscription,
+                ReportReason::Data,
+                &InteractionContext::default(),
+                &mut scratch,
+                &mut buf,
+            )
+            .expect("report");
+        subscription.reported(at(1));
+        assert!(!subscription.has_pending());
+        assert_eq!(subscription.next_event_number, 0, "it carried no events");
+    }
+
+    #[test]
     fn a_re_primed_report_carries_the_whole_subscription_again() {
         // §8.5's recovery: "Including all subscription data to re-prime the subscription."
         let mut table = Table::new();
@@ -858,7 +886,7 @@ mod wire {
         let id = table
             .subscribe(&request(&paths, 0, 60), at(0))
             .expect("subscribe");
-        table.reprime_all();
+        table.find_mut(id).expect("subscription").reprime();
 
         let access = AllowAll;
         let server = Server::new(Node::new(ENDPOINTS), &access, &Fake, 24);
@@ -909,8 +937,8 @@ mod wire {
         }
         let subscription = table.find(id).expect("subscription");
         assert_eq!(
-            subscription.dirty.paths(),
-            &[path(1, ON_OFF, 0x0000), path(1, ON_OFF, 0x0001)]
+            subscription.dirty.paths().collect::<Vec<_>>(),
+            [path(1, ON_OFF, 0x0000), path(1, ON_OFF, 0x0001)]
         );
         let _ = Access::read_only(Privilege::View);
         let _ = TlvReader::new(&[]);
@@ -1196,7 +1224,8 @@ fn a_non_urgent_event_waits_for_the_next_report() {
     let subscription = table.find(id).expect("subscription");
     assert!(!subscription.has_pending());
     assert_eq!(subscription.due(at(1)), None);
-    assert_eq!(subscription.due(at(60)), Some(ReportReason::KeepAlive));
+    // The report the maximum interval forces carries them, so it is not an empty one.
+    assert_eq!(subscription.due(at(60)), Some(ReportReason::Data));
 }
 
 #[test]
@@ -1291,50 +1320,6 @@ fn a_wildcard_event_path_covers_and_a_mismatched_one_does_not() {
             .event_urgency(1, 0x0006, 0x0000),
         None,
         "a different cluster is not covered at all"
-    );
-}
-
-#[test]
-fn the_event_bookmark_starts_at_the_filter_and_advances_with_reports() {
-    // §8.5.3.4: "The EventFilters and DataVersionFilters fields in the Subscribe Request are
-    // one time parameters for the priming of the subscription", and "Subsequent ReportData
-    // actions … SHALL include the latest EventNo". So the filter seeds a bookmark that the
-    // subscription then keeps for itself.
-    let mut table = Table::new();
-    let events = [EventPath {
-        cluster: Some(0x0101),
-        is_urgent: Some(true),
-        ..EventPath::default()
-    }];
-    let id = table
-        .subscribe(&with_events(&events, 0, 60), at(0))
-        .expect("subscribe");
-    assert_eq!(table.find(id).expect("subscription").next_event_number, 0);
-
-    let id = table
-        .subscribe(
-            &NewSubscription {
-                session: Some(SessionId(2)),
-                ..with_events(&events, 0, 60)
-            },
-            at(0),
-        )
-        .expect("subscribe");
-    table.find_mut(id).expect("subscription").next_event_number = 0;
-
-    table.note_event(1, 0x0101, 0x0002);
-    assert!(table.find(id).expect("subscription").has_pending());
-
-    // A report clears the urgency. Where it leaves the bookmark is the *server's* to say —
-    // `Server::report_chunk` records what the message actually carried — so that half is tested
-    // against a real report in `tests/im_events_read.rs`, where the two reports and what each
-    // one delivered are visible.
-    table.find_mut(id).expect("subscription").reported(at(1));
-    let subscription = table.find(id).expect("subscription");
-    assert!(!subscription.has_pending());
-    assert_eq!(
-        subscription.next_event_number, 0,
-        "a report that carried no events leaves the bookmark alone"
     );
 }
 
@@ -1701,6 +1686,7 @@ fn a_cluster_change_dirties_every_subscription_that_overlaps_it() {
     // The dirty entry is the intersection: the changed cluster, narrowed to what each
     // subscription actually asked for.
     let narrowed = table.find(concrete).expect("present").dirty.paths();
+    let narrowed: Vec<_> = narrowed.collect();
     assert_eq!(narrowed.len(), 1);
     assert_eq!(narrowed[0].cluster, Some(GENERAL_COMMISSIONING));
     assert_eq!(narrowed[0].attribute, Some(BREADCRUMB));

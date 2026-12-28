@@ -26,17 +26,21 @@
     clippy::cast_sign_loss
 )]
 
+mod common;
+
 use core::cell::RefCell;
 
 use matter_kit::clusters::ota_requestor::{
-    self as ota, AnnouncementReasonEnum, ChangeReasonEnum, Event, OtaRequestor, OtaRequestorHooks,
-    ProviderLocation, UpdateStateEnum,
+    self as ota, AnnouncementReasonEnum, ChangeReasonEnum, DownloadErrorEvent, OtaRequestor,
+    OtaRequestorHooks, ProviderLocation, StateTransitionEvent, UpdateStateEnum,
+    VersionAppliedEvent,
 };
 use matter_kit::dm::spec::Optional;
 use matter_kit::dm::{ClusterDescriptor, Endpoint, Node};
 use matter_kit::im::{ClusterHandler, InteractionContext, Status, WriteOp};
 use matter_kit::msg::{FabricIndex, NodeId};
-use matter_kit::tlv::{ContainerKind, Tag, TlvReader, TlvWriter, Value};
+use matter_kit::platform::Instant;
+use matter_kit::tlv::{ContainerKind, FromTlv, Nullable, Tag, TlvReader, TlvWriter, Value};
 
 const F1: FabricIndex = FabricIndex(1);
 const F2: FabricIndex = FabricIndex(2);
@@ -65,6 +69,13 @@ impl OtaRequestorHooks for Log {
 }
 
 type Requestor<'a> = OtaRequestor<'a, Log, 4>;
+
+/// The one event `cluster` has to report.
+fn only<P: matter_kit::dm::events::Payload + for<'a> FromTlv<'a>>(cluster: &Requestor<'_>) -> P {
+    let events = common::events(cluster, Instant::ZERO);
+    assert_eq!(events.len(), 1, "{events:?}");
+    events[0].get()
+}
 
 /// A node holding just this cluster, so reads and writes can be resolved against it.
 ///
@@ -544,13 +555,13 @@ fn a_state_change_records_a_state_transition() {
     cluster.transition(UpdateStateEnum::Querying, ChangeReasonEnum::Success, None);
     assert_eq!(cluster.state(), UpdateStateEnum::Querying);
     assert_eq!(
-        cluster.take_events().as_slice(),
-        &[Event::StateTransition {
-            previous: UpdateStateEnum::Unknown,
+        only::<StateTransitionEvent>(&cluster),
+        StateTransitionEvent {
+            previous_state: UpdateStateEnum::Unknown,
             new_state: UpdateStateEnum::Querying,
             reason: ChangeReasonEnum::Success,
-            target_software_version: None,
-        }]
+            target_software_version: Nullable(None),
+        }
     );
 }
 
@@ -560,9 +571,9 @@ fn a_transition_to_the_state_already_in_effect_records_nothing() {
     let log = Log::default();
     let cluster = Requestor::new(&log);
     cluster.transition(UpdateStateEnum::Idle, ChangeReasonEnum::Success, None);
-    assert_eq!(cluster.take_events().len(), 1);
+    assert_eq!(common::events(&cluster, Instant::ZERO).len(), 1);
     cluster.transition(UpdateStateEnum::Idle, ChangeReasonEnum::TimeOut, None);
-    assert!(cluster.take_events().is_empty());
+    assert!(common::events(&cluster, Instant::ZERO).is_empty());
 }
 
 #[test]
@@ -584,15 +595,11 @@ fn the_target_version_is_null_outside_the_three_states_that_have_one() {
         (UpdateStateEnum::Unknown, None),
     ] {
         cluster.transition(state, ChangeReasonEnum::Success, Some(7));
-        let events = cluster.take_events();
-        let Some(Event::StateTransition {
-            target_software_version,
-            ..
-        }) = events.first()
-        else {
-            panic!("a transition to {state:?} recorded nothing");
-        };
-        assert_eq!(*target_software_version, expected, "state {state:?}");
+        let transition = only::<StateTransitionEvent>(&cluster);
+        assert_eq!(
+            transition.target_software_version.0, expected,
+            "state {state:?}"
+        );
     }
 }
 
@@ -676,15 +683,14 @@ fn a_download_error_works_out_its_own_percentage() {
         (1200, Some(1000), Some(100)),
     ] {
         cluster.download_error(3, done, total, Some(-5));
-        let events = cluster.take_events();
         assert_eq!(
-            events.first(),
-            Some(&Event::DownloadError {
+            only::<DownloadErrorEvent>(&cluster),
+            DownloadErrorEvent {
                 software_version: 3,
                 bytes_downloaded: done,
-                progress_percent: expected,
-                platform_code: Some(-5),
-            }),
+                progress_percent: Nullable(expected),
+                platform_code: Nullable(Some(-5)),
+            },
             "{done} of {total:?}"
         );
     }
@@ -695,20 +701,16 @@ fn a_version_applied_event_names_the_version_and_product() {
     let log = Log::default();
     let cluster = Requestor::new(&log);
     cluster.version_applied(0x0102_0304, 0x8000);
+    let events = common::events(&cluster, Instant::ZERO);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, ota::VERSION_APPLIED);
+    assert_eq!(events[0].priority, matter_kit::dm::EventPriority::Critical);
     assert_eq!(
-        cluster.take_events().as_slice(),
-        &[Event::VersionApplied {
+        events[0].get::<VersionAppliedEvent>(),
+        VersionAppliedEvent {
             software_version: 0x0102_0304,
             product_id: 0x8000,
-        }]
-    );
-    assert_eq!(
-        Event::VersionApplied {
-            software_version: 1,
-            product_id: 2,
         }
-        .id(),
-        ota::VERSION_APPLIED
     );
 }
 
@@ -721,65 +723,30 @@ fn the_event_queue_drops_the_oldest_rather_than_the_newest() {
     for version in 0..(ota::EVENT_QUEUE as u32 + 3) {
         cluster.version_applied(version, 1);
     }
-    let events = cluster.take_events();
+    let events = common::events(&cluster, Instant::ZERO);
     assert_eq!(events.len(), ota::EVENT_QUEUE);
-    assert_eq!(
-        events.first(),
-        Some(&Event::VersionApplied {
-            software_version: 3,
-            product_id: 1,
-        })
-    );
+    assert_eq!(events[0].get::<VersionAppliedEvent>().software_version, 3);
 }
 
 #[test]
-fn an_event_encodes_its_specification_field_tags() {
-    // §11.20.7.7.1's fields are 0 PreviousState, 1 NewState, 2 Reason, 3 TargetSoftwareVersion —
-    // and the last is nullable, so a state with no target writes a null rather than omitting it.
-    use matter_kit::tlv::ToTlv;
-    let mut buf = [0u8; 64];
-    let mut w = TlvWriter::new(&mut buf);
-    Event::StateTransition {
-        previous: UpdateStateEnum::Querying,
-        new_state: UpdateStateEnum::Downloading,
-        reason: ChangeReasonEnum::Success,
-        target_software_version: Some(9),
-    }
-    .to_tlv(&mut w, Tag::Anonymous)
-    .unwrap();
-    let bytes = w.finish().unwrap().to_vec();
-
-    let mut reader = TlvReader::new(&bytes);
-    assert_eq!(
-        reader.next_element().unwrap().unwrap().value.container(),
-        Some(ContainerKind::Structure)
-    );
-    let mut fields = Vec::new();
-    loop {
-        let field = reader.next_element().unwrap().unwrap();
-        if field.value == Value::EndOfContainer {
-            break;
-        }
-        fields.push((field.tag.context().unwrap(), field.value));
-    }
-    assert_eq!(
-        fields,
-        vec![
-            (
-                0,
-                Value::Unsigned(u64::from(UpdateStateEnum::Querying.value()))
-            ),
-            (
-                1,
-                Value::Unsigned(u64::from(UpdateStateEnum::Downloading.value()))
-            ),
-            (
-                2,
-                Value::Unsigned(u64::from(ChangeReasonEnum::Success.value()))
-            ),
-            (3, Value::Unsigned(9)),
-        ]
-    );
+fn a_subscriber_hears_of_progress_and_possibility_and_only_of_changes() {
+    let log = Log::default();
+    let cluster = Requestor::new(&log);
+    let told = |cluster: &Requestor<'_>| {
+        let due = cluster.next_turn().is_some();
+        let told = !common::turn(cluster, 0, Instant::ZERO).changed.is_empty();
+        assert_eq!(due, told, "a node gives the turn a change waits for");
+        told
+    };
+    assert!(!told(&cluster));
+    cluster.set_progress(Some(10)).unwrap();
+    assert!(told(&cluster));
+    cluster.set_progress(Some(10)).unwrap();
+    assert!(!told(&cluster), "the same value again");
+    cluster.set_update_possible(false);
+    assert!(told(&cluster));
+    cluster.set_update_possible(false);
+    assert!(!told(&cluster));
 }
 
 #[test]

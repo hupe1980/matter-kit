@@ -200,6 +200,27 @@ pub struct Revoked {
     pub stop_advertising: bool,
 }
 
+/// Which vendor administers a fabric (§11.19.7.3). The fabric table answers, and so does any
+/// closure.
+pub trait Administrators {
+    /// The `AdminVendorId` of `fabric`, or `None` if the node is not on it.
+    fn vendor_id(&self, fabric: FabricIndex) -> Option<VendorId>;
+}
+
+impl<F: Fn(FabricIndex) -> Option<VendorId>> Administrators for F {
+    fn vendor_id(&self, fabric: FabricIndex) -> Option<VendorId> {
+        self(fabric)
+    }
+}
+
+impl<C: crate::config::Config, const N: usize> Administrators
+    for RefCell<crate::fabric::FabricTable<C, N>>
+{
+    fn vendor_id(&self, fabric: FabricIndex) -> Option<VendorId> {
+        self.borrow().find(fabric).map(|f| f.admin_vendor_id)
+    }
+}
+
 /// The Administrator Commissioning cluster.
 pub struct AdministratorCommissioning<'a> {
     /// The node's commissioning window, shared with General Commissioning.
@@ -207,47 +228,46 @@ pub struct AdministratorCommissioning<'a> {
     /// The node's fail-safe. §11.19.8.1: "If the fail-safe timer is currently armed, this
     /// command SHALL fail with a cluster specific status code of Busy."
     pub fail_safe: &'a RefCell<crate::commissioning::failsafe::FailSafe>,
-    /// Whether the `BC` feature is supported.
-    pub basic_supported: bool,
+    /// The device's own discriminator, the one printed beside its passcode, if it supports the
+    /// `BC` feature. A Basic window advertises under it: the command carries none.
+    pub basic: Option<u16>,
     /// The fabric table, for looking up the opening administrator's `VendorID`.
     ///
     /// §11.19.7.3: the attribute "SHALL match the VendorID field of the Fabrics attribute list
     /// entry associated with the Administrator having opened the window, **at the time of
     /// window opening**" — so it is read once, here, and not again.
-    vendor_of_fabric: &'a dyn Fn(FabricIndex) -> Option<VendorId>,
+    administrators: &'a dyn Administrators,
 }
 
 impl<'a> AdministratorCommissioning<'a> {
     /// The cluster for a node that supports only the Enhanced Commissioning Method.
     ///
-    /// `vendor_of_fabric` answers §11.19.7.3's lookup — it is a closure rather than a fabric
-    /// table reference so that this cluster does not need `Config` and `N` threaded through
-    /// it for one field.
+    /// `administrators` is the node's fabric table.
     #[must_use]
     pub fn new(
         window: &'a RefCell<CommissioningWindow>,
         fail_safe: &'a RefCell<crate::commissioning::failsafe::FailSafe>,
-        vendor_of_fabric: &'a dyn Fn(FabricIndex) -> Option<VendorId>,
+        administrators: &'a dyn Administrators,
     ) -> Self {
         Self {
             window,
             fail_safe,
-            basic_supported: false,
-            vendor_of_fabric,
+            basic: None,
+            administrators,
         }
     }
 
     /// The same cluster with the `BC` feature.
     #[must_use]
-    pub fn with_basic(mut self) -> Self {
-        self.basic_supported = true;
+    pub fn with_basic(mut self, discriminator: u16) -> Self {
+        self.basic = Some(discriminator);
         self
     }
 
     /// The descriptor matching this instance's features.
     #[must_use]
     pub fn descriptor(&self) -> ClusterDescriptor<'static> {
-        if self.basic_supported {
+        if self.basic.is_some() {
             cluster_with_basic()
         } else {
             cluster()
@@ -318,12 +338,11 @@ impl<'a> AdministratorCommissioning<'a> {
     pub fn open_basic_commissioning_window(
         &self,
         timeout_seconds: u16,
-        discriminator: u16,
         ctx: &InteractionContext<'_>,
     ) -> Result<(), StatusIb> {
-        if !self.basic_supported {
+        let Some(discriminator) = self.basic else {
             return Err(Status::UnsupportedCommand.into());
-        }
+        };
         self.may_open(ctx)?;
         self.install(
             WindowStatus::BasicOpen,
@@ -357,7 +376,7 @@ impl<'a> AdministratorCommissioning<'a> {
         }
 
         let admin_fabric = ctx.fabric_index;
-        let admin_vendor = admin_fabric.and_then(|fabric| (self.vendor_of_fabric)(fabric));
+        let admin_vendor = admin_fabric.and_then(|fabric| self.administrators.vendor_id(fabric));
         let expires_at = ctx
             .now
             .saturating_add(Duration::from_secs(u64::from(timeout_seconds)));
@@ -482,19 +501,14 @@ impl ClusterHandler for AdministratorCommissioning<'_> {
             }
             OPEN_BASIC_COMMISSIONING_WINDOW => {
                 let timeout = decode_basic_window(fields)?;
-                // The command carries no discriminator: a Basic window advertises under the
-                // device's own, which is printed on it beside the passcode. A device that
-                // wants a different one opens an Enhanced window instead.
-                let discriminator = self
-                    .window
-                    .borrow()
-                    .open(ctx.now)
-                    .map_or(0, |window| window.discriminator);
-                self.open_basic_commissioning_window(timeout, discriminator, ctx)?;
+                self.open_basic_commissioning_window(timeout, ctx)?;
                 Ok(None)
             }
             REVOKE_COMMISSIONING => {
-                let (_, status) = self.revoke_commissioning(ctx);
+                let (revoked, status) = self.revoke_commissioning(ctx);
+                self.window
+                    .borrow_mut()
+                    .leave_revocation(revoked.fail_safe_cleanup);
                 status?;
                 Ok(None)
             }

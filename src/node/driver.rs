@@ -11,7 +11,8 @@ use crate::commissioning::window::WindowStatus;
 use crate::config::{Config, MAX_UDP_MESSAGE};
 use crate::crypto::KeyStore;
 use crate::discovery::advertiser::{Advertiser, OpenWindow};
-use crate::discovery::{CommissioningMode, Responder};
+use crate::discovery::{CommissioningMode, MrpAdvertisement};
+use crate::error::Error;
 use crate::im::ClusterHandler;
 use crate::platform::{Duration, Instant, Peer, PeerAddr, Rng, Timer, Udp};
 
@@ -34,9 +35,17 @@ pub struct Mdns<'a, M: Udp> {
 /// What woke the loop.
 enum Event {
     Matter(usize, PeerAddr),
-    Mdns(usize),
+    Mdns(usize, PeerAddr),
     Deadline,
+    Failed(Error),
 }
+
+/// The shortest the loop sleeps. A deadline that is still due after [`Runtime::poll`] would
+/// otherwise be waited for with no wait at all, for ever.
+const SHORTEST_SLEEP: Duration = Duration::from_millis(1);
+
+/// How long the loop leaves a socket alone that has failed twice in a row.
+const SOCKET_RETRY: Duration = Duration::from_millis(100);
 
 impl<
     C: Config,
@@ -46,7 +55,8 @@ impl<
     const R: usize,
     const Q: usize,
     const B: usize,
-> Runtime<C, S, X, I, R, Q, B>
+    const P: usize,
+> Runtime<C, S, X, I, R, Q, B, P>
 {
     /// Runs the node: Matter datagrams, mDNS queries, timers, for ever.
     ///
@@ -96,6 +106,7 @@ impl<
         let mut mdns_buf = [0u8; MAX_UDP_MESSAGE];
         let mut answer = [0u8; MAX_UDP_MESSAGE];
         let mut joined: Vec<[u8; 16], 16> = Vec::new();
+        let mut failing = false;
         loop {
             let now = timer.now();
             self.poll(device, now);
@@ -103,22 +114,42 @@ impl<
             while let Some(notice) = self.notice() {
                 on_notice(notice);
             }
-            refresh(device, advertiser, now);
+            self.advertise(device, advertiser, now);
+            while let Some(message) = advertiser.poll(now, &mut answer) {
+                let _ = mdns.socket.send_to(message, mdns.group).await;
+            }
             join_groups(device, matter, mdns.interface, &mut joined);
 
             let deadline = self
                 .next_deadline(device)
-                .unwrap_or_else(|| now.saturating_add(Duration::from_secs(1)));
+                .into_iter()
+                .chain(advertiser.next_deadline())
+                .min()
+                .unwrap_or_else(|| now.saturating_add(Duration::from_secs(1)))
+                .max(now.saturating_add(SHORTEST_SLEEP));
             let event = {
                 let mut from_matter = pin!(matter.recv_from(&mut matter_buf));
                 let mut from_mdns = pin!(mdns.socket.recv_from(&mut mdns_buf));
                 let mut sleep = pin!(timer.sleep_until(deadline));
                 poll_fn(|cx| {
-                    if let Poll::Ready(Ok((n, from))) = from_matter.as_mut().poll(cx) {
-                        return Poll::Ready(Event::Matter(n, from));
+                    // What a task outside this loop changes or records is reported now, not when
+                    // the loop next has something else to do.
+                    device.versions.wake_on_change(cx.waker());
+                    device.events.wake_on_record(cx.waker());
+                    if device.versions.has_changes() || self.has_new_events(device) {
+                        return Poll::Ready(Event::Deadline);
                     }
-                    if let Poll::Ready(Ok((n, _))) = from_mdns.as_mut().poll(cx) {
-                        return Poll::Ready(Event::Mdns(n));
+                    match from_matter.as_mut().poll(cx) {
+                        Poll::Ready(Ok((n, from))) => {
+                            return Poll::Ready(Event::Matter(n, from));
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Event::Failed(e)),
+                        Poll::Pending => {}
+                    }
+                    match from_mdns.as_mut().poll(cx) {
+                        Poll::Ready(Ok((n, from))) => return Poll::Ready(Event::Mdns(n, from)),
+                        Poll::Ready(Err(e)) => return Poll::Ready(Event::Failed(e)),
+                        Poll::Pending => {}
                     }
                     if sleep.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Event::Deadline);
@@ -127,28 +158,73 @@ impl<
                 })
                 .await
             };
+            let failed_before = core::mem::replace(&mut failing, matches!(event, Event::Failed(_)));
             match event {
+                Event::Failed(e) => {
+                    self.notify(Notice::Socket(e));
+                    if failed_before {
+                        timer
+                            .sleep_until(timer.now().saturating_add(SOCKET_RETRY))
+                            .await;
+                    }
+                }
                 Event::Matter(n, from) => {
                     if let Some(datagram) = matter_buf.get_mut(..n) {
                         self.receive(device, datagram, Peer::Udp(from), timer.now());
                     }
                     self.flush(matter).await;
                 }
-                Event::Mdns(n) => {
-                    // Most traffic on 5353 is other people's; `respond` answers only what is
-                    // asked of this node, and never answers a response (RFC 6762 §6).
-                    let advertisements = advertiser.advertisements();
-                    let responder = Responder::new(&advertisements);
-                    if let Some(query) = mdns_buf.get(..n)
-                        && let Ok((bytes, answered)) = responder.respond(query, &mut answer)
-                        && !answered.is_empty()
+                Event::Mdns(n, from) => {
+                    if let Some(message) = mdns_buf.get(..n)
+                        && let Some(reply) =
+                            advertiser.receive(message, &from, timer.now(), &mut answer)
                     {
-                        let _ = mdns.socket.send_to(bytes, mdns.group).await;
+                        let _ = mdns.socket.send_to(reply, from).await;
                     }
                 }
                 Event::Deadline => {}
             }
         }
+    }
+
+    /// Brings the advertisements up to the fabric table, the window and this node's timings.
+    fn advertise<K, G, H, Ac, Gk, Ev, V, const F: usize, const AF: usize, const A: usize>(
+        &self,
+        device: &Device<'_, C, K, G, H, Ac, Gk, Ev, V, F>,
+        advertiser: &mut Advertiser<AF, A>,
+        now: Instant,
+    ) where
+        K: KeyStore,
+        G: Rng,
+        H: ClusterHandler,
+        Ac: AccessList,
+        Gk: GroupKeyStore,
+        Ev: EventLog,
+        V: ChangeLog,
+    {
+        let fabrics = device.credentials.fabrics.borrow();
+        let window = if self.channel.is_locked_out() {
+            // §5.5: after twenty failed attempts the node is not in commissioning mode.
+            None
+        } else {
+            let window = device.commissioning.window.borrow();
+            window
+                .open(now)
+                .map(|w| OpenWindow {
+                    discriminator: w.discriminator,
+                    mode: match w.status {
+                        WindowStatus::EnhancedOpen => CommissioningMode::Enhanced,
+                        _ => CommissioningMode::Basic,
+                    },
+                })
+                .or_else(|| fabrics.is_empty().then(|| advertiser.factory_window()))
+        };
+        let operational = fabrics
+            .iter()
+            .map(|f| (f.instance_name(), f.compressed.subtype()));
+        // What fails here is the rng or a timing out of range; the set stays as it was.
+        let _ = advertiser.set_mrp(MrpAdvertisement::of(&self.session_params));
+        let _ = advertiser.refresh(operational, window, &*device.credentials.rng.borrow());
     }
 
     /// Sends everything queued.
@@ -160,40 +236,6 @@ impl<
             }
         }
     }
-}
-
-/// Rebuilds the advertisement set from the fabric table and the window.
-fn refresh<C, K, G, H, Ac, Gk, Ev, V, const F: usize, const AF: usize, const A: usize>(
-    device: &Device<'_, C, K, G, H, Ac, Gk, Ev, V, F>,
-    advertiser: &mut Advertiser<AF, A>,
-    now: Instant,
-) where
-    C: Config,
-    K: KeyStore,
-    G: Rng,
-    H: ClusterHandler,
-    Ac: AccessList,
-    Gk: GroupKeyStore,
-    Ev: EventLog,
-    V: ChangeLog,
-{
-    let window = device
-        .commissioning
-        .window
-        .borrow()
-        .open(now)
-        .map(|w| OpenWindow {
-            discriminator: w.discriminator,
-            mode: match w.status {
-                WindowStatus::EnhancedOpen => CommissioningMode::Enhanced,
-                _ => CommissioningMode::Basic,
-            },
-        });
-    let fabrics = device.credentials.fabrics.borrow();
-    let operational = fabrics
-        .iter()
-        .map(|f| (f.instance_name(), f.compressed.subtype()));
-    let _ = advertiser.refresh(operational, window);
 }
 
 /// §2.5.6.2: a group is reached at an address derived from the fabric id and the group id, and a

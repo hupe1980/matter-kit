@@ -1046,9 +1046,9 @@ impl<'a> FromTlv<'a> for MeasurementAccuracyStruct<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PowerThresholdStruct {
     /// `PowerThreshold`, field 0.
-    pub power_threshold: Option<i32>,
+    pub power_threshold: Option<i64>,
     /// `ApparentPowerThreshold`, field 1.
-    pub apparent_power_threshold: Option<i32>,
+    pub apparent_power_threshold: Option<i64>,
     /// `PowerThresholdSource`, field 2.
     pub power_threshold_source: Nullable<PowerThresholdSourceEnum>,
 }
@@ -1083,8 +1083,8 @@ impl<'a> FromTlv<'a> for PowerThresholdStruct {
                 break;
             }
             match field.tag.context() {
-                Some(0) => power_threshold = Some(<i32>::from_tlv(reader, &field)?),
-                Some(1) => apparent_power_threshold = Some(<i32>::from_tlv(reader, &field)?),
+                Some(0) => power_threshold = Some(<i64>::from_tlv(reader, &field)?),
+                Some(1) => apparent_power_threshold = Some(<i64>::from_tlv(reader, &field)?),
                 Some(2) => {
                     power_threshold_source = Some(<Nullable<PowerThresholdSourceEnum>>::from_tlv(
                         reader, &field,
@@ -1380,7 +1380,9 @@ impl<'a> FromTlv<'a> for WebRTCSessionStruct<'a> {
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             video_streams,
             audio_streams,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }

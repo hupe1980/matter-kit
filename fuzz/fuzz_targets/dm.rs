@@ -128,10 +128,6 @@ impl matter_kit::im::ClusterHandler for Reader {
         w.unsigned(tag, u64::from(resolved.attribute))
             .map_err(|_| Status::Failure)
     }
-
-    fn data_version(&self, _resolved: &Resolved<'_>) -> Option<u32> {
-        Some(1)
-    }
 }
 
 /// Every context a handler might run in, so the Timed and fabric branches are reached.
@@ -224,7 +220,13 @@ fn serve_writes(node: Node<'static>, data: &[u8]) {
         let policy = Policy(Privilege::Administer);
         let server = Server::new(node, &policy, &Reader, 24);
         let mut buf = [0u8; 2048];
-        let Ok((bytes, outcome)) = server.serve_write(writes.clone(), &ctx, false, &mut buf) else {
+        let Ok((bytes, outcome)) = server.serve_write(
+            writes.clone(),
+            &ctx,
+            false,
+            &mut matter_kit::im::WriteAction::new(),
+            &mut buf,
+        ) else {
             continue;
         };
         assert!(outcome.reports <= 24, "the response limit did not hold");

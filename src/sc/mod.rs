@@ -378,11 +378,8 @@ impl Default for SessionParams {
     /// This node's announcement with Table 22's MRP timings — the same thing
     /// [`SessionParams::announce`] builds from [`MrpParams::default`].
     ///
-    /// A `Default` here was once the defect rather than the convenience: when every field was
-    /// an `Option`, the derived `Default` was three `None`s and encoded to an empty structure
-    /// that every released CHIP SDK refuses. It is safe now for a structural reason
-    /// rather than a careful one — §4.13.1's tags 4-8 are mandatory, so they are plain fields,
-    /// and there is no combination of this type that encodes to an empty container.
+    /// It never encodes to an empty structure, which the CHIP SDK refuses: §4.13.1's tags 4-8 are
+    /// mandatory, so they are plain fields.
     fn default() -> Self {
         Self::announce(&MrpParams::default())
     }

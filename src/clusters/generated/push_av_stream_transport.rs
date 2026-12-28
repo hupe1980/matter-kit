@@ -741,7 +741,9 @@ impl<'a> FromTlv<'a> for TransportConfigurationStruct<'a> {
             transport_status: transport_status
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             transport_options,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
@@ -1528,6 +1530,151 @@ impl<'a> FromTlv<'a> for FindTransportResponseFields<'a> {
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
         })
     }
+}
+
+/// The data of `PushTransportBegin` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PushTransportBeginEvent {
+    /// `ConnectionID`, field 0.
+    pub connection_id: u16,
+    /// `TriggerType`, field 1.
+    pub trigger_type: TransportTriggerTypeEnum,
+    /// `ActivationReason`, field 2.
+    pub activation_reason: Option<TriggerActivationReasonEnum>,
+    /// `ContainerType`, field 3.
+    pub container_type: ContainerFormatEnum,
+    /// `CMAFSessionNumber`, field 4.
+    pub cmaf_session_number: Option<u64>,
+}
+
+impl ToTlv for PushTransportBeginEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.connection_id.to_tlv(w, Tag::Context(0))?;
+        self.trigger_type.to_tlv(w, Tag::Context(1))?;
+        if let Some(value) = &self.activation_reason {
+            value.to_tlv(w, Tag::Context(2))?;
+        }
+        self.container_type.to_tlv(w, Tag::Context(3))?;
+        if let Some(value) = &self.cmaf_session_number {
+            value.to_tlv(w, Tag::Context(4))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for PushTransportBeginEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut connection_id = None;
+        let mut trigger_type = None;
+        let mut activation_reason = None;
+        let mut container_type = None;
+        let mut cmaf_session_number = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => connection_id = Some(<u16>::from_tlv(reader, &field)?),
+                Some(1) => {
+                    trigger_type = Some(<TransportTriggerTypeEnum>::from_tlv(reader, &field)?)
+                }
+                Some(2) => {
+                    activation_reason =
+                        Some(<TriggerActivationReasonEnum>::from_tlv(reader, &field)?)
+                }
+                Some(3) => container_type = Some(<ContainerFormatEnum>::from_tlv(reader, &field)?),
+                Some(4) => cmaf_session_number = Some(<u64>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            connection_id: connection_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            trigger_type: trigger_type.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            activation_reason,
+            container_type: container_type
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            cmaf_session_number,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for PushTransportBeginEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `PushTransportEnd` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PushTransportEndEvent {
+    /// `ConnectionID`, field 0.
+    pub connection_id: u16,
+    /// `ContainerType`, field 1.
+    pub container_type: ContainerFormatEnum,
+    /// `CMAFSessionNumber`, field 2.
+    pub cmaf_session_number: Option<u64>,
+}
+
+impl ToTlv for PushTransportEndEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.connection_id.to_tlv(w, Tag::Context(0))?;
+        self.container_type.to_tlv(w, Tag::Context(1))?;
+        if let Some(value) = &self.cmaf_session_number {
+            value.to_tlv(w, Tag::Context(2))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for PushTransportEndEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut connection_id = None;
+        let mut container_type = None;
+        let mut cmaf_session_number = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => connection_id = Some(<u16>::from_tlv(reader, &field)?),
+                Some(1) => container_type = Some(<ContainerFormatEnum>::from_tlv(reader, &field)?),
+                Some(2) => cmaf_session_number = Some(<u64>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            connection_id: connection_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            container_type: container_type
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            cmaf_session_number,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for PushTransportEndEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
 }
 
 /// Every attribute the specification defines, with its conformance.

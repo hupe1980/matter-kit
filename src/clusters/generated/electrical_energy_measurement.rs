@@ -154,91 +154,9 @@ pub mod event {
     pub const PERIODIC_ENERGY_MEASURED: EventId = 0x01;
 }
 
-/// `MeasurementTypeEnum`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum MeasurementTypeEnum {
-    /// `Unspecified`.
-    Unspecified = 0,
-    /// Voltage in millivolts (mV)
-    Voltage = 1,
-    /// Active current in milliamps (mA)
-    ActiveCurrent = 2,
-    /// Reactive current in milliamps (mA)
-    ReactiveCurrent = 3,
-    /// Apparent current in milliamps (mA)
-    ApparentCurrent = 4,
-    /// Active power in milliwatts (mW)
-    ActivePower = 5,
-    /// Reactive power in millivolt-amps reactive (mVAR)
-    ReactivePower = 6,
-    /// Apparent power in millivolt-amps (mVA)
-    ApparentPower = 7,
-    /// Root mean squared voltage in millivolts (mV)
-    RMSVoltage = 8,
-    /// Root mean squared current in milliamps (mA)
-    RMSCurrent = 9,
-    /// Root mean squared power in milliwatts (mW)
-    RMSPower = 10,
-    /// AC frequency in millihertz (mHz)
-    Frequency = 11,
-    /// Power Factor ratio in +/- 1/100ths of a percent.
-    PowerFactor = 12,
-    /// AC neutral current in milliamps (mA)
-    NeutralCurrent = 13,
-    /// Electrical energy in milliwatt-hours (mWh)
-    ElectricalEnergy = 14,
-    /// Reactive power in millivolt-amp-hours reactive (mVARh)
-    ReactiveEnergy = 15,
-    /// Apparent power in millivolt-amp-hours (mVAh)
-    ApparentEnergy = 16,
-}
-
-impl MeasurementTypeEnum {
-    /// Reads a wire value, or `None` for one this revision does not define.
-    #[must_use]
-    pub const fn from_value(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::Unspecified),
-            1 => Some(Self::Voltage),
-            2 => Some(Self::ActiveCurrent),
-            3 => Some(Self::ReactiveCurrent),
-            4 => Some(Self::ApparentCurrent),
-            5 => Some(Self::ActivePower),
-            6 => Some(Self::ReactivePower),
-            7 => Some(Self::ApparentPower),
-            8 => Some(Self::RMSVoltage),
-            9 => Some(Self::RMSCurrent),
-            10 => Some(Self::RMSPower),
-            11 => Some(Self::Frequency),
-            12 => Some(Self::PowerFactor),
-            13 => Some(Self::NeutralCurrent),
-            14 => Some(Self::ElectricalEnergy),
-            15 => Some(Self::ReactiveEnergy),
-            16 => Some(Self::ApparentEnergy),
-            _ => None,
-        }
-    }
-
-    /// Its wire value.
-    #[must_use]
-    pub const fn value(self) -> u8 {
-        self as u8
-    }
-}
-
-impl ToTlv for MeasurementTypeEnum {
-    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
-        self.value().to_tlv(w, tag)
-    }
-}
-
-impl<'a> FromTlv<'a> for MeasurementTypeEnum {
-    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
-        let value = <u8 as FromTlv<'a>>::from_tlv(reader, element)?;
-        Self::from_value(value).ok_or(crate::Error::new(crate::ErrorCode::TlvOutOfRange))
-    }
-}
+pub use super::globals::MeasurementAccuracyRangeStruct;
+pub use super::globals::MeasurementAccuracyStruct;
+pub use super::globals::MeasurementTypeEnum;
 
 /// `CumulativeEnergyResetStruct`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -406,139 +324,35 @@ impl<'a> FromTlv<'a> for EnergyMeasurementStruct {
     }
 }
 
-/// `MeasurementAccuracyRangeStruct`.
+/// The data of `CumulativeEnergyMeasured` (event `0x00`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MeasurementAccuracyRangeStruct {
-    /// `RangeMin`, field 0.
-    pub range_min: i64,
-    /// `RangeMax`, field 1.
-    pub range_max: i64,
-    /// `PercentMax`, field 2.
-    pub percent_max: Option<u16>,
-    /// `PercentMin`, field 3.
-    pub percent_min: Option<u16>,
-    /// `PercentTypical`, field 4.
-    pub percent_typical: Option<u16>,
-    /// `FixedMax`, field 5.
-    pub fixed_max: Option<u64>,
-    /// `FixedMin`, field 6.
-    pub fixed_min: Option<u64>,
-    /// `FixedTypical`, field 7.
-    pub fixed_typical: Option<u64>,
+pub struct CumulativeEnergyMeasuredEvent {
+    /// `EnergyImported`, field 0.
+    pub energy_imported: Option<EnergyMeasurementStruct>,
+    /// `EnergyExported`, field 1.
+    pub energy_exported: Option<EnergyMeasurementStruct>,
 }
 
-impl ToTlv for MeasurementAccuracyRangeStruct {
+impl ToTlv for CumulativeEnergyMeasuredEvent {
     fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
         w.start_structure(tag)?;
-        self.range_min.to_tlv(w, Tag::Context(0))?;
-        self.range_max.to_tlv(w, Tag::Context(1))?;
-        if let Some(value) = &self.percent_max {
-            value.to_tlv(w, Tag::Context(2))?;
+        if let Some(value) = &self.energy_imported {
+            value.to_tlv(w, Tag::Context(0))?;
         }
-        if let Some(value) = &self.percent_min {
-            value.to_tlv(w, Tag::Context(3))?;
-        }
-        if let Some(value) = &self.percent_typical {
-            value.to_tlv(w, Tag::Context(4))?;
-        }
-        if let Some(value) = &self.fixed_max {
-            value.to_tlv(w, Tag::Context(5))?;
-        }
-        if let Some(value) = &self.fixed_min {
-            value.to_tlv(w, Tag::Context(6))?;
-        }
-        if let Some(value) = &self.fixed_typical {
-            value.to_tlv(w, Tag::Context(7))?;
+        if let Some(value) = &self.energy_exported {
+            value.to_tlv(w, Tag::Context(1))?;
         }
         w.end_container()
     }
 }
 
-impl<'a> FromTlv<'a> for MeasurementAccuracyRangeStruct {
+impl<'a> FromTlv<'a> for CumulativeEnergyMeasuredEvent {
     fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
         if element.value.container() != Some(ContainerKind::Structure) {
             return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
         }
-        let mut range_min = None;
-        let mut range_max = None;
-        let mut percent_max = None;
-        let mut percent_min = None;
-        let mut percent_typical = None;
-        let mut fixed_max = None;
-        let mut fixed_min = None;
-        let mut fixed_typical = None;
-        loop {
-            let Some(field) = reader.next_element()? else {
-                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
-            };
-            if field.value == Value::EndOfContainer {
-                break;
-            }
-            match field.tag.context() {
-                Some(0) => range_min = Some(<i64>::from_tlv(reader, &field)?),
-                Some(1) => range_max = Some(<i64>::from_tlv(reader, &field)?),
-                Some(2) => percent_max = Some(<u16>::from_tlv(reader, &field)?),
-                Some(3) => percent_min = Some(<u16>::from_tlv(reader, &field)?),
-                Some(4) => percent_typical = Some(<u16>::from_tlv(reader, &field)?),
-                Some(5) => fixed_max = Some(<u64>::from_tlv(reader, &field)?),
-                Some(6) => fixed_min = Some(<u64>::from_tlv(reader, &field)?),
-                Some(7) => fixed_typical = Some(<u64>::from_tlv(reader, &field)?),
-                // A field this revision does not define. §7.19.2: a receiver
-                // ignores what it does not know rather than refusing the whole
-                // structure, which is what lets a newer peer talk to an older one.
-                _ => reader.skip_value(&field)?,
-            }
-        }
-        Ok(Self {
-            range_min: range_min.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            range_max: range_max.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            percent_max,
-            percent_min,
-            percent_typical,
-            fixed_max,
-            fixed_min,
-            fixed_typical,
-        })
-    }
-}
-
-/// `MeasurementAccuracyStruct`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MeasurementAccuracyStruct<'a> {
-    /// `MeasurementType`, field 0.
-    pub measurement_type: MeasurementTypeEnum,
-    /// `Measured`, field 1.
-    pub measured: bool,
-    /// `MinMeasuredValue`, field 2.
-    pub min_measured_value: i64,
-    /// `MaxMeasuredValue`, field 3.
-    pub max_measured_value: i64,
-    /// `AccuracyRanges`, field 4.
-    pub accuracy_ranges: TlvList<'a, MeasurementAccuracyRangeStruct>,
-}
-
-impl<'a> ToTlv for MeasurementAccuracyStruct<'a> {
-    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
-        w.start_structure(tag)?;
-        self.measurement_type.to_tlv(w, Tag::Context(0))?;
-        self.measured.to_tlv(w, Tag::Context(1))?;
-        self.min_measured_value.to_tlv(w, Tag::Context(2))?;
-        self.max_measured_value.to_tlv(w, Tag::Context(3))?;
-        self.accuracy_ranges.to_tlv(w, Tag::Context(4))?;
-        w.end_container()
-    }
-}
-
-impl<'a> FromTlv<'a> for MeasurementAccuracyStruct<'a> {
-    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
-        if element.value.container() != Some(ContainerKind::Structure) {
-            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
-        }
-        let mut measurement_type = None;
-        let mut measured = None;
-        let mut min_measured_value = None;
-        let mut max_measured_value = None;
-        let mut accuracy_ranges = None;
+        let mut energy_imported = None;
+        let mut energy_exported = None;
         loop {
             let Some(field) = reader.next_element()? else {
                 return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
@@ -548,15 +362,10 @@ impl<'a> FromTlv<'a> for MeasurementAccuracyStruct<'a> {
             }
             match field.tag.context() {
                 Some(0) => {
-                    measurement_type = Some(<MeasurementTypeEnum>::from_tlv(reader, &field)?)
+                    energy_imported = Some(<EnergyMeasurementStruct>::from_tlv(reader, &field)?)
                 }
-                Some(1) => measured = Some(<bool>::from_tlv(reader, &field)?),
-                Some(2) => min_measured_value = Some(<i64>::from_tlv(reader, &field)?),
-                Some(3) => max_measured_value = Some(<i64>::from_tlv(reader, &field)?),
-                Some(4) => {
-                    accuracy_ranges = Some(<TlvList<'a, MeasurementAccuracyRangeStruct>>::from_tlv(
-                        reader, &field,
-                    )?)
+                Some(1) => {
+                    energy_exported = Some(<EnergyMeasurementStruct>::from_tlv(reader, &field)?)
                 }
                 // A field this revision does not define. §7.19.2: a receiver
                 // ignores what it does not know rather than refusing the whole
@@ -565,17 +374,78 @@ impl<'a> FromTlv<'a> for MeasurementAccuracyStruct<'a> {
             }
         }
         Ok(Self {
-            measurement_type: measurement_type
-                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            measured: measured.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            min_measured_value: min_measured_value
-                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            max_measured_value: max_measured_value
-                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            accuracy_ranges: accuracy_ranges
-                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            energy_imported,
+            energy_exported,
         })
     }
+}
+
+impl crate::dm::events::Payload for CumulativeEnergyMeasuredEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `PeriodicEnergyMeasured` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PeriodicEnergyMeasuredEvent {
+    /// `EnergyImported`, field 0.
+    pub energy_imported: Option<EnergyMeasurementStruct>,
+    /// `EnergyExported`, field 1.
+    pub energy_exported: Option<EnergyMeasurementStruct>,
+}
+
+impl ToTlv for PeriodicEnergyMeasuredEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        if let Some(value) = &self.energy_imported {
+            value.to_tlv(w, Tag::Context(0))?;
+        }
+        if let Some(value) = &self.energy_exported {
+            value.to_tlv(w, Tag::Context(1))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for PeriodicEnergyMeasuredEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut energy_imported = None;
+        let mut energy_exported = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    energy_imported = Some(<EnergyMeasurementStruct>::from_tlv(reader, &field)?)
+                }
+                Some(1) => {
+                    energy_exported = Some(<EnergyMeasurementStruct>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            energy_imported,
+            energy_exported,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for PeriodicEnergyMeasuredEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
 }
 
 /// Every attribute the specification defines, with its conformance.

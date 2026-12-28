@@ -21,13 +21,16 @@
     clippy::cast_sign_loss
 )]
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
 use matter_kit::clusters::generated;
 use matter_kit::clusters::groups::{self, Groups, Identifying, NeverIdentifying};
 use matter_kit::clusters::scenes::NoScenes;
+use matter_kit::config::DefaultConfig;
+use matter_kit::crypto::SymmetricKey;
 use matter_kit::dm::spec::Optional;
 use matter_kit::dm::{ClusterDescriptor, Endpoint, Node};
+use matter_kit::group::{EpochKey, GroupKeySecurityPolicy, GroupKeySet, GroupKeys};
 use matter_kit::im::{
     AllowAll, CommandData, CommandPath, InteractionContext, InvokeResponse, InvokeResponseMessage,
     Server, Status,
@@ -596,4 +599,72 @@ fn an_unknown_field_is_skipped_rather_than_refused() {
         Answer::Response(SUCCESS, 7, String::new())
     );
     assert!(device.cluster.is_member(A, GroupId(7)));
+}
+
+#[test]
+fn add_group_if_identifying_reports_why_it_did_not_join() {
+    let lamp = Lamp::default();
+    let device = device(&lamp, NAMES, 1);
+    let conditional = |id, name| {
+        let fields = add_fields(id, name);
+        invoke(
+            &device,
+            A,
+            groups::ADD_GROUP_IF_IDENTIFYING,
+            Some(&fields),
+            None,
+        )
+    };
+    // Not identifying: nothing is looked at, not even a group no endpoint can join.
+    assert_eq!(conditional(0, "x"), Answer::Status(Status::Success));
+
+    lamp.identifying.set(true);
+    assert_eq!(conditional(0, "x"), Answer::Status(Status::ConstraintError));
+    assert_eq!(conditional(1, "one"), Answer::Status(Status::Success));
+    assert_eq!(
+        conditional(2, "two"),
+        Answer::Status(Status::ResourceExhausted)
+    );
+    // Already a member: a success that leaves the name alone.
+    assert_eq!(conditional(1, "other"), Answer::Status(Status::Success));
+    assert_eq!(device.cluster.memberships()[0].name(), "one");
+}
+
+#[test]
+fn a_group_without_a_key_is_refused() {
+    let keys = RefCell::new(GroupKeys::<DefaultConfig>::new());
+    let lamp = Lamp::default();
+    let mut device = device(&lamp, NAMES, 4);
+    device.cluster = Groups::with(4, true, &lamp, &NoScenes).with_keys(&keys);
+    let add = |fabric| {
+        let fields = add_fields(7, "x");
+        invoke(&device, fabric, groups::ADD_GROUP, Some(&fields), None)
+    };
+    assert_eq!(
+        add(A),
+        Answer::Response(Status::UnsupportedAccess.value(), 7, String::new())
+    );
+
+    let mut epoch_keys = heapless::Vec::new();
+    epoch_keys
+        .push(EpochKey {
+            key: SymmetricKey::new([7; 16]),
+            start_time_us: 1,
+        })
+        .unwrap();
+    keys.borrow_mut()
+        .write_key_set(GroupKeySet {
+            fabric_index: A,
+            id: 7,
+            policy: GroupKeySecurityPolicy::TrustFirst,
+            epoch_keys,
+        })
+        .unwrap();
+    keys.borrow_mut().map_group(A, GroupId(7), 7).unwrap();
+    assert_eq!(add(A), Answer::Response(SUCCESS, 7, String::new()));
+    // A key on one fabric is none on another.
+    assert_eq!(
+        add(B),
+        Answer::Response(Status::UnsupportedAccess.value(), 7, String::new())
+    );
 }

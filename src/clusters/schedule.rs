@@ -13,6 +13,49 @@
 //! may start at `end + 1`. A schedule is the current period and the forecast in one list; the
 //! clusters split it at the clock.
 
+use core::cell::Cell;
+
+use crate::im::Turn;
+use crate::platform::{Duration, Instant};
+
+/// When a schedule kept in UTC wants its next turn, on the node's monotonic clock.
+///
+/// It stays idle on a node that does not know the time, whose author moves the cluster's clock.
+#[derive(Debug, Default)]
+pub(super) struct Follow {
+    driven: Cell<bool>,
+    due: Cell<Option<Instant>>,
+}
+
+impl Follow {
+    pub(super) const fn new() -> Self {
+        Self {
+            driven: Cell::new(false),
+            due: Cell::new(None),
+        }
+    }
+
+    /// Moves the cluster's clock with `tick`, which answers with its next boundary, `epoch-s`.
+    pub(super) fn turn(&self, turn: &Turn<'_>, tick: impl FnOnce(u32) -> Option<u32>) {
+        self.driven.set(turn.utc().is_some());
+        self.due.set(turn.utc().and_then(|utc| {
+            let wait = tick(utc)?.saturating_sub(utc);
+            Some(
+                turn.now()
+                    .saturating_add(Duration::from_secs(u64::from(wait))),
+            )
+        }));
+    }
+
+    /// The next boundary, or at once when what is followed was replaced since the last turn.
+    pub(super) fn next(&self, replaced: bool) -> Option<Instant> {
+        if replaced && self.driven.get() {
+            return Some(Instant::ZERO);
+        }
+        self.due.get()
+    }
+}
+
 /// A period with a start and an optional, inclusive end, both `epoch-s`.
 pub trait Period {
     /// `PeriodStart`.

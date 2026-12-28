@@ -45,6 +45,7 @@
 //! | 2 | Wi-Fi and Thread capability attributes; directed Wi-Fi scanning |
 
 use core::cell::{Cell, RefCell};
+use core::task::Poll;
 
 use heapless::Vec;
 
@@ -353,6 +354,15 @@ impl<const N: usize> NetworkStore<N> {
     #[must_use]
     pub fn position(&self, id: &[u8]) -> Option<usize> {
         self.networks.iter().position(|n| n.id.as_slice() == id)
+    }
+
+    /// Whether [`add_or_update`](Self::add_or_update) would take this id.
+    pub fn check(&self, id: &[u8]) -> Result<(), NetworkStatus> {
+        copy_id(id)?;
+        if self.position(id).is_none() && self.networks.len() >= N {
+            return Err(NetworkStatus::BoundsExceeded);
+        }
+        Ok(())
     }
 
     /// `AddOrUpdateWiFiNetwork` / `AddOrUpdateThreadNetwork`, as §11.9.7.5 defines them.
@@ -765,8 +775,16 @@ pub trait NetworkDriver {
     /// Directed scanning SHALL restrict the result set to the specified network only." Absent
     /// or null means "scanning of all BSSID in range", and it "SHALL be ignored for
     /// ScanNetworks invocations on non-Wi-Fi server instances".
-    fn scan(&self, _ssid: Option<&[u8]>, _results: &mut ScanResults<'_, '_>) -> NetworkStatus {
-        NetworkStatus::UnknownError
+    ///
+    /// The first call starts the scan and returns [`Poll::Pending`]; the runtime asks again until
+    /// it is [`Poll::Ready`], and the node goes on working in between. Append results only then.
+    /// A scan that is quick may answer at once.
+    fn scan(
+        &self,
+        _ssid: Option<&[u8]>,
+        _results: &mut ScanResults<'_, '_>,
+    ) -> Poll<NetworkStatus> {
+        Poll::Ready(NetworkStatus::UnknownError)
     }
 
     /// Remembers the credentials for a Wi-Fi network (§11.9.7.3).
@@ -787,9 +805,21 @@ pub trait NetworkDriver {
     /// Forgets whatever `add_or_update_*` remembered for `id`.
     fn forget(&self, _id: &[u8]) {}
 
-    /// `ConnectNetwork` (§11.9.7.8) — associate with the network `id` names.
-    fn connect(&self, _id: &[u8]) -> ConnectOutcome {
-        ConnectOutcome::failed(NetworkStatus::UnknownError)
+    /// The fail-safe ended well: what was added and forgotten since the last call of this or
+    /// [`revert`](Self::revert) is now permanent. Write it to flash here and not before.
+    fn commit(&self) {}
+
+    /// The fail-safe ended badly: go back to the credentials of the last
+    /// [`commit`](Self::commit), those forgotten since included (§11.10.7.2.2).
+    ///
+    /// The cluster restores the `Networks` list itself. A driver that kept no copy would leave a
+    /// list naming a network nobody has the password for.
+    fn revert(&self) {}
+
+    /// `ConnectNetwork` (§11.9.7.8) — associate with the network `id` names. Called again until
+    /// it is [`Poll::Ready`], like [`scan`](Self::scan).
+    fn connect(&self, _id: &[u8]) -> Poll<ConnectOutcome> {
+        Poll::Ready(ConnectOutcome::failed(NetworkStatus::UnknownError))
     }
 
     /// `InterfaceEnabled` (§11.9.6.5).
@@ -1075,11 +1105,13 @@ impl<'a, D: NetworkDriver, const N: usize> NetworkCommissioning<'a, D, N> {
     /// Reverts the list — §11.10.7.2.2 step 5. Call this when the fail-safe expires.
     pub fn on_fail_safe_expired(&self) {
         self.store.borrow_mut().restore();
+        self.driver.revert();
     }
 
     /// Keeps the list — call this on `CommissioningComplete`.
     pub fn on_commissioning_complete(&self) {
         self.store.borrow_mut().commit();
+        self.driver.commit();
     }
 
     /// §11.9.7.2, §11.9.7.7 and §11.9.7.9 each open with the same instruction: "Before
@@ -1090,12 +1122,14 @@ impl<'a, D: NetworkDriver, const N: usize> NetworkCommissioning<'a, D, N> {
     /// one place that does it — a command that set only some of them would leave a
     /// commissioner reading a status from one attempt beside an id from another, which is
     /// precisely what §11.9.6.6 says they exist to prevent.
-    fn record_outcome(&self, status: NetworkStatus, id: Option<&[u8]>, error: Option<i32>) {
+    ///
+    /// `LastConnectErrorValue` is not among them: it is about connecting (§11.9.6.8), and only
+    /// [`connect_network`](Self::connect_network) and the loss of the last network change it.
+    fn record_outcome(&self, status: NetworkStatus, id: Option<&[u8]>) {
         self.last_status.set(Some(status));
         if let Some(id) = id {
             *self.last_network_id.borrow_mut() = Vec::from_slice(id).ok();
         }
-        self.last_connect_error.set(error);
     }
 
     /// The fail-safe must be armed, or every command here is `FAILSAFE_REQUIRED`.
@@ -1177,7 +1211,7 @@ impl<D: NetworkDriver, const N: usize> NetworkCommissioning<'_, D, N> {
         if let Some(ssid) = ssid
             && (ssid.is_empty() || ssid.len() > NETWORK_ID_MAX)
         {
-            self.record_outcome(NetworkStatus::OutOfRange, Some(ssid), None);
+            self.record_outcome(NetworkStatus::OutOfRange, Some(ssid));
             return write_scan_response(NetworkStatus::OutOfRange, None, w, tag);
         }
 
@@ -1197,7 +1231,10 @@ impl<D: NetworkDriver, const N: usize> NetworkCommissioning<'_, D, N> {
                 count: 0,
                 full: false,
             };
-            self.driver.scan(ssid, &mut sink)
+            match self.driver.scan(ssid, &mut sink) {
+                Poll::Ready(status) => status,
+                Poll::Pending => return Err(ctx.defer()),
+            }
         };
         results
             .end_container()
@@ -1206,13 +1243,27 @@ impl<D: NetworkDriver, const N: usize> NetworkCommissioning<'_, D, N> {
 
         // §11.9.7.2: "Before generating a ScanNetworksResponse, the server SHALL set the
         // LastNetworkingStatus attribute value to the NetworkingStatus matching the response."
-        self.record_outcome(status, ssid, None);
+        self.record_outcome(status, ssid);
         self.set_breadcrumb(breadcrumb, status);
 
         // "Results are valid only if NetworkingStatus is Success" — so a failed scan reports
         // the status and nothing else, rather than an empty list a client might read as "no
         // networks in range".
         write_scan_response(status, status.is_success().then_some(encoded), w, tag)
+    }
+
+    /// Hands a network to the driver, if the list has room for it: a driver told first would keep
+    /// the credentials of a network that was refused.
+    fn add_or_update(
+        &self,
+        id: &[u8],
+        remember: impl FnOnce() -> NetworkStatus,
+    ) -> Result<u8, NetworkStatus> {
+        self.store.borrow().check(id)?;
+        match remember() {
+            NetworkStatus::Success => self.store.borrow_mut().add_or_update(id),
+            other => Err(other),
+        }
     }
 
     /// `AddOrUpdateWiFiNetwork` (§11.9.7.3) → `NetworkConfigResponse`.
@@ -1234,10 +1285,8 @@ impl<D: NetworkDriver, const N: usize> NetworkCommissioning<'_, D, N> {
             return Err(Status::UnsupportedCommand);
         }
         self.record_change(ctx);
-        let outcome = match self.driver.add_or_update_wifi(ssid, credentials) {
-            NetworkStatus::Success => self.store.borrow_mut().add_or_update(ssid),
-            other => Err(other),
-        };
+        let outcome =
+            self.add_or_update(ssid, || self.driver.add_or_update_wifi(ssid, credentials));
         self.finish_config(outcome, ssid, breadcrumb, w, tag)
     }
 
@@ -1263,13 +1312,10 @@ impl<D: NetworkDriver, const N: usize> NetworkCommissioning<'_, D, N> {
         // no Extended PAN ID has no NetworkID, so there is nothing to key the entry by.
         self.record_change(ctx);
         let Some(xpan) = thread_extended_pan_id(dataset) else {
-            self.record_outcome(NetworkStatus::OutOfRange, None, None);
+            self.record_outcome(NetworkStatus::OutOfRange, None);
             return write_config_response(NetworkStatus::OutOfRange, None, w, tag);
         };
-        let outcome = match self.driver.add_or_update_thread(dataset) {
-            NetworkStatus::Success => self.store.borrow_mut().add_or_update(&xpan),
-            other => Err(other),
-        };
+        let outcome = self.add_or_update(&xpan, || self.driver.add_or_update_thread(dataset));
         self.finish_config(outcome, &xpan, breadcrumb, w, tag)
     }
 
@@ -1289,6 +1335,9 @@ impl<D: NetworkDriver, const N: usize> NetworkCommissioning<'_, D, N> {
             // The driver is told after the list, so a driver that refuses cannot leave an
             // entry the list no longer has.
             self.driver.forget(id);
+            if self.store.borrow().entries().is_empty() {
+                self.last_connect_error.set(None);
+            }
         }
         self.finish_config(outcome, id, breadcrumb, w, tag)
     }
@@ -1327,7 +1376,7 @@ impl<D: NetworkDriver, const N: usize> NetworkCommissioning<'_, D, N> {
         // "NetworkIdNotFound: The network identifier was not found among the added network
         // configurations in Networks attribute."
         if self.store.borrow().position(id).is_none() {
-            self.record_outcome(NetworkStatus::NetworkIdNotFound, Some(id), None);
+            self.record_outcome(NetworkStatus::NetworkIdNotFound, Some(id));
             return write_connect_response(
                 ConnectOutcome::failed(NetworkStatus::NetworkIdNotFound),
                 w,
@@ -1335,7 +1384,9 @@ impl<D: NetworkDriver, const N: usize> NetworkCommissioning<'_, D, N> {
             );
         }
 
-        let outcome = self.driver.connect(id);
+        let Poll::Ready(outcome) = self.driver.connect(id) else {
+            return Err(ctx.defer());
+        };
         {
             let mut store = self.store.borrow_mut();
             if outcome.status.is_success() {
@@ -1349,7 +1400,8 @@ impl<D: NetworkDriver, const N: usize> NetworkCommissioning<'_, D, N> {
         }
         // §11.9.7.9 sets all three `Last*` attributes, including "setting it to null if the
         // ErrorValue is not applicable".
-        self.record_outcome(outcome.status, Some(id), outcome.error_value);
+        self.record_outcome(outcome.status, Some(id));
+        self.last_connect_error.set(outcome.error_value);
         self.set_breadcrumb(breadcrumb, outcome.status);
         write_connect_response(outcome, w, tag)
     }
@@ -1369,7 +1421,7 @@ impl<D: NetworkDriver, const N: usize> NetworkCommissioning<'_, D, N> {
         // §11.9.7.7: "Before generating a NetworkConfigResponse, the server SHALL set the
         // LastNetworkingStatus attribute … and the LastNetworkID attribute value to the
         // NetworkID that was used in the command".
-        self.record_outcome(status, Some(id), None);
+        self.record_outcome(status, Some(id));
         self.set_breadcrumb(breadcrumb, status);
         write_config_response(status, index, w, tag)
     }

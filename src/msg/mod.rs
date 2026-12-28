@@ -47,7 +47,7 @@ pub use header::{
 };
 pub use ids::{
     CaseAuthenticatedTag, ExchangeId, FabricId, FabricIndex, GroupId, NodeId, NodeIdKind,
-    ProtocolId, SessionId, VendorId,
+    ProtocolId, SessionId, SessionKind, VendorId,
 };
 #[cfg(feature = "rustcrypto")]
 pub use security::{NonceSource, Preview, SessionKeys, preview, protect, unprotect};

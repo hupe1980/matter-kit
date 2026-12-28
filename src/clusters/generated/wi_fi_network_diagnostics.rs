@@ -313,6 +313,163 @@ impl<'a> FromTlv<'a> for WiFiVersionEnum {
     }
 }
 
+/// The data of `Disconnection` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisconnectionEvent {
+    /// `ReasonCode`, field 0.
+    pub reason_code: u16,
+}
+
+impl ToTlv for DisconnectionEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.reason_code.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for DisconnectionEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut reason_code = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => reason_code = Some(<u16>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            reason_code: reason_code.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for DisconnectionEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `AssociationFailure` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AssociationFailureEvent {
+    /// `AssociationFailureCause`, field 0.
+    pub association_failure_cause: AssociationFailureCauseEnum,
+    /// `Status`, field 1.
+    pub status: u16,
+}
+
+impl ToTlv for AssociationFailureEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.association_failure_cause.to_tlv(w, Tag::Context(0))?;
+        self.status.to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for AssociationFailureEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut association_failure_cause = None;
+        let mut status = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    association_failure_cause =
+                        Some(<AssociationFailureCauseEnum>::from_tlv(reader, &field)?)
+                }
+                Some(1) => status = Some(<u16>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            association_failure_cause: association_failure_cause
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            status: status.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for AssociationFailureEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `ConnectionStatus` (event `0x02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConnectionStatusEvent {
+    /// `ConnectionStatus`, field 0.
+    pub connection_status: ConnectionStatusEnum,
+}
+
+impl ToTlv for ConnectionStatusEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.connection_status.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for ConnectionStatusEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut connection_status = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    connection_status = Some(<ConnectionStatusEnum>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            connection_status: connection_status
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for ConnectionStatusEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x02;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

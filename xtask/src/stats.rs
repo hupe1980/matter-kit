@@ -264,9 +264,10 @@ fn substitute(text: &str, stats: &BTreeMap<&str, &Stat>, file: &Path) -> Result<
         // Unmeasured here: keep whatever the document says. This machine has no opinion, and a
         // tool that overwrote a true number with its own ignorance would be the drift it exists
         // to prevent.
+        let stated = &body_start[..body_end];
         let body = match &stat.value {
-            Some(value) => value.as_str(),
-            None => &body_start[..body_end],
+            Some(value) if !(key.ends_with("-kib") && close(stated, value)) => value.as_str(),
+            _ => stated,
         };
         out.push_str(OPEN);
         out.push_str(key);
@@ -277,6 +278,15 @@ fn substitute(text: &str, stats: &BTreeMap<&str, &Stat>, file: &Path) -> Result<
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// Whether two sizes in KiB differ by no more than another compiler version moves them. The byte
+/// budgets in `footprint/run.sh` are the regression gate.
+fn close(stated: &str, measured: &str) -> bool {
+    match (stated.parse::<u64>(), measured.parse::<u64>()) {
+        (Ok(a), Ok(b)) => a.abs_diff(b) * 50 <= b.max(50),
+        _ => false,
+    }
 }
 
 /// Every document that may carry a marker.
@@ -418,11 +428,8 @@ fn dependency_counts(root: &Path) -> Option<(usize, usize)> {
 
 /// The last footprint `footprint/run.sh` measured, if it has ever run here.
 fn read_footprint(path: &Path) -> Option<(u64, u64)> {
-    // A linked image is never 0 KiB. `llvm-size` exits 0 when it cannot read a file, so a broken
-    // measurement used to arrive here as a pair of zeros and get reported as fact — which marked
-    // every true footprint in the documents stale. `footprint/run.sh` now refuses to write that,
-    // and this refuses to believe it: unmeasured is the honest answer, and it leaves the
-    // documents alone.
+    // A linked image is never 0 KiB: `llvm-size` exits 0 when it cannot read a file. Unmeasured
+    // leaves the documents alone.
     match read_pair(path, "flash_kib", "ram_kib")? {
         (0, _) | (_, 0) => None,
         pair => Some(pair),
@@ -468,6 +475,15 @@ mod tests {
             out,
             "the library has <!-- stats:clusters -->135<!-- /stats --> clusters\n"
         );
+    }
+
+    #[test]
+    fn a_size_moves_only_when_it_moved_by_more_than_a_compiler_does() {
+        assert!(close("230", "231"));
+        assert!(close("87", "88"));
+        assert!(!close("230", "240"));
+        assert!(!close("94", "230"));
+        assert!(!close("—", "230"));
     }
 
     #[test]

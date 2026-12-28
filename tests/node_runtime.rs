@@ -23,7 +23,7 @@
     clippy::type_complexity
 )]
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use hex_literal::hex;
 use matter_kit::acl::Acl;
@@ -33,7 +33,10 @@ use matter_kit::cert::{
     SignatureAlgorithm, der,
 };
 use matter_kit::clusters::access_control::{self, AccessControl};
-use matter_kit::clusters::basic_information::{Attributes, BasicInformation, Location, Product};
+use matter_kit::clusters::administrator_commissioning::{self, AdministratorCommissioning};
+use matter_kit::clusters::basic_information::{
+    self, Attributes, BasicInformation, Location, Product,
+};
 use matter_kit::clusters::descriptor::{self, Descriptor};
 use matter_kit::clusters::general_commissioning::{self, GeneralCommissioning, RegulatoryLocation};
 use matter_kit::clusters::group_key_management::{self, GroupKeyManagement};
@@ -108,9 +111,6 @@ struct NoGroups;
 
 impl group_key_management::GroupTable for NoGroups {
     fn memberships(&self, _each: &mut dyn FnMut(FabricIndex, matter_kit::msg::GroupId, u16)) {}
-    fn name(&self, _fabric: FabricIndex, _group: matter_kit::msg::GroupId) -> Option<&str> {
-        None
-    }
 }
 
 const DAC_PRIVATE_KEY: [u8; GROUP_SIZE_BYTES] =
@@ -129,13 +129,17 @@ macro_rules! fixture {
         let gkm = GroupKeyManagement::<DefaultConfig, NoGroups>::conforming(0, &Optional::NONE)
             .expect("gkm");
         let lamp_descriptor = OnOff::<Lamp>::conforming(0, &Optional::NONE).expect("on/off");
+        let groupcast_descriptor =
+            Listener::conforming(groupcast::FEATURE_LISTENER, &Optional::NONE).expect("groupcast");
         let root_clusters = [
             descriptor::cluster(),
             access_control::cluster(),
             attributes.cluster(),
             general_commissioning::cluster(),
+            administrator_commissioning::cluster(),
             opcreds::cluster(),
             gkm.descriptor(),
+            groupcast_descriptor.descriptor(),
         ];
         let lamp_clusters = [lamp_descriptor.descriptor(), descriptor::cluster()];
         let endpoints = [
@@ -166,6 +170,8 @@ macro_rules! fixture {
         let no_groups = NoGroups;
         let group_keys_cluster = GroupKeyManagement::new(&group_keys, &no_groups);
         let groupcast_cluster = Listener::new(&group_keys, groupcast::FEATURE_LISTENER);
+        let vendor_of = |fabric| fabrics.borrow().find(fabric).map(|f| f.admin_vendor_id);
+        let windows = AdministratorCommissioning::new(&window, &fail_safe, &vendor_of);
         let lamp = Lamp::default();
         let lamp_cluster = OnOff::new(&lamp, 0, None);
         lamp_cluster.start(false);
@@ -192,6 +198,8 @@ macro_rules! fixture {
                     &general_commissioning,
                     &credentials,
                     &group_keys_cluster,
+                    &groupcast_cluster,
+                    &windows,
                 ),
             ),
             At::new(1, (&lamp_cluster, Descriptor::new(node, 1))),
@@ -232,11 +240,12 @@ macro_rules! fixture {
             group_keys: &group_keys,
             events: &events,
             groupcast: &groupcast_cluster,
+            lamp: &lamp,
         };
     };
 }
 
-/// The fixture's Groupcast cluster: a listener the runtime observes, not one it serves.
+/// The fixture's Groupcast cluster, a listener.
 type Listener<'a> = groupcast::Groupcast<'a, DefaultConfig, 10, 2>;
 
 /// The tables a test inspects behind the runtime's back.
@@ -249,6 +258,22 @@ struct Parts<'a> {
     group_keys: &'a RefCell<GroupKeys<DefaultConfig>>,
     events: &'a RefCell<EventStore<4, 4, 4>>,
     groupcast: &'a Listener<'a>,
+    lamp: &'a Lamp,
+}
+
+impl Parts<'_> {
+    /// An administrator's Basic window, open for the first three minutes.
+    fn open_window(&self) {
+        use matter_kit::commissioning::window::{OpenWindow, WindowStatus};
+        self.window.borrow_mut().install(OpenWindow {
+            status: WindowStatus::BasicOpen,
+            expires_at: at(180_000),
+            admin_fabric: None,
+            admin_vendor: None,
+            discriminator: 3840,
+            ephemeral: None,
+        });
+    }
 }
 
 /// The runtime bound to its device, as a test drives it.
@@ -667,7 +692,6 @@ fn synthetic_fabric(parts: &Parts<'_>, index: u8) -> FabricIndex {
             root_public_key: public,
             admin_vendor_id: VendorId(0xFFF1),
         },
-        &SymmetricKey::new([index; 16]),
         key,
         Credentials::new(&[1], &[2]).expect("credentials"),
     )
@@ -1185,17 +1209,7 @@ fn a_lapsed_fail_safe_removes_the_added_fabric_without_another_command() {
 fn opening_a_window_admits_pase_again() {
     fixture!(device, rt, parts);
     let mut dut = bind(&mut rt, &device);
-    parts
-        .window
-        .borrow_mut()
-        .install(matter_kit::commissioning::window::OpenWindow {
-            status: matter_kit::commissioning::window::WindowStatus::BasicOpen,
-            expires_at: at(180_000),
-            admin_fabric: None,
-            admin_vendor: None,
-            discriminator: 3840,
-            ephemeral: None,
-        });
+    parts.open_window();
     dut.tick(at(10));
     assert!(dut.notices().contains(&Notice::WindowOpened));
     let _ = parts.fail_safe;
@@ -2104,6 +2118,7 @@ fn an_evicted_session_takes_its_subscriptions_and_its_peer_is_told() {
     let mut dut = bind(&mut rt, &device);
     let path = [AttributePath::attribute(1, on_off::ID, on_off::ON_OFF)];
     subscribe_all(&mut dut, &mut a, &subscribe(&path, 0, 60), at(10));
+    parts.open_window();
     // A's session is now the least recently used; a new PASE session evicts it.
     pase(&mut dut, &mut commissioner, &mut [&mut a], at(100)).expect("PASE");
     assert_eq!(
@@ -2154,17 +2169,7 @@ fn an_armed_fail_safe_keeps_pase_closed_to_a_second_commissioner() {
         .fail_safe
         .borrow_mut()
         .arm(120, 0, None, at(20), false);
-    parts
-        .window
-        .borrow_mut()
-        .install(matter_kit::commissioning::window::OpenWindow {
-            status: matter_kit::commissioning::window::WindowStatus::BasicOpen,
-            expires_at: at(180_000),
-            admin_fabric: None,
-            admin_vendor: None,
-            discriminator: 3840,
-            ephemeral: None,
-        });
+    parts.open_window();
     dut.tick(at(30));
     let busy = pase(&mut dut, &mut second, &mut [], at(40)).expect_err("Busy while commissioning");
     assert_eq!(busy.opcode, matter_kit::sc::opcode::STATUS_REPORT);
@@ -2369,3 +2374,12 @@ fn a_lapsed_fail_safe_takes_the_added_fabrics_subscriptions() {
     dut.tick(at(121_000));
     assert_eq!(dut.rt().subscriptions().len(), 0);
 }
+
+#[path = "node_runtime/interactions.rs"]
+mod interactions;
+
+#[path = "node_runtime/root.rs"]
+mod root;
+
+#[path = "node_runtime/strangers.rs"]
+mod strangers;

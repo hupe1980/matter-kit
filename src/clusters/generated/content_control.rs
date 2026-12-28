@@ -1111,6 +1111,60 @@ impl<'a> FromTlv<'a> for RemoveBlockContentTimeWindowFields<'a> {
     }
 }
 
+/// The data of `RemainingScreenTimeExpired` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RemainingScreenTimeExpiredEvent;
+
+impl ToTlv for RemainingScreenTimeExpiredEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for RemainingScreenTimeExpiredEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for RemainingScreenTimeExpiredEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `EnteringBlockContentTimeWindow` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnteringBlockContentTimeWindowEvent;
+
+impl ToTlv for EnteringBlockContentTimeWindowEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for EnteringBlockContentTimeWindowEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for EnteringBlockContentTimeWindowEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

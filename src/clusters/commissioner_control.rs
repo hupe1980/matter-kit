@@ -108,6 +108,8 @@ pub struct CommissioningRequestResult {
     pub request_id: u64,
     /// The node that sent it.
     pub client_node_id: NodeId,
+    /// The fabric it sent it on, the only one that may see the event.
+    pub fabric: FabricIndex,
     /// What the server decided.
     pub decision: Decision,
 }
@@ -209,6 +211,7 @@ impl<'a, H: CommissionerControlHooks, const N: usize> CommissionerControl<'a, H,
             return false;
         };
         request.approved = Some(decision == Decision::Approved);
+        let fabric = request.fabric;
         drop(pending);
         let mut events = self.events.borrow_mut();
         if events.is_full() {
@@ -217,14 +220,10 @@ impl<'a, H: CommissionerControlHooks, const N: usize> CommissionerControl<'a, H,
         let _ = events.push(CommissioningRequestResult {
             request_id,
             client_node_id: client,
+            fabric,
             decision,
         });
         true
-    }
-
-    /// Takes the event records the cluster has produced.
-    pub fn take_events(&self) -> heapless::Vec<CommissioningRequestResult, N> {
-        core::mem::take(&mut self.events.borrow_mut())
     }
 
     /// Whether the last `CommissionNode` asked the caller to send a
@@ -248,6 +247,30 @@ impl<'a, H: CommissionerControlHooks, const N: usize> CommissionerControl<'a, H,
 }
 
 impl<H: CommissionerControlHooks, const N: usize> ClusterHandler for CommissionerControl<'_, H, N> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        for event in core::mem::take(&mut *self.events.borrow_mut()) {
+            // §11.26.7.1: fabric-sensitive.
+            turn.raise_with(
+                ID,
+                spec_cctrl::event::COMMISSIONING_REQUEST_RESULT,
+                crate::dm::EventPriority::Info,
+                Some(event.fabric),
+                |w| {
+                    w.start_structure(Tag::Context(7))?;
+                    w.unsigned(Tag::Context(0), event.request_id)?;
+                    w.unsigned(Tag::Context(1), event.client_node_id.0)?;
+                    w.unsigned(Tag::Context(2), u64::from(event.decision.status().value()))?;
+                    w.unsigned(Tag::Context(0xFE), u64::from(event.fabric.0))?;
+                    w.end_container()
+                },
+            );
+        }
+    }
+
+    fn next_turn(&self) -> Option<crate::platform::Instant> {
+        (!self.events.borrow().is_empty()).then_some(crate::platform::Instant::ZERO)
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,

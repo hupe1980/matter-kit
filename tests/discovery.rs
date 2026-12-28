@@ -17,11 +17,9 @@
 
 use matter_kit::discovery::dns::{
     CACHE_FLUSH, CLASS_IN, DnsWriter, FLAGS_QUERY, FLAGS_RESPONSE, HEADER_LEN, Name, Questions,
-    RDATA_MAX, ReadData, Record, RecordData, RecordType, ResourceRecords, Section,
-    UNICAST_RESPONSE,
+    ReadData, Record, RecordData, RecordType, ResourceRecords, UNICAST_RESPONSE,
 };
-use matter_kit::discovery::responder::{Advertisement, Responder};
-use matter_kit::discovery::schedule::{Action, Schedule, Tiebreak, Tiebreaker, tiebreak};
+use matter_kit::discovery::responder::{Advertisement, Records};
 use matter_kit::discovery::txt::{
     CommissionableTxt, CommissioningMode, JointFabric, MrpAdvertisement, OperationalTxt,
     TransportModes, TxtReader, TxtWriter, parse_decimal,
@@ -31,7 +29,6 @@ use matter_kit::discovery::{
     OPERATIONAL_SERVICE,
 };
 use matter_kit::msg::VendorId;
-use matter_kit::platform::Instant;
 
 // --- The naming conventions ---------------------------------------------------------------------
 
@@ -396,32 +393,33 @@ fn a_name_round_trips_through_the_wire_format() {
     assert_eq!(questions.id(), 0x1234);
     assert!(!questions.is_response());
     let question = questions.into_iter().next().expect("one").expect("decode");
-    assert!(question.matches_labels(&labels));
+    assert!(question.name.is(&labels));
     assert_eq!(question.kind, RecordType::Ptr);
     assert!(!question.unicast);
-}
-
-/// `Question` has no helper for this; the test wants one.
-trait MatchesLabels {
-    fn matches_labels(&self, labels: &[&str]) -> bool;
-}
-
-impl MatchesLabels for matter_kit::discovery::dns::Question {
-    fn matches_labels(&self, labels: &[&str]) -> bool {
-        let owned: Vec<&[u8]> = labels.iter().map(|l| l.as_bytes()).collect();
-        self.name.matches(&owned)
-    }
 }
 
 #[test]
 fn names_compare_case_insensitively() {
     // RFC 1035 §2.3.3 and RFC 6762 §16. A responder that compared bytes would miss a query for
     // `_MATTERC._UDP.local.`, which a conforming querier is entitled to send.
-    let lower = Name::from_strs(&["_matterc", "_udp", "local"]).expect("name");
-    let upper = Name::from_strs(&["_MATTERC", "_UDP", "LOCAL"]).expect("name");
-    assert!(lower.eq_ignore_case(&upper));
-    assert!(lower.matches(&[b"_MATTERC", b"_UDP", b"local"]));
-    assert!(!lower.matches(&[b"_matterc", b"_udp"]));
+    let mut message = Vec::new();
+    for label in ["_matterc", "_udp", "local"] {
+        message.push(u8::try_from(label.len()).unwrap());
+        message.extend_from_slice(label.as_bytes());
+    }
+    message.push(0);
+    let upper_at = message.len();
+    let upper = message.to_ascii_uppercase();
+    message.extend_from_slice(&upper);
+
+    let (lower, end) = Name::decode(&message, 0).expect("name");
+    let (upper, _) = Name::decode(&message, upper_at).expect("name");
+    assert_eq!(end, upper_at);
+    assert_eq!(lower, upper);
+    assert!(lower.is(&["_MATTERC", "_UDP", "local"]));
+    assert!(!lower.is(&["_matterc", "_udp"]));
+    assert!(!lower.is(&["_matterc", "_udp", "local", "arpa"]));
+    assert_eq!(upper.to_string(), "_MATTERC._UDP.LOCAL.");
 }
 
 #[test]
@@ -493,7 +491,7 @@ fn compression_shortens_a_response_and_it_still_decodes() {
         .collect();
     assert_eq!(records.len(), 2);
 
-    assert!(records[0].name.matches(&[b"_matterc", b"_udp", b"local"]));
+    assert!(records[0].name.is(&["_matterc", "_udp", "local"]));
     assert_eq!(records[0].ttl, 4500);
     assert!(
         !records[0].cache_flush,
@@ -502,19 +500,19 @@ fn compression_shortens_a_response_and_it_still_decodes() {
     let ReadData::Ptr(target) = records[0].data.as_ref().expect("ptr data") else {
         panic!("expected a PTR");
     };
-    assert!(target.matches(&[b"DD200C20D25AE5F7", b"_matterc", b"_udp", b"local"]));
+    assert!(target.is(&["DD200C20D25AE5F7", "_matterc", "_udp", "local"]));
 
     assert!(
         records[1]
             .name
-            .matches(&[b"DD200C20D25AE5F7", b"_matterc", b"_udp", b"local"])
+            .is(&["DD200C20D25AE5F7", "_matterc", "_udp", "local"])
     );
     assert!(records[1].cache_flush, "an SRV is uniquely owned");
     let ReadData::Srv { port, target } = records[1].data.as_ref().expect("srv data") else {
         panic!("expected an SRV");
     };
     assert_eq!(*port, 11111);
-    assert!(target.matches(&[b"B75AFB458ECD", b"local"]));
+    assert!(target.is(&["B75AFB458ECD", "local"]));
 }
 
 #[test]
@@ -682,7 +680,7 @@ fn describe(record: &matter_kit::discovery::ReadRecord<'_>) -> (String, String) 
 }
 
 #[test]
-fn an_announcement_is_exactly_section_4_3_1_14s_record_listing() {
+fn an_advertisements_records_are_exactly_section_4_3_1_14s_record_listing() {
     // The specification prints these seven records, in this order:
     //
     //   _matterc._udp.local.                   PTR   DD200C20D25AE5F7._matterc._udp.local.
@@ -694,11 +692,19 @@ fn an_announcement_is_exactly_section_4_3_1_14s_record_listing() {
     //   B75AFB458ECD.local.                    AAAA  fe80::f515:576f:9783:3f30
     let txt = worked_example_txt();
     let advertisement = worked_example(txt.finish());
-    let advertisements = [advertisement];
-    let responder = Responder::new(&advertisements);
-
+    let records = Records::new(&advertisement);
     let mut buf = [0u8; 1024];
-    let bytes = responder.announce(&mut buf).expect("announce").to_vec();
+    let mut writer = DnsWriter::new(&mut buf).expect("writer");
+    writer.answer(&records.service_ptr()).expect("ptr");
+    for subtype in records.subtype_ptrs() {
+        writer.answer(&subtype).expect("subtype");
+    }
+    writer.answer(&records.srv()).expect("srv");
+    writer.answer(&records.txt()).expect("txt");
+    for address in records.addresses() {
+        writer.answer(&address).expect("address");
+    }
+    let bytes = writer.finish(0, FLAGS_RESPONSE).expect("finish").to_vec();
 
     let described: Vec<(String, String)> = ResourceRecords::decode(&bytes)
         .expect("decode")
@@ -738,336 +744,6 @@ fn an_announcement_is_exactly_section_4_3_1_14s_record_listing() {
             ),
         ]
     );
-}
-
-/// Builds a query for one name and type.
-fn query(labels: &[&str], kind: RecordType, buf: &mut [u8]) -> Vec<u8> {
-    let mut w = DnsWriter::new(buf).expect("writer");
-    w.question(labels, kind, false).expect("question");
-    w.finish(0x00AB, FLAGS_QUERY).expect("finish").to_vec()
-}
-
-#[test]
-fn a_browse_for_the_service_is_answered_with_the_ptr_and_everything_after_it() {
-    // RFC 6762 §6.2: a responder "SHOULD include in the Additional Section" what the querier
-    // will ask for next. Answering a PTR with only the PTR turns one discovery into three
-    // round trips — which on a Thread mesh, where "excessive use of multicast would be
-    // detrimental", is the difference that matters.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-
-    let mut qbuf = [0u8; 256];
-    let q = query(&["_matterc", "_udp", "local"], RecordType::Ptr, &mut qbuf);
-
-    let mut buf = [0u8; 1024];
-    let (bytes, answered) = responder.respond(&q, &mut buf).expect("respond");
-    assert_eq!(answered.answers, 1, "one PTR");
-    assert_eq!(answered.additional, 3, "the SRV, the TXT and the address");
-    assert!(!answered.is_empty());
-    assert!(!answered.unicast);
-
-    let kinds: Vec<_> = ResourceRecords::decode(bytes)
-        .expect("decode")
-        .map(|r| r.expect("record").kind.expect("known type"))
-        .collect();
-    assert_eq!(
-        kinds,
-        vec![
-            RecordType::Ptr,
-            RecordType::Srv,
-            RecordType::Txt,
-            RecordType::Aaaa
-        ]
-    );
-}
-
-#[test]
-fn a_browse_for_a_subtype_finds_only_that_subtype() {
-    // §4.3.1.3: "The long discriminator subtype (e.g., _L840) enables filtering of results to
-    // find only Commissionees that match the full discriminator code."
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let mut qbuf = [0u8; 256];
-
-    for (labels, expected) in [
-        (["_L840", "_sub", "_matterc", "_udp", "local"], 1),
-        (["_S3", "_sub", "_matterc", "_udp", "local"], 1),
-        (["_CM", "_sub", "_matterc", "_udp", "local"], 1),
-        // A discriminator this device does not have.
-        (["_L841", "_sub", "_matterc", "_udp", "local"], 0),
-        // The operational service, which this advertisement is not.
-        (["_I0000", "_sub", "_matter", "_tcp", "local"], 0),
-    ] {
-        let q = query(&labels, RecordType::Ptr, &mut qbuf);
-        let (_, answered) = responder.respond(&q, &mut buf).expect("respond");
-        assert_eq!(answered.answers, expected, "{labels:?}");
-    }
-}
-
-#[test]
-fn a_responder_matches_a_query_whose_labels_are_uppercase() {
-    // RFC 1035 §2.3.3 and RFC 6762 §16: DNS is case-insensitive, and a conforming querier may
-    // send `_MATTERC._UDP.local.` A responder that compared bytes would simply never be found
-    // by one that does.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let mut qbuf = [0u8; 256];
-
-    let q = query(&["_MATTERC", "_UDP", "LOCAL"], RecordType::Ptr, &mut qbuf);
-    let (_, answered) = responder.respond(&q, &mut buf).expect("respond");
-    assert_eq!(answered.answers, 1, "an uppercase browse must still match");
-
-    // The instance name too, which is hexadecimal and therefore has a natural lowercase form.
-    let q = query(
-        &["dd200c20d25ae5f7", "_matterc", "_udp", "local"],
-        RecordType::Any,
-        &mut qbuf,
-    );
-    let (_, answered) = responder.respond(&q, &mut buf).expect("respond");
-    assert_eq!(answered.answers, 2);
-}
-
-#[test]
-fn a_query_that_matches_nothing_produces_a_response_that_must_not_be_sent() {
-    // RFC 6762 §6: "if the responder has no records that answer the question, it MUST NOT send
-    // any response." A caller that ignored `is_empty` would put a header on the link for
-    // nothing, once per query, from every device that heard it.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let mut qbuf = [0u8; 256];
-
-    let q = query(&["_printer", "_tcp", "local"], RecordType::Ptr, &mut qbuf);
-    let (_, answered) = responder.respond(&q, &mut buf).expect("respond");
-    assert!(answered.is_empty());
-    assert_eq!(answered.additional, 0);
-}
-
-#[test]
-fn a_responder_never_answers_a_response() {
-    // Two responders that answered each other's responses would keep a link busy forever.
-    // The case that matters is a message with the QR bit set that *also* carries a question —
-    // an announcement has no questions, so ignoring it proves nothing.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let mut qbuf = [0u8; 256];
-
-    let q = query(&["_matterc", "_udp", "local"], RecordType::Ptr, &mut qbuf);
-    // The same message, with QR flipped on: byte 2, bit 7.
-    let mut as_response = q.clone();
-    as_response[2] |= 0x80;
-
-    let (_, answered) = responder.respond(&q, &mut buf).expect("respond");
-    assert_eq!(answered.answers, 1, "the query is answered");
-
-    let (_, answered) = responder.respond(&as_response, &mut buf).expect("respond");
-    assert!(
-        answered.is_empty(),
-        "the same message with QR set must be ignored"
-    );
-
-    // An announcement — QR set, no questions — is equally ignored.
-    let announcement = {
-        let mut abuf = [0u8; 1024];
-        responder.announce(&mut abuf).expect("announce").to_vec()
-    };
-    let (_, answered) = responder.respond(&announcement, &mut buf).expect("respond");
-    assert!(answered.is_empty());
-}
-
-#[test]
-fn an_any_query_on_the_instance_returns_the_srv_and_the_txt() {
-    // RFC 6762 §6 makes `ANY` the ordinary way to ask for everything about a name.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let mut qbuf = [0u8; 256];
-
-    let q = query(
-        &["DD200C20D25AE5F7", "_matterc", "_udp", "local"],
-        RecordType::Any,
-        &mut qbuf,
-    );
-    let (bytes, answered) = responder.respond(&q, &mut buf).expect("respond");
-    assert_eq!(answered.answers, 2, "the SRV and the TXT");
-    assert_eq!(answered.additional, 1, "and the address");
-    let kinds: Vec<_> = ResourceRecords::decode(bytes)
-        .expect("decode")
-        .map(|r| r.expect("record").kind.expect("known"))
-        .collect();
-    assert_eq!(
-        kinds,
-        vec![RecordType::Srv, RecordType::Txt, RecordType::Aaaa]
-    );
-}
-
-#[test]
-fn the_unicast_bit_is_reported_back_to_the_caller() {
-    // RFC 6762 §5.4. A responder that honours it sends one datagram to the asker rather than
-    // to the whole link — which is the whole point of the bit.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let mut qbuf = [0u8; 256];
-
-    let mut w = DnsWriter::new(&mut qbuf).expect("writer");
-    w.question(&["_matterc", "_udp", "local"], RecordType::Ptr, true)
-        .expect("question");
-    let q = w.finish(0, FLAGS_QUERY).expect("finish").to_vec();
-
-    let (_, answered) = responder.respond(&q, &mut buf).expect("respond");
-    assert!(answered.unicast);
-    assert_eq!(answered.answers, 1);
-}
-
-#[test]
-fn a_goodbye_sets_every_ttl_to_zero() {
-    // RFC 6762 §10.1, and §4.3.2.5's "SHALL withdraw it (using SRP update or DNS-SD with
-    // TTL=0)". A device that simply stopped answering would stay in every cache on the link
-    // for seventy-five minutes.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let bytes = responder.goodbye(&mut buf).expect("goodbye").to_vec();
-
-    let ttls: Vec<u32> = ResourceRecords::decode(&bytes)
-        .expect("decode")
-        .map(|r| r.expect("record").ttl)
-        .collect();
-    assert_eq!(ttls.len(), 7);
-    assert!(ttls.iter().all(|ttl| *ttl == 0));
-}
-
-#[test]
-fn the_cache_flush_bit_is_set_on_owned_records_and_clear_on_shared_ones() {
-    // RFC 6762 §10.2. Setting it on a shared PTR would tell every receiver to forget every
-    // other Matter device on the link — a way to make a home's worth of commissionable nodes
-    // disappear by advertising on it.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let bytes = responder.announce(&mut buf).expect("announce").to_vec();
-
-    for record in ResourceRecords::decode(&bytes).expect("decode") {
-        let record = record.expect("record");
-        let expected = !matches!(record.kind, Some(RecordType::Ptr));
-        assert_eq!(
-            record.cache_flush,
-            expected,
-            "{:?} {:?}",
-            record.kind,
-            describe(&record).0
-        );
-    }
-}
-
-#[test]
-fn an_operational_advertisement_carries_its_compressed_fabric_subtype() {
-    // §4.3.2.1's own example: compressed fabric 2906C908D115D362, node 8FC7772401CD0696, so
-    // the instance name is `2906C908D115D362-8FC7772401CD0696` and the subtype is
-    // `_I2906C908D115D362` — "exactly 16 uppercase hexadecimal characters", not decimal.
-    let txt = OperationalTxt::default().encode().expect("encode");
-    let advertisements = [Advertisement::new(
-        "2906C908D115D362-8FC7772401CD0696",
-        OPERATIONAL_SERVICE,
-        "B75AFB458ECD",
-        5540,
-        txt.finish(),
-    )
-    .with_subtype("_I2906C908D115D362")
-    .expect("subtype")
-    .with_address(LINK_LOCAL)
-    .expect("address")];
-    let responder = Responder::new(&advertisements);
-
-    let mut buf = [0u8; 1024];
-    let bytes = responder.announce(&mut buf).expect("announce").to_vec();
-    let described: Vec<(String, String)> = ResourceRecords::decode(&bytes)
-        .expect("decode")
-        .map(|r| describe(&r.expect("record")))
-        .collect();
-    assert_eq!(described[0].0, "_matter._tcp.local");
-    assert_eq!(
-        described[0].1,
-        "PTR 2906C908D115D362-8FC7772401CD0696._matter._tcp.local"
-    );
-    assert_eq!(described[1].0, "_I2906C908D115D362._sub._matter._tcp.local");
-    assert!(described[3].1.starts_with("TXT"), "{:?}", described[3]);
-}
-
-#[test]
-fn one_responder_serves_several_advertisements() {
-    // A device is commissionable *and* operational on several fabrics at once, and every
-    // instance shares the host name and the addresses — which is exactly the case compression
-    // pays for.
-    let commissionable_txt = worked_example_txt();
-    let operational_txt = OperationalTxt::default().encode().expect("encode");
-    let advertisements = [
-        worked_example(commissionable_txt.finish()),
-        Advertisement::new(
-            "2906C908D115D362-8FC7772401CD0696",
-            OPERATIONAL_SERVICE,
-            "B75AFB458ECD",
-            5540,
-            operational_txt.finish(),
-        )
-        .with_address(LINK_LOCAL)
-        .expect("address"),
-    ];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 2048];
-    let mut qbuf = [0u8; 256];
-
-    // A browse for the operational service finds only the operational instance.
-    let q = query(&["_matter", "_tcp", "local"], RecordType::Ptr, &mut qbuf);
-    let (bytes, answered) = responder.respond(&q, &mut buf).expect("respond");
-    assert_eq!(answered.answers, 1);
-    let first = ResourceRecords::decode(bytes)
-        .expect("decode")
-        .next()
-        .expect("one")
-        .expect("record");
-    let ReadData::Ptr(target) = first.data.as_ref().expect("ptr") else {
-        panic!("expected a PTR");
-    };
-    assert!(target.matches(&[
-        b"2906C908D115D362-8FC7772401CD0696",
-        b"_matter",
-        b"_tcp",
-        b"local"
-    ]));
-
-    // A query for the shared host name is answered once per advertisement that owns it — the
-    // address is the same, so a querier sees it twice rather than not at all.
-    let q = query(&["B75AFB458ECD", "local"], RecordType::Aaaa, &mut qbuf);
-    let (_, answered) = responder.respond(&q, &mut buf).expect("respond");
-    assert_eq!(answered.answers, 2);
-}
-
-#[test]
-fn a_response_that_does_not_fit_is_an_error_not_a_truncation() {
-    // Half a record is worse than none: a querier that decoded it would cache a name with no
-    // data behind it. So a writer that runs out refuses, and the caller decides what to drop.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut tiny = [0u8; 40];
-    assert!(responder.announce(&mut tiny).is_err());
-    // …and a buffer too small even for a header.
-    let mut nothing = [0u8; 4];
-    assert!(responder.announce(&mut nothing).is_err());
 }
 
 #[test]
@@ -1131,416 +807,58 @@ fn the_operational_subtype_is_fixed_width_hexadecimal() {
     assert_eq!(subtype.as_str(), "_I0000000000000001");
 }
 
-// --- RFC 6762 §8: probing, announcing, conflict resolution ---------------------------------------
-
 #[test]
-fn a_probe_query_asks_only_for_the_names_it_wants_to_own() {
-    // RFC 6762 §8.1: a responder probes "for all those resource records that [it] desires to
-    // be unique on the local link". The service PTR is *not* one of them — every
-    // commissionable node on the link owns `_matterc._udp.local.`, so probing for it would
-    // find a conflict the moment there are two Matter devices in the house.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let bytes = responder.probe(&mut buf).expect("probe").to_vec();
-
-    let questions = Questions::decode(&bytes).expect("decode");
-    assert!(!questions.is_response(), "a probe is a query");
-    let names: Vec<Vec<String>> = questions
-        .clone()
-        .map(|q| {
-            let q = q.expect("question");
-            // §8.1: "query type 'ANY' (255) … to elicit answers for all types of records with
-            // that name", and "the probes SHOULD be sent as 'QU' questions".
-            assert_eq!(q.kind, RecordType::Any);
-            assert!(q.unicast, "§8.1: probes are QU questions");
-            q.name
-                .labels()
-                .map(|l| String::from_utf8(l.to_vec()).unwrap())
-                .collect()
-        })
+fn a_name_with_many_labels_does_not_hide_the_question_after_it() {
+    // RFC 1035 §3.1 limits a name to 255 octets, not to a number of labels, and an `ip6.arpa`
+    // name has 34. A reader with a limit of its own would lose every question after one.
+    let long: Vec<&str> = std::iter::repeat_n("0", 32)
+        .chain(["ip6", "arpa"])
         .collect();
-
-    assert_eq!(
-        names,
-        vec![
-            vec!["DD200C20D25AE5F7", "_matterc", "_udp", "local"],
-            vec!["B75AFB458ECD", "local"],
-        ]
-    );
-}
-
-#[test]
-fn a_probe_carries_every_proposed_record_in_the_authority_section() {
-    // RFC 6762 §8.2: "for tiebreaking to work correctly in all cases, the Authority Section
-    // must contain *all* the records and proposed rdata being probed for uniqueness." A probe
-    // with an empty Authority section still claims the name, but two devices probing at the
-    // same instant would both conclude they won.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let bytes = responder.probe(&mut buf).expect("probe").to_vec();
-
-    let authority: Vec<RecordType> = ResourceRecords::decode(&bytes)
-        .expect("decode")
-        .section(Section::Authority)
-        .map(|r| r.expect("record").kind.expect("known type"))
-        .collect();
-    assert_eq!(
-        authority,
-        vec![RecordType::Srv, RecordType::Txt, RecordType::Aaaa]
-    );
-
-    // And nothing is in the Answer section: a probe asserts nothing yet.
-    let answers = ResourceRecords::decode(&bytes)
-        .expect("decode")
-        .section(Section::Answer)
-        .count();
-    assert_eq!(answers, 0);
-}
-
-#[test]
-fn several_advertisements_probe_one_host_name_once() {
-    // A node advertising a commissionable service and an operational one shares one host name.
-    // Asking for it twice wastes room in a message that has 750 ms to reach every device on
-    // the link.
-    let txt = worked_example_txt();
-    let operational = OperationalTxt::default().encode().expect("txt");
-    let advertisements = [
-        worked_example(txt.finish()),
-        Advertisement::new(
-            "1234567890ABCDEF-8FC7772401CD0696",
-            OPERATIONAL_SERVICE,
-            "B75AFB458ECD",
-            MDNS_PORT,
-            operational.finish(),
-        ),
-    ];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let bytes = responder.probe(&mut buf).expect("probe").to_vec();
-
-    let hosts = Questions::decode(&bytes)
-        .expect("decode")
-        .filter(|q| q.as_ref().map(|q| q.name.len()).unwrap_or(0) == 2)
-        .count();
-    assert_eq!(hosts, 1, "one host name, asked for once");
-    assert_eq!(Questions::decode(&bytes).expect("decode").count(), 3);
-}
-
-#[test]
-fn a_probe_is_recognised_as_one_and_an_ordinary_query_is_not() {
-    // RFC 6762 §6: "a probe query can be distinguished from a normal query by the fact that a
-    // probe query contains a proposed record in the Authority Section that answers the
-    // question in the Question Section." That distinction buys an exemption from §6's
-    // one-second multicast rate limit, so reading it loosely would let any sender opt out of
-    // the limit by attaching an unrelated Authority record.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut probe_buf = [0u8; 1024];
-    let probe = responder.probe(&mut probe_buf).expect("probe").to_vec();
-
-    let mut buf = [0u8; 1024];
-    let (_, answered) = responder.respond(&probe, &mut buf).expect("respond");
-    assert!(answered.probe, "our own probe is a probe");
-    // And the responder defends: the names in the probe are the ones it owns.
-    assert!(answered.answers > 0);
-
-    let mut qbuf = [0u8; 256];
-    let q = query(&["_matterc", "_udp", "local"], RecordType::Ptr, &mut qbuf);
-    let (_, answered) = responder.respond(&q, &mut buf).expect("respond");
-    assert!(!answered.probe, "a plain browse is not a probe");
-}
-
-#[test]
-fn an_authority_record_for_a_different_name_is_not_a_probe() {
-    // The other half of §6's test: an Authority record that does *not* answer the question in
-    // the Question Section. A DNS Update carries exactly that shape.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-
+    let ours = ["_matterc", "_udp", "local"];
     let mut buf = [0u8; 512];
-    let mut writer = DnsWriter::new(&mut buf).expect("writer");
-    let asked: [&str; 4] = ["DD200C20D25AE5F7", "_matterc", "_udp", "local"];
-    let other: [&str; 2] = ["SOMEONEELSE", "local"];
-    writer
-        .question(&asked, RecordType::Any, true)
-        .expect("question");
-    writer
-        .authority(&Record {
-            name: &other,
-            kind: RecordType::Aaaa,
-            ttl: 120,
-            cache_flush: true,
-            data: RecordData::Aaaa([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
-        })
-        .expect("authority");
-    let bytes = writer.finish(0, FLAGS_QUERY).expect("finish").to_vec();
-
-    let mut out = [0u8; 1024];
-    let (_, answered) = responder.respond(&bytes, &mut out).expect("respond");
-    assert!(!answered.probe);
-    assert!(answered.answers > 0, "it is still a query, and it matches");
-}
-
-#[test]
-fn rdata_is_compared_uncompressed() {
-    // RFC 6762 §8.2: "the names MUST be uncompressed before comparison. (The details of how a
-    // particular name is compressed is an artifact of how and where the record is written into
-    // the DNS message; it is not an intrinsic property of the resource record itself.)"
-    //
-    // The proof: take the SRV out of a real probe, where its target *was* compressed against
-    // an earlier name, and check it compares equal to the same record written on its own.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let bytes = responder.probe(&mut buf).expect("probe").to_vec();
-
-    let srv = ResourceRecords::decode(&bytes)
+    let mut w = DnsWriter::new(&mut buf).expect("writer");
+    w.question(&long, RecordType::Ptr, false).expect("long");
+    w.question(&ours, RecordType::Ptr, false).expect("ours");
+    let bytes = w.finish(0, FLAGS_QUERY).expect("finish");
+    let questions: Vec<_> = Questions::decode(bytes)
         .expect("decode")
-        .section(Section::Authority)
-        .map(|r| r.expect("record"))
-        .find(|r| r.kind == Some(RecordType::Srv))
-        .expect("an srv");
-
-    let mut theirs = [0u8; RDATA_MAX];
-    let theirs = srv
-        .data
-        .as_ref()
-        .expect("srv data")
-        .write_rdata(&mut theirs)
-        .expect("rdata");
-
-    let host: [&str; 2] = ["B75AFB458ECD", "local"];
-    let mut ours = [0u8; RDATA_MAX];
-    let ours = RecordData::Srv {
-        port: 11111,
-        target: &host,
-    }
-    .write_rdata(&mut ours)
-    .expect("rdata");
-
-    assert_eq!(ours, theirs);
-    // Written out in full rather than compared only against each other: both sides come from
-    // the same encoder, so "they match" would still hold if the encoder dropped the root
-    // octet or the SRV's priority and weight.
-    let mut expected = Vec::new();
-    expected.extend_from_slice(&[0, 0]); // priority 0
-    expected.extend_from_slice(&[0, 0]); // weight 0
-    expected.extend_from_slice(&11111u16.to_be_bytes());
-    expected.push(12);
-    expected.extend_from_slice(b"B75AFB458ECD");
-    expected.push(5);
-    expected.extend_from_slice(b"local");
-    expected.push(0); // the root label terminates an uncompressed name
-    assert_eq!(ours, expected.as_slice());
-    assert!(!ours.contains(&0xC0), "no compression pointer survived");
+        .map(|q| q.expect("each question"))
+        .collect();
+    assert!(questions[0].name.is(&long));
+    assert!(questions[1].name.is(&ours));
 }
 
 #[test]
-fn reading_one_section_of_a_malformed_message_still_reports_the_error() {
-    // A caller tiebreaking against an arriving probe has to tell "no tiebreaker record" from
-    // "this message is malformed". Filtering the error away collapses the two, and the one it
-    // collapses to is the one where a name gets claimed that should not have been.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let probe = responder.probe(&mut buf).expect("probe").to_vec();
-
-    for cut in (HEADER_LEN + 1)..probe.len() {
-        let Ok(records) = ResourceRecords::decode(&probe[..cut]) else {
-            continue;
-        };
-        // Every truncation either decodes cleanly or yields exactly one error and stops: the
-        // cursor is no longer at a record boundary, so anything after it would be invention.
-        let outcomes: Vec<bool> = records
-            .section(Section::Authority)
-            .map(|r| r.is_ok())
-            .collect();
-        assert!(outcomes.iter().filter(|ok| !**ok).count() <= 1);
+fn a_name_over_255_octets_is_refused() {
+    let label = "a".repeat(63);
+    let mut message = vec![0u8; HEADER_LEN];
+    message[5] = 1;
+    for _ in 0..4 {
+        message.push(63);
+        message.extend_from_slice(label.as_bytes());
     }
-
-    // And explicitly: a header claiming an authority record that is not there yields an error.
-    let mut lying = probe.clone();
-    lying.truncate(probe.len() - 1);
-    let errors = ResourceRecords::decode(&lying)
-        .expect("header decodes")
-        .section(Section::Authority)
-        .filter(|r| r.is_err())
-        .count();
-    assert_eq!(errors, 1);
+    message.extend_from_slice(&[0, 0, 12, 0, 1]);
+    let first = Questions::decode(&message).expect("header").next();
+    assert!(first.expect("one").is_err());
 }
 
 #[test]
-fn a_simultaneous_probe_is_decided_by_the_authority_records() {
-    // The whole §8.2 path end to end: a probe arrives for the name we are probing for, we
-    // build tiebreakers from its Authority section and from our own proposed records, and the
-    // lexicographically later data wins.
+fn a_message_cut_short_yields_one_error_and_ends() {
+    // After an error the reader is no longer at the start of a record, so whatever it read next
+    // would be made up.
     let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut buf = [0u8; 1024];
-    let theirs = responder.probe(&mut buf).expect("probe").to_vec();
-
-    // Their SRV, ours identical but for one octet of the port.
-    let their_srv = ResourceRecords::decode(&theirs)
-        .expect("decode")
-        .section(Section::Authority)
-        .map(|r| r.expect("record"))
-        .find(|r| r.kind == Some(RecordType::Srv))
-        .expect("an srv");
-    let mut their_bytes = [0u8; RDATA_MAX];
-    let their_bytes = their_srv
-        .data
-        .as_ref()
-        .expect("data")
-        .write_rdata(&mut their_bytes)
-        .expect("rdata");
-    let them = Tiebreaker {
-        class: their_srv.class,
-        kind: RecordType::Srv.value(),
-        rdata: their_bytes,
-    };
-
-    let host: [&str; 2] = ["B75AFB458ECD", "local"];
-    let mut our_bytes = [0u8; RDATA_MAX];
-    let our_bytes = RecordData::Srv {
-        port: 11112,
-        target: &host,
+    let advertisement = worked_example(txt.finish());
+    let records = Records::new(&advertisement);
+    let mut buf = [0u8; 512];
+    let mut w = DnsWriter::new(&mut buf).expect("writer");
+    w.answer(&records.srv()).expect("srv");
+    w.answer(&records.txt()).expect("txt");
+    let whole = w.finish(0, FLAGS_RESPONSE).expect("finish").to_vec();
+    for cut in HEADER_LEN..whole.len() {
+        let errors = ResourceRecords::decode(&whole[..cut])
+            .expect("header")
+            .filter(Result::is_err)
+            .count();
+        assert_eq!(errors, 1, "cut at {cut}");
     }
-    .write_rdata(&mut our_bytes)
-    .expect("rdata");
-    let us = Tiebreaker {
-        class: CLASS_IN,
-        kind: RecordType::Srv.value(),
-        rdata: our_bytes,
-    };
-
-    assert_eq!(tiebreak([us], [them]), Tiebreak::Won);
-    assert_eq!(tiebreak([them], [us]), Tiebreak::Lost);
-    assert_eq!(tiebreak([them], [them]), Tiebreak::Identical);
-}
-
-#[test]
-fn the_cache_flush_bit_is_excluded_from_the_tiebreak() {
-    // RFC 6762 §8.2 compares "the record class (excluding the cache-flush bit described in
-    // Section 10.2)". An announcement sets that bit and a probe's Authority records do not, so
-    // comparing the raw class would make every announcement beat every probe regardless of
-    // rdata — and the winner would depend on which message the record arrived in.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-
-    let mut buf = [0u8; 1024];
-    let announcement = responder.announce(&mut buf).expect("announce").to_vec();
-    let announced = ResourceRecords::decode(&announcement)
-        .expect("decode")
-        .map(|r| r.expect("record"))
-        .find(|r| r.kind == Some(RecordType::Srv))
-        .expect("an srv");
-    assert!(announced.cache_flush, "an announced SRV sets it");
-    assert_eq!(announced.class, CLASS_IN, "and `class` has it masked off");
-
-    let mut probe_buf = [0u8; 1024];
-    let probe = responder.probe(&mut probe_buf).expect("probe").to_vec();
-    let probed = ResourceRecords::decode(&probe)
-        .expect("decode")
-        .section(Section::Authority)
-        .map(|r| r.expect("record"))
-        .find(|r| r.kind == Some(RecordType::Srv))
-        .expect("an srv");
-    assert_eq!(probed.class, announced.class);
-}
-
-#[test]
-fn the_startup_sequence_is_three_probes_then_two_announcements() {
-    // RFC 6762 §8, driven the way an integrator would: poll the schedule, send whatever it
-    // asks for, and go back to sleep until `wake_at`.
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut schedule = Schedule::new();
-    let mut now = Instant::ZERO;
-    schedule.start(now, 0x5EED);
-
-    let mut sent: Vec<(Action, usize)> = Vec::new();
-    let mut buf = [0u8; 1024];
-    while let Some(due) = schedule.wake_at() {
-        now = due;
-        let Some(action) = schedule.poll(now) else {
-            break;
-        };
-        let bytes = match action {
-            Action::Probe => responder.probe(&mut buf).expect("probe"),
-            Action::Announce => responder.announce(&mut buf).expect("announce"),
-            Action::Goodbye => responder.goodbye(&mut buf).expect("goodbye"),
-            Action::Rename => panic!("nothing conflicted"),
-            other => panic!("unexpected {other:?}"),
-        };
-        sent.push((action, bytes.len()));
-    }
-
-    let kinds: Vec<Action> = sent.iter().map(|(a, _)| *a).collect();
-    assert_eq!(
-        kinds,
-        vec![
-            Action::Probe,
-            Action::Probe,
-            Action::Probe,
-            Action::Announce,
-            Action::Announce
-        ]
-    );
-    // §8.3 forbids periodic announcements: once established there is nothing more to send.
-    assert_eq!(schedule.wake_at(), None);
-    assert!(schedule.may_respond());
-}
-
-#[test]
-fn losing_a_probe_means_a_new_instance_name_and_nothing_advertised_meanwhile() {
-    // §8.1 plus §4.3.1: "In the rare event of a collision in the selection of the 64-bit
-    // temporary unique identifier, the existing DNS-SD name conflict detection mechanism will
-    // detect this collision, and a new pseudo-randomly selected 64-bit temporary unique
-    // identifier SHALL be generated."
-    let txt = worked_example_txt();
-    let advertisements = [worked_example(txt.finish())];
-    let responder = Responder::new(&advertisements);
-    let mut schedule = Schedule::new();
-    let mut now = Instant::ZERO;
-    schedule.start(now, 0);
-
-    now = schedule.wake_at().expect("scheduled");
-    assert_eq!(schedule.poll(now), Some(Action::Probe));
-
-    // Someone answers, defending the name.
-    let mut buf = [0u8; 1024];
-    let defence = responder.announce(&mut buf).expect("announce").to_vec();
-    assert!(!defence.is_empty());
-    schedule.on_conflict(now, 0);
-
-    assert_eq!(schedule.poll(now), Some(Action::Rename));
-    assert!(
-        !schedule.may_respond(),
-        "nothing may be advertised under a name that was lost"
-    );
-
-    // A new instance name, and the whole sequence runs again.
-    schedule.renamed(now, 0);
-    let mut probes = 0;
-    while let Some(due) = schedule.wake_at() {
-        now = due;
-        match schedule.poll(now) {
-            Some(Action::Probe) => probes += 1,
-            Some(Action::Announce) => {}
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-    assert_eq!(probes, 3);
-    assert!(schedule.may_respond());
 }

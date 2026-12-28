@@ -1,19 +1,28 @@
 +++
 title = "Documentation"
-description = "Guides for matter-kit: what Matter is, how to serve a node, how commissioning and discovery work, and how a protocol made of timers is tested."
+description = "Guides for building Matter devices, bridges and controllers in Rust with matter-kit, from the first light to energy devices and testing."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"
+
+[extra]
+seo_title = "Matter in Rust: guides"
 +++
 
-These guides explain the protocol as well as the crate. Matter is a large specification and
-most of its surprises come from rules that read like boilerplate, so each page states the
-rule, cites the section it comes from, and says what breaks when you get it wrong.
+**New to Matter?** Read [Matter in ten minutes](@/docs/matter-in-ten-minutes.md).
+**Ready to build?** Go to [Getting started](@/docs/getting-started.md).
 
-The per-item API reference lives on [docs.rs](https://docs.rs/matter-kit); what is built and
-what is not is on the [status page](@/docs/status.md), and
-[which specification sections this crate names](@/docs/coverage.md) is generated from the source
-rather than written.
+| To | Read |
+|---|---|
+| Choose and check clusters, or build a bridge | [Clusters](@/docs/clusters.md) |
+| Build or find solar, battery, heat-pump and charger devices | [Energy](@/docs/energy.md) |
+| Commission and control devices | [Controllers](@/docs/controller.md) |
+| Decide who may do what | [Access control](@/docs/access-control.md) |
+| Commission over Bluetooth LE | [Bluetooth](@/docs/bluetooth.md) |
+| Update firmware, or use TCP and TLS | [Large data](@/docs/large-data.md) |
+| Test timers and packet loss without waiting | [Testing](@/docs/testing.md) |
+| See what is supported | [Status](@/docs/status.md), [Interoperability](@/docs/interop.md) |
 
-**New to Matter?** Start with [Matter in ten minutes](@/docs/matter-in-ten-minutes.md).
-**Here to build something?** Start with [Getting started](@/docs/getting-started.md).
+The API reference is on [docs.rs](https://docs.rs/matter-kit). `§` refers to a section of the
+[Matter 1.6 specification](https://csa-iot.org/developer-resource/specifications-download-request/):
+the Core Specification unless the text says otherwise.

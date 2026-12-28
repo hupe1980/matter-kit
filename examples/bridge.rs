@@ -1,12 +1,13 @@
-//! A bridge: one Matter node presenting devices it does not contain.
+//! A bridge on real sockets: one Matter node presenting devices it does not contain.
 //!
 //! ```text
 //! cargo run --example bridge --features std
+//! chip-tool pairing onnetwork 1 20202021
+//! chip-tool onoff on 1 2
 //! ```
 //!
-//! A Zigbee gateway, a Z-Wave hub, a cloud integration — anything that speaks Matter on one
-//! side and something else on the other. From a commissioner's point of view it is a single
-//! node with a lot of endpoints, and Core §9.12 spells out the shape:
+//! A Zigbee gateway, a Z-Wave hub, a cloud integration. A commissioner sees one node with many
+//! endpoints, and Core §9.12 gives them a shape:
 //!
 //! ```text
 //! endpoint 0   Root Node        the node itself
@@ -15,159 +16,77 @@
 //! endpoint 3     Bridged Node + On/Off Light      "Hallway"   (a Z-Wave switch)
 //! ```
 //!
-//! Three things make this different from `examples/light`, and each is the subject of one
-//! section below: routing by endpoint, the `PartsList` tree, and `Reachable`.
+//! Start it with `BRIDGE_LOST=Hallway` and that device does not answer the bridge: the first
+//! command to it makes the endpoint unreachable, and the endpoint stays.
 //!
-//! This example has no sockets — `examples/light` is the one that owns an event loop, and
-//! repeating it here would bury what is actually new. Instead it builds the node and reads it
-//! the way a commissioner would, in process.
+//! `MATTER_IFINDEX` and `MATTER_ADVERTISE_ADDR` are as in `examples/light`, which also shows what a
+//! light has beside the clusters here.
 
 #![allow(
     clippy::expect_used,
     clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
     clippy::print_stdout,
     clippy::too_many_lines
 )]
 
-use core::cell::RefCell;
-
+use matter_kit::attestation::factory::{DevelopmentAttestation, TEST_PRODUCT_ID, TEST_VENDOR_ID};
+use matter_kit::clusters::basic_information::Product;
 use matter_kit::clusters::bridged_device_basic_information::{
-    self as bdbi, BridgedDevice, BridgedDeviceBasicInformation,
+    BridgedDevice, BridgedDeviceBasicInformation,
 };
-use matter_kit::clusters::generated::device_types::{
-    AGGREGATOR, BRIDGED_NODE, ON_OFF_LIGHT, ROOT_NODE,
-};
+use matter_kit::clusters::general_diagnostics::Uptime;
+use matter_kit::clusters::generated::device_types as dt;
+use matter_kit::clusters::groupcast::{self, Groupcast};
 use matter_kit::clusters::groups::{self, Groups};
-use matter_kit::clusters::identify::{
-    EffectIdentifierEnum, EffectVariantEnum, Identify, IdentifyHooks, IdentifyTypeEnum,
-};
+use matter_kit::clusters::identify::{Identify, IdentifyHooks, IdentifyTypeEnum};
 use matter_kit::clusters::on_off::{self, OnOff, OnOffHooks};
 use matter_kit::clusters::scenes::{self, ExtensionFieldSetStruct, SceneHooks, SceneTable, Scenes};
-use matter_kit::clusters::{At, Descriptor, Endpoints, descriptor, validate_endpoint};
+use matter_kit::clusters::{At, Descriptor, Endpoints, descriptor, validate_node};
+use matter_kit::config::{Config, DefaultConfig};
+use matter_kit::crypto::SoftKeyStore;
+use matter_kit::discovery::advertiser::{Advertiser, Identity};
 use matter_kit::dm::spec::Optional;
-use matter_kit::dm::{ClusterDescriptor, DeviceType, Endpoint, Node, Privilege};
-use matter_kit::im::{
-    AttributePath, ClusterHandler, CommandData, CommandPath, InteractionContext, InvokeResponse,
-    InvokeResponseMessage, Outcome, Server,
-};
-use matter_kit::msg::{FabricIndex, VendorId};
-use matter_kit::tlv::{Pretty, Tag, TlvList, TlvWriter};
+use matter_kit::dm::{DeviceType, Endpoint, Node};
+use matter_kit::node::{Mdns, Passcode, Root, Runtime, Tables};
+use matter_kit::platform::os::{StdRng, StdTimer, StdUdp, block_on, matter_epoch_seconds};
+use matter_kit::tlv::{Tag, TlvList, TlvWriter};
 
-/// How many devices this bridge can present. A no-alloc node's endpoint set is fixed at build
-/// time, which is not the limitation it sounds like — see "A bridge that loses a device".
-const BRIDGED: usize = 2;
+const PASSCODE: u32 = 20_202_021;
+const PRODUCT: Product<'static> = Product::new(
+    "Example Vendor",
+    TEST_VENDOR_ID,
+    "matter-kit bridge",
+    TEST_PRODUCT_ID,
+    "matter-kit-bridge-0001",
+);
 
-/// Sizing for each bridged device's Groups and Scenes tables.
-const GROUP_SLOTS: usize = 8;
-const GROUPS_PER_FABRIC: usize = 3;
+const ROOT_NODE: &[DeviceType] = &[dt::ROOT_NODE.entry()];
+const AGGREGATOR: &[DeviceType] = &[dt::AGGREGATOR.entry()];
+/// Two device types on one endpoint: what it is attached to, and what it does.
+const BRIDGED_LIGHT: &[DeviceType] = &[dt::BRIDGED_NODE.entry(), dt::ON_OFF_LIGHT.entry()];
+
+const FABRICS: usize = DefaultConfig::FABRICS;
+const GROUP_SLOTS: usize = 16;
+const GROUPS_PER_FABRIC: usize = 4;
 const SCENE_SLOTS: usize = 16;
 const SCENE_BYTES: usize = 96;
-const FABRICS: usize = 5;
+/// A membership may name both lights.
+type GroupcastCluster<'a> =
+    Groupcast<'a, DefaultConfig, { groupcast::MIN_MEMBERSHIP_COUNT as usize }, 2>;
+type Scene = SceneTable<SCENE_SLOTS, SCENE_BYTES, FABRICS>;
+type GroupsCluster<'a> = Groups<'a, GROUP_SLOTS, Identify<'a, Lamp<'a>>, Scene>;
+type ScenesCluster<'a> = Scenes<'a, Lamp<'a>, GroupsCluster<'a>, SCENE_SLOTS, SCENE_BYTES, FABRICS>;
 
-type Table = SceneTable<SCENE_SLOTS, SCENE_BYTES, FABRICS>;
-type GroupTable<'a> = Groups<'a, GROUP_SLOTS, Identify<'a, Lamp>, Table>;
-type SceneCluster<'a> = Scenes<'a, Lamp, GroupTable<'a>, SCENE_SLOTS, SCENE_BYTES, FABRICS>;
-
-/// One device on the far side of the bridge.
+/// What the bridge knows about its two devices.
 ///
-/// It is not a Matter device: it is whatever the bridge talks to. All this example does with
-/// it is print, which is exactly what a real bridge's hooks do differently and nothing else
-/// about the assembly changes.
-#[derive(Debug)]
-struct Lamp {
-    name: &'static str,
-    on: RefCell<bool>,
-}
-
-impl Lamp {
-    const fn new(name: &'static str) -> Self {
-        Self {
-            name,
-            on: RefCell::new(false),
-        }
-    }
-}
-
-impl OnOffHooks for Lamp {
-    fn set(&self, on: bool) {
-        *self.on.borrow_mut() = on;
-        println!(
-            "    → {} is now {}",
-            self.name,
-            if on { "on" } else { "off" }
-        );
-    }
-}
-
-impl IdentifyHooks for Lamp {
-    fn identifying(&self, on: bool) {
-        println!(
-            "    → {} {} identifying",
-            self.name,
-            if on { "started" } else { "stopped" }
-        );
-    }
-
-    fn trigger_effect(&self, effect: EffectIdentifierEnum, variant: EffectVariantEnum) {
-        println!("    → {}: {effect:?} / {variant:?}", self.name);
-    }
-}
-
-impl SceneHooks for Lamp {
-    fn capture(&self, w: &mut TlvWriter<'_>) -> matter_kit::error::Result<()> {
-        w.start_structure(Tag::Anonymous)?;
-        w.unsigned(Tag::Context(0), u64::from(on_off::ID))?;
-        w.start_array(Tag::Context(1))?;
-        w.start_structure(Tag::Anonymous)?;
-        w.unsigned(Tag::Context(0), u64::from(on_off::ON_OFF))?;
-        w.unsigned(Tag::Context(1), u64::from(*self.on.borrow()))?;
-        w.end_container()?;
-        w.end_container()?;
-        w.end_container()
-    }
-
-    fn apply<'a>(&self, sets: TlvList<'a, ExtensionFieldSetStruct<'a>>, transition: u32) {
-        for set in sets.iter() {
-            let Ok(set) = set else { continue };
-            if set.cluster_id != on_off::ID {
-                continue;
-            }
-            for pair in set.attribute_value_list.iter() {
-                let Ok(pair) = pair else { continue };
-                if pair.attribute_id == on_off::ON_OFF {
-                    println!("    → {} over {transition} ms", self.name);
-                    self.set(pair.value_unsigned8.unwrap_or(0) != 0);
-                }
-            }
-        }
-    }
-}
-
-/// This example reads and invokes as a fully-privileged administrator; `examples/light` is the
-/// one that shows the real ACL.
-struct AllowAll;
-
-impl matter_kit::im::AccessControl for AllowAll {
-    fn allows(&self, _path: &AttributePath, _required: Privilege) -> Outcome {
-        Outcome::Granted
-    }
-}
-
-fn main() {
-    println!("Matter bridge — one node, two devices it does not contain\n");
-
-    // --- The far side ------------------------------------------------------------------------
-    let lamps = [Lamp::new("Kitchen"), Lamp::new("Hallway")];
-
-    // What the bridge knows about each. §9.13.5.1: an attribute the bridge cannot fill is
-    // *left out*, not sent empty — so a controller can tell "the bridge does not know the
-    // vendor" from "the vendor is called nothing". The Zigbee bulb reported a manufacturer
-    // code; the Z-Wave switch did not, and it gets no `VendorID` at all.
-    let known = [
+/// §9.13.5.1: what a bridge does not know it leaves out, so that a controller can tell "the bridge
+/// does not know the vendor" from "the vendor is called nothing". The switch never said who made
+/// it, and gets no `VendorID`.
+fn known() -> [BridgedDevice<'static>; 2] {
+    [
         BridgedDevice {
             vendor_name: Some("Example Lighting"),
-            vendor_id: Some(VendorId(0xFFF1)),
+            vendor_id: Some(TEST_VENDOR_ID),
             product_name: Some("Zigbee A19"),
             unique_id: Some("zb-0017880103a1b2c3"),
             serial_number: Some("A19-000123"),
@@ -176,305 +95,234 @@ fn main() {
         BridgedDevice {
             vendor_name: Some("Example Controls"),
             product_name: Some("Z-Wave Switch"),
-            // §9.13.5.3: "If the bridged device does not provide some unique id ... the bridge
-            // SHALL generate a unique id on behalf of the bridged device." This one is the
-            // bridge's own invention, and it is what lets a controller recognise the same
-            // switch after the bridge renumbers its endpoints.
+            // §9.13.5.3: the bridge makes one up for a device that has none. By it a controller
+            // knows the switch again after the bridge has numbered its endpoints differently.
             unique_id: Some("zw-generated-7f3a"),
             ..BridgedDevice::default()
         },
-    ];
-
-    // --- The clusters ------------------------------------------------------------------------
-    //
-    // Built as arrays rather than named one by one, because a bridge's per-device state is
-    // uniform by construction and the borrows nest the same way every time: the Scene Table
-    // first, then Identify, then Groups (which asks Identify whether the endpoint is
-    // identifying, and the table what to purge), then Scenes (which asks Groups whether a
-    // group exists).
-    let tables: [Table; BRIDGED] = [Table::new(true), Table::new(true)];
-    let identifies: [Identify<'_, Lamp>; BRIDGED] = [
-        Identify::new(&lamps[0], IdentifyTypeEnum::LightOutput),
-        Identify::new(&lamps[1], IdentifyTypeEnum::LightOutput),
-    ];
-    let group_clusters: [GroupTable<'_>; BRIDGED] = [
-        Groups::with(GROUPS_PER_FABRIC, true, &identifies[0], &tables[0]),
-        Groups::with(GROUPS_PER_FABRIC, true, &identifies[1], &tables[1]),
-    ];
-    let scene_clusters: [SceneCluster<'_>; BRIDGED] = [
-        Scenes::new(&tables[0], &group_clusters[0], &lamps[0], true),
-        Scenes::new(&tables[1], &group_clusters[1], &lamps[1], true),
-    ];
-    let on_offs: [OnOff<'_, Lamp>; BRIDGED] = [
-        OnOff::new(&lamps[0], on_off::feature::LIGHTING, None),
-        OnOff::new(&lamps[1], on_off::feature::LIGHTING, None),
-    ];
-    // Both start reachable. The Z-Wave switch will drop out below.
-    let basics: [BridgedDeviceBasicInformation<'_>; BRIDGED] = [
-        BridgedDeviceBasicInformation::new(known[0], true),
-        BridgedDeviceBasicInformation::new(known[1], true),
-    ];
-
-    // --- The descriptors ---------------------------------------------------------------------
-    //
-    // Every one of these is derived from the specification's own tables: give it a feature map
-    // and the optional elements the product implements, and the element set follows. Nothing
-    // below lists an attribute by hand.
-    let identify_d = Identify::<Lamp>::conforming(&Identify::<Lamp>::WITH_TRIGGER_EFFECT)
-        .expect("the Identify set fits");
-    let groups_d = Groups::<GROUP_SLOTS>::conforming(groups::feature::GROUP_NAMES, &Optional::NONE)
-        .expect("the Groups set fits");
-    let on_off_d = OnOff::<Lamp>::conforming(on_off::feature::LIGHTING, &Optional::NONE)
-        .expect("the On/Off Lighting set fits");
-    let scenes_d =
-        SceneCluster::conforming(scenes::feature::SCENE_NAMES, &SceneCluster::WITH_COPY_SCENE)
-            .expect("the Scenes set fits");
-    // §9.13's optional set is not a style choice: it is derived from what the bridge actually
-    // knows, so the two bridged devices advertise *different* attribute lists.
-    let mut optional_buf = [[0u32; 16], [0u32; 16]];
-    let (first, rest) = optional_buf.split_at_mut(1);
-    let bdbi_optional = [
-        BridgedDeviceBasicInformation::optional_for(&known[0], &mut first[0]),
-        BridgedDeviceBasicInformation::optional_for(&known[1], &mut rest[0]),
-    ];
-    let bdbi_d = [
-        BridgedDeviceBasicInformation::conforming(0, &bdbi_optional[0]).expect("fits"),
-        BridgedDeviceBasicInformation::conforming(0, &bdbi_optional[1]).expect("fits"),
-    ];
-
-    // --- The node ----------------------------------------------------------------------------
-    //
-    // Endpoint 0 is the node; endpoint 1 is the Aggregator, and its `PartsList` is what makes
-    // endpoints 2 and 3 *bridged* rather than just present. §9.13: "This cluster SHALL NOT be
-    // used on an endpoint that is not in the Descriptor cluster PartsList of an endpoint with
-    // an Aggregator device type" — so the tree is the rule, not a convention.
-    let root_clusters = [descriptor::cluster()];
-    let aggregator_clusters = [descriptor::cluster()];
-    let bridged_clusters: [[ClusterDescriptor<'_>; 6]; BRIDGED] = [
-        bridged_set(&identify_d, &groups_d, &on_off_d, &scenes_d, &bdbi_d[0]),
-        bridged_set(&identify_d, &groups_d, &on_off_d, &scenes_d, &bdbi_d[1]),
-    ];
-
-    const ROOT: &[DeviceType] = &[ROOT_NODE.entry()];
-    const AGGREGATOR_TYPE: &[DeviceType] = &[AGGREGATOR.entry()];
-    // Two device types on one endpoint, which is the normal case for a bridge: §9.12 says
-    // *what it is attached to* (Bridged Node) and §4.1 says *what it does* (On/Off Light).
-    const BRIDGED_LIGHT: &[DeviceType] = &[BRIDGED_NODE.entry(), ON_OFF_LIGHT.entry()];
-    const PARTS: &[u16] = &[2, 3];
-
-    let endpoints = [
-        Endpoint::new(0, &root_clusters).with_device_types(ROOT),
-        Endpoint::new(1, &aggregator_clusters).with_device_types(AGGREGATOR_TYPE),
-        Endpoint::new(2, &bridged_clusters[0]).with_device_types(BRIDGED_LIGHT),
-        Endpoint::new(3, &bridged_clusters[1]).with_device_types(BRIDGED_LIGHT),
-    ];
-    let node = Node::new(&endpoints);
-    node.validate().expect("the clusters are sorted by id");
-
-    // --- Routing by endpoint -------------------------------------------------------------
-    //
-    // A tuple of clusters dispatches on the cluster id, which is all a one-endpoint device
-    // needs. Here the id is not an address: four endpoints serve Descriptor, and two of them
-    // serve On/Off. `At` supplies the missing half and `Endpoints` routes on it — endpoint
-    // first, cluster second, which is the order a concrete path names them in.
-    let handler = Endpoints((
-        At::new(0, (Descriptor::new(node, 0).with_parts(&[1]),)),
-        At::new(1, (Descriptor::new(node, 1).with_parts(PARTS),)),
-        At::new(
-            2,
-            (
-                Descriptor::new(node, 2),
-                &identifies[0],
-                &group_clusters[0],
-                &on_offs[0],
-                &basics[0],
-                &scene_clusters[0],
-            ),
-        ),
-        At::new(
-            3,
-            (
-                Descriptor::new(node, 3),
-                &identifies[1],
-                &group_clusters[1],
-                &on_offs[1],
-                &basics[1],
-                &scene_clusters[1],
-            ),
-        ),
-    ));
-
-    let access = AllowAll;
-    let server = Server::new(node, &access, &handler, 24);
-
-    // --- What a commissioner sees ---------------------------------------------------------
-    println!("The node, as its descriptors report it:\n");
-    for endpoint in &endpoints {
-        let types: Vec<&str> = endpoint
-            .device_types
-            .iter()
-            .map(|d| name_of(d.device_type))
-            .collect();
-        println!(
-            "  endpoint {:<2} {:<34} {} cluster(s)",
-            endpoint.id,
-            types.join(" + "),
-            endpoint.clusters.len()
-        );
-    }
-
-    println!("\nAnd every endpoint's claim holds against the Device Library:\n");
-    for endpoint in &endpoints {
-        for claimed in endpoint.device_types {
-            let Some(spec) = library(claimed.device_type) else {
-                continue;
-            };
-            let mut defects = Vec::new();
-            validate_endpoint(endpoint, spec, |defect| defects.push(defect));
-            println!(
-                "  endpoint {:<2} {:<26} {}",
-                endpoint.id,
-                spec.name,
-                if defects.is_empty() {
-                    "furnished".to_string()
-                } else {
-                    format!("{defects:?}")
-                }
-            );
-            assert!(defects.is_empty(), "endpoint {}: {defects:?}", endpoint.id);
-        }
-    }
-
-    // --- The PartsList tree ------------------------------------------------------------------
-    println!("\nThe Aggregator's PartsList is what makes 2 and 3 bridged:\n");
-    print_attribute(&server, 1, descriptor::ID, descriptor::PARTS_LIST);
-
-    // --- Two endpoints, one cluster id ---------------------------------------------------
-    println!("\nOn/Off on endpoint 2 and on endpoint 3 are different instances:\n");
-    invoke(&server, 2, on_off::ID, on_off::ON);
-    invoke(&server, 3, on_off::ID, on_off::TOGGLE);
-    invoke(&server, 2, on_off::ID, on_off::OFF);
-
-    // --- A bridge that loses a device ----------------------------------------------------
-    //
-    // A no-alloc node's endpoint set is fixed at build time, and §9.13.5.2 is why that is the
-    // right shape rather than a limitation. When a bridged device goes away the endpoint does
-    // *not* disappear: `Reachable` goes false, `ReachableChanged` is emitted, and a controller
-    // that had a binding or a scene pointing at endpoint 3 still has one. An endpoint that
-    // vanished and came back renumbered would break every one of them.
-    println!("\nThe Z-Wave switch stops answering:\n");
-    basics[1].set_reachable(false);
-    for event in basics[1].take_events() {
-        println!("  event on endpoint 3: {event:?}");
-    }
-    print_attribute(&server, 3, bdbi::ID, bdbi::REACHABLE);
-
-    println!("\n...and comes back:\n");
-    basics[1].set_reachable(true);
-    for event in basics[1].take_events() {
-        println!("  event on endpoint 3: {event:?}");
-    }
-    // §9.13.7.1 fires on the *change*. A bridge that re-polls every thirty seconds must not
-    // emit an event every thirty seconds: the event store is a fixed ring, and a chatty
-    // record pushes out everything else in it.
-    basics[1].set_reachable(true);
-    println!(
-        "  re-asserting the same value emits {} further events",
-        basics[1].take_events().len()
-    );
-
-    // --- What the two devices advertise --------------------------------------------------
-    println!("\nThe bridge knows different things about each, and says only what it knows:\n");
-    for (index, endpoint) in [(0usize, 2u16), (1, 3)] {
-        let ids: Vec<String> = bdbi_d[index]
-            .descriptor()
-            .attributes
-            .iter()
-            .map(|a| format!("{:#06x}", a.id))
-            .collect();
-        println!("  endpoint {endpoint}: {}", ids.join(" "));
-    }
-    println!("\n  endpoint 2 has VendorID (0x0002); endpoint 3 does not, because the bridge");
-    println!("  never learned one — §9.13.5.1 says leave it out rather than send a zero.");
-}
-
-/// One bridged endpoint's clusters, sorted by id as `Node::validate` requires.
-fn bridged_set<'a>(
-    identify: &'a matter_kit::dm::spec::Conforming<2, 2, 0, 0>,
-    groups: &'a matter_kit::dm::spec::Conforming<1, 6, 4, 0>,
-    on_off: &'a matter_kit::dm::spec::Conforming<5, 6, 0, 0>,
-    scenes: &'a matter_kit::dm::spec::Conforming<2, 8, 7, 0>,
-    basic: &'a matter_kit::dm::spec::Conforming<16, 1, 0, 2>,
-) -> [ClusterDescriptor<'a>; 6] {
-    [
-        identify.descriptor(), // 0x0003
-        groups.descriptor(),   // 0x0004
-        on_off.descriptor(),   // 0x0006
-        descriptor::cluster(), // 0x001D
-        basic.descriptor(),    // 0x0039
-        scenes.descriptor(),   // 0x0062
     ]
 }
 
-/// The Device Library entry for an id this example uses.
-fn library(id: u32) -> Option<&'static matter_kit::dm::device::DeviceType> {
-    match id {
-        0x000E => Some(&AGGREGATOR),
-        0x0013 => Some(&BRIDGED_NODE),
-        0x0100 => Some(&ON_OFF_LIGHT),
-        // The Root Node's own requirements are `examples/light`'s subject; this example builds
-        // endpoint 0 with a Descriptor and nothing else, so checking it here would report the
-        // commissioning clusters it deliberately leaves out.
-        _ => None,
+fn main() {
+    let timer = StdTimer::new();
+    let rng = StdRng;
+    let matter_socket = StdUdp::bind(matter_kit::PORT).expect("UDP 5540 is free");
+    let interface: u32 = env("MATTER_IFINDEX").unwrap_or(1);
+    let mdns_socket = StdUdp::bind_mdns(interface).expect("mDNS on that interface");
+    let mdns_group = mdns_socket.mdns_group().expect("a multicast group");
+
+    // --- The far side ------------------------------------------------------------------------
+    let basics = known().map(|device| BridgedDeviceBasicInformation::new(device, true));
+    let lamps = [
+        Lamp::new("Kitchen", &basics[0]),
+        Lamp::new("Hallway", &basics[1]),
+    ];
+
+    // --- Each light's clusters ---------------------------------------------------------------
+    // The same four for each, over the scene table that Groups and Scenes share.
+    let tables = Tables::<_, _>::new(SoftKeyStore::<8>::new(), StdRng).expect("rng");
+    let scene_tables = [Scene::new(true), Scene::new(true)];
+    let identify = [&lamps[0], &lamps[1]].map(|l| Identify::new(l, IdentifyTypeEnum::LightOutput));
+    let groups: [GroupsCluster<'_>; 2] = [0, 1].map(|i: usize| {
+        Groups::with(GROUPS_PER_FABRIC, true, &identify[i], &scene_tables[i])
+            .with_keys(&tables.group_keys)
+    });
+    let scenes: [ScenesCluster<'_>; 2] =
+        [0, 1].map(|i: usize| Scenes::new(&scene_tables[i], &groups[i], &lamps[i], true));
+    let on_off = [&lamps[0], &lamps[1]].map(|l| OnOff::new(l, on_off::feature::LIGHTING, None));
+
+    // --- The root endpoint -------------------------------------------------------------------
+    let attestation = DevelopmentAttestation::generate(
+        &mut *tables.keys.borrow_mut(),
+        &rng,
+        TEST_PRODUCT_ID,
+        matter_epoch_seconds(),
+    )
+    .expect("attestation chain");
+    let passcode = Passcode::new(PASSCODE, 10_000, &rng).expect("verifier");
+    let diagnostics = Uptime::new(&timer);
+    let memberships = (groups[0].on_endpoint(2), groups[1].on_endpoint(3));
+    let groupcast = GroupcastCluster::new(&tables.group_keys, groupcast::FEATURE_LISTENER);
+    let root = Root::new(
+        &tables,
+        &PRODUCT,
+        attestation.device(),
+        &passcode,
+        &diagnostics,
+    )
+    .and_then(|root| root.with_groups(&memberships).with_groupcast(&groupcast))
+    .expect("root endpoint");
+
+    // --- What the node says it is ------------------------------------------------------------
+    let groupcast_set =
+        GroupcastCluster::conforming(groupcast::FEATURE_LISTENER, &Optional::NONE).expect("fits");
+    let identify_set =
+        Identify::<Lamp<'_>>::conforming(&Identify::<Lamp<'_>>::WITH_TRIGGER_EFFECT).expect("fits");
+    let groups_set =
+        GroupsCluster::conforming(groups::feature::GROUP_NAMES, &Optional::NONE).expect("fits");
+    let on_off_set =
+        OnOff::<Lamp<'_>>::conforming(on_off::feature::LIGHTING, &Optional::NONE).expect("fits");
+    let scenes_set = ScenesCluster::conforming(
+        scenes::feature::SCENE_NAMES,
+        &ScenesCluster::WITH_COPY_SCENE,
+    )
+    .expect("fits");
+    // Derived from what the bridge knows, so the two devices have different attribute lists.
+    let basic_sets = known().map(|device| {
+        let mut optional = [0u32; 16];
+        let optional = BridgedDeviceBasicInformation::optional_for(&device, &mut optional);
+        BridgedDeviceBasicInformation::conforming(0, &optional).expect("fits")
+    });
+
+    let root_clusters = root
+        .clusters(&[groupcast_set.descriptor()])
+        .expect("root clusters");
+    let aggregator_clusters = [descriptor::cluster()];
+    let light_clusters = [&basic_sets[0], &basic_sets[1]].map(|basic| {
+        [
+            identify_set.descriptor(),
+            groups_set.descriptor(),
+            on_off_set.descriptor(),
+            descriptor::cluster(),
+            basic.descriptor(),
+            scenes_set.descriptor(),
+        ]
+    });
+    let endpoints = [
+        Endpoint::new(0, &root_clusters).with_device_types(ROOT_NODE),
+        Endpoint::new(1, &aggregator_clusters).with_device_types(AGGREGATOR),
+        Endpoint::new(2, &light_clusters[0]).with_device_types(BRIDGED_LIGHT),
+        Endpoint::new(3, &light_clusters[1]).with_device_types(BRIDGED_LIGHT),
+    ];
+    let node = Node::new(&endpoints);
+    let mut conformant = true;
+    validate_node(&node, |defect| {
+        println!("{defect}");
+        conformant = false;
+    });
+    assert!(conformant, "the node breaks the Device Library");
+
+    // --- Endpoint first, cluster second ------------------------------------------------------
+    // Four endpoints serve Descriptor and two serve On/Off, so a cluster id alone is no address.
+    // §9.13: a bridged endpoint has to be in the PartsList of an Aggregator.
+    let light = |i: usize, endpoint| {
+        (
+            Descriptor::new(node, endpoint),
+            &identify[i],
+            &groups[i],
+            &on_off[i],
+            &basics[i],
+            &scenes[i],
+        )
+    };
+    let handler = Endpoints((
+        At::new(0, root.serving(node, &groupcast)),
+        At::new(1, (Descriptor::new(node, 1).with_parts(&[2, 3]),)),
+        At::new(2, light(0, 2)),
+        At::new(3, light(1, 3)),
+    ));
+    let device = root.device(node, &handler).expect("a well-formed node");
+
+    let mut runtime = Box::new(Runtime::<DefaultConfig>::new(&rng).expect("rng"));
+    let identity = Identity {
+        discriminator: 3840,
+        vendor_id: TEST_VENDOR_ID,
+        product_id: TEST_PRODUCT_ID,
+        port: matter_kit::PORT,
+    };
+    let mut advertiser = Advertiser::<FABRICS, { FABRICS + 1 }>::new(identity, &rng)
+        .expect("rng")
+        .with_device_type(dt::AGGREGATOR.entry().device_type);
+    if let Some(address) = env::<std::net::Ipv6Addr>("MATTER_ADVERTISE_ADDR") {
+        advertiser = advertiser.with_address(address.octets()).expect("room");
+    }
+    println!("matter-kit bridge — UDP {}", matter_kit::PORT);
+    println!("  chip-tool pairing onnetwork 1 {PASSCODE}");
+    block_on(runtime.run(
+        &device,
+        &matter_socket,
+        Mdns {
+            socket: &mdns_socket,
+            group: mdns_group,
+            interface,
+        },
+        &mut advertiser,
+        &timer,
+        |notice| println!("  {notice:?}"),
+    ));
+}
+
+fn env<T: core::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok().and_then(|v| v.parse().ok())
+}
+
+/// One device on the far side of the bridge. Not a Matter device: it is whatever the bridge
+/// talks to, and here that is a line on standard output.
+#[derive(Debug)]
+struct Lamp<'a> {
+    name: &'static str,
+    on: core::cell::Cell<bool>,
+    lost: bool,
+    about: &'a BridgedDeviceBasicInformation<'static>,
+}
+
+impl<'a> Lamp<'a> {
+    fn new(name: &'static str, about: &'a BridgedDeviceBasicInformation<'static>) -> Self {
+        Self {
+            name,
+            on: core::cell::Cell::new(false),
+            lost: env::<String>("BRIDGE_LOST").is_some_and(|lost| lost == name),
+            about,
+        }
     }
 }
 
-fn name_of(id: u32) -> &'static str {
-    library(id).map_or("Root Node", |d| d.name)
+impl OnOffHooks for Lamp<'_> {
+    fn set(&self, on: bool) {
+        self.on.set(on);
+        // §9.13.5.2: a device that does not answer keeps its endpoint and is not `Reachable`, so
+        // that bindings and scenes that name it are good again when it comes back. The cluster
+        // records `ReachableChanged` when the value changes, and only then.
+        self.about.set_reachable(!self.lost);
+        if self.lost {
+            println!("  {} does not answer", self.name);
+        } else {
+            println!("  {}: {}", self.name, if on { "on" } else { "off" });
+        }
+    }
 }
 
-/// Reads one attribute through the interaction model and prints the TLV a client would get.
-fn print_attribute(
-    server: &Server<'_, AllowAll, impl ClusterHandler>,
-    endpoint: u16,
-    cluster: u32,
-    attribute: u32,
-) {
-    let mut scratch = [0u8; 1024];
-    let mut buf = [0u8; 2048];
-    let ctx = InteractionContext::new().with_fabric(FabricIndex(1));
-    let (bytes, _) = server
-        .serve(
-            [Ok(AttributePath::attribute(endpoint, cluster, attribute))],
-            &ctx,
-            None,
-            &mut scratch,
-            &mut buf,
-        )
-        .expect("read");
-    println!("{}", Pretty(bytes));
+impl IdentifyHooks for Lamp<'_> {
+    fn identifying(&self, on: bool) {
+        let what = if on {
+            "identifying"
+        } else {
+            "done identifying"
+        };
+        println!("  {}: {what}", self.name);
+    }
 }
 
-/// Invokes one command through the interaction model.
-fn invoke(
-    server: &Server<'_, AllowAll, impl ClusterHandler>,
-    endpoint: u16,
-    cluster: u32,
-    command: u32,
-) {
-    let data = CommandData::new(CommandPath::command(endpoint, cluster, command));
-    let mut scratch = [0u8; 512];
-    let mut buf = [0u8; 2048];
-    let ctx = InteractionContext::new().with_fabric(FabricIndex(1));
-    let (bytes, _) = server
-        .serve_invoke([Ok(data)], &ctx, false, &mut scratch, &mut buf)
-        .expect("invoke");
-    let response = InvokeResponseMessage::decode(bytes).expect("decode");
-    let mut responses = response.responses().expect("responses");
-    if let Some(Ok(InvokeResponse::Status(status))) = responses.next() {
-        println!(
-            "  endpoint {endpoint} command {command:#04x}: {:?}",
-            status.status.status
-        );
+impl SceneHooks for Lamp<'_> {
+    fn capture(&self, w: &mut TlvWriter<'_>) -> matter_kit::error::Result<()> {
+        w.start_structure(Tag::Anonymous)?;
+        w.unsigned(Tag::Context(0), u64::from(on_off::ID))?;
+        w.start_array(Tag::Context(1))?;
+        w.start_structure(Tag::Anonymous)?;
+        w.unsigned(Tag::Context(0), u64::from(on_off::ON_OFF))?;
+        w.unsigned(Tag::Context(1), u64::from(self.on.get()))?;
+        w.end_container()?;
+        w.end_container()?;
+        w.end_container()
+    }
+
+    fn apply<'t>(&self, sets: TlvList<'t, ExtensionFieldSetStruct<'t>>, _transition: u32) {
+        for set in sets.iter().flatten().filter(|s| s.cluster_id == on_off::ID) {
+            for pair in set.attribute_value_list.iter().flatten() {
+                if pair.attribute_id == on_off::ON_OFF {
+                    self.set(pair.value_unsigned8.unwrap_or(0) != 0);
+                }
+            }
+        }
     }
 }

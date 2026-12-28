@@ -117,46 +117,6 @@ pub struct Claim<const A: usize> {
     pub deadline: Instant,
 }
 
-impl<const A: usize> Claim<A> {
-    /// A borrowed, non-generic view of this claim.
-    ///
-    /// What [`InteractionContext`] carries: the server needs only "which attributes, on which
-    /// cluster instance", and threading `A` through every layer that touches a write would
-    /// spread one table's sizing across the whole interaction model.
-    #[must_use]
-    pub fn as_ref(&self) -> ClaimRef<'_> {
-        ClaimRef {
-            endpoint: self.endpoint,
-            cluster: self.cluster,
-            attributes: &self.attributes,
-        }
-    }
-}
-
-/// The claim an action is writing under (§7.15.3), as the server sees it.
-///
-/// Derived by the caller from [`AtomicWrites::find`] and asserted by the server — the same
-/// shape as [`InteractionContext::timed`], and for the same reason: the table that knows the
-/// answer is the device's, and the interaction model's job is to *apply* it rather than to own
-/// it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClaimRef<'a> {
-    /// The endpoint the claim is on.
-    pub endpoint: EndpointId,
-    /// The cluster instance it covers.
-    pub cluster: ClusterId,
-    /// The attributes it covers.
-    pub attributes: &'a [AttributeId],
-}
-
-impl ClaimRef<'_> {
-    /// Whether this claim covers one attribute of one cluster instance.
-    #[must_use]
-    pub fn covers(&self, endpoint: EndpointId, cluster: ClusterId, attribute: AttributeId) -> bool {
-        self.endpoint == endpoint && self.cluster == cluster && self.attributes.contains(&attribute)
-    }
-}
-
 /// The claims a node is holding (§7.15.3).
 ///
 /// `N` is how many may be open at once and `A` how many attributes one may cover.
@@ -349,6 +309,18 @@ impl<C: Config, const N: usize, const A: usize> AtomicWrites<C, N, A> {
             Some(claim) if claim.attributes.contains(&attribute) => Ok(()),
             _ => Err(Status::InvalidInState),
         }
+    }
+
+    /// What [`ClusterHandler::holds_claim`](crate::im::ClusterHandler::holds_claim) answers.
+    #[must_use]
+    pub fn covers(&self, resolved: &crate::dm::Resolved<'_>, ctx: &InteractionContext<'_>) -> bool {
+        self.check_write(
+            resolved.endpoint,
+            resolved.cluster.id,
+            Writer::from_context(ctx),
+            resolved.attribute,
+        )
+        .is_ok()
     }
 
     /// Drops every claim whose timeout has passed, returning how many — §7.15.6.4 BeginWrite

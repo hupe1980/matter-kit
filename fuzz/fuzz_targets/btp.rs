@@ -52,7 +52,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     // Whatever is negotiated, a segment never exceeds the characteristic's limit.
-    assert!(agreed.segment_size() <= usize::from(MAX_SEGMENT));
+    assert!(agreed.segment_size <= MAX_SEGMENT);
 
     let mut session = Session::<SDU>::new(Role::Server, &agreed.params(), at(0));
     let mut clock = 0u64;
@@ -92,10 +92,13 @@ fuzz_target!(|data: &[u8]| {
         // Polling is safe at any point, and never produces an over-long packet.
         let mut out = [0u8; 256];
         if let Ok(Some(n)) = session.poll_send(now, &mut out) {
-            assert!(n <= agreed.segment_size(), "a packet never exceeds the MTU");
+            assert!(
+                n <= usize::from(agreed.segment_size),
+                "a packet never exceeds the MTU"
+            );
             // Anything this session emits is a frame it could itself decode.
             let frame = Frame::decode(&out[..n]).expect("own output must be well-formed");
-            assert!(frame.payload.len() <= agreed.segment_size());
+            assert!(frame.payload.len() <= usize::from(agreed.segment_size));
         }
         // And the timers never resolve to something a scheduler would spin on.
         let _ = session.wake_at();

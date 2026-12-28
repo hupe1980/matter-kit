@@ -302,11 +302,14 @@ impl Registration {
         })
     }
 
-    /// Writes the struct as §9.16.5.3 defines it, without the deprecated `Key`.
-    fn encode(&self, w: &mut TlvWriter<'_>) -> crate::error::Result<()> {
+    /// Writes the struct as §9.16.5.3 defines it, without the deprecated `Key`. Which node is
+    /// checked in with, and for whom, is for the fabric that registered it alone.
+    fn encode(&self, w: &mut TlvWriter<'_>, own: bool) -> crate::error::Result<()> {
         w.start_structure(Tag::Anonymous)?;
-        w.unsigned(Tag::Context(1), self.check_in_node_id.0)?;
-        w.unsigned(Tag::Context(2), self.monitored_subject)?;
+        if own {
+            w.unsigned(Tag::Context(1), self.check_in_node_id.0)?;
+            w.unsigned(Tag::Context(2), self.monitored_subject)?;
+        }
         w.unsigned(Tag::Context(4), self.client_type as u64)?;
         w.unsigned(
             Tag::Context(FABRIC_INDEX_FIELD),
@@ -868,7 +871,7 @@ impl<'a, C: Config, const N: usize, A: StayActive> IcdManagement<'a, C, N, A> {
 
     /// Whether a fabric's entries belong in this read (§7.19.1.8.2).
     fn visible(ctx: &InteractionContext<'_>, index: FabricIndex) -> bool {
-        !ctx.fabric_filtered || ctx.fabric_index == Some(index)
+        ctx.lists(index)
     }
 
     /// Whether the caller holds Administer over this cluster (§9.16.7.1 step 2).
@@ -917,7 +920,7 @@ impl<C: Config, const N: usize, A: StayActive> ClusterHandler for IcdManagement<
                     .iter()
                     .filter(|c| Self::visible(ctx, c.fabric_index))
                 {
-                    full(client.encode(w))?;
+                    full(client.encode(w, ctx.owns(client.fabric_index)))?;
                 }
                 full(w.end_container())
             }

@@ -37,6 +37,7 @@ pub mod cd;
 pub mod chain;
 pub mod factory;
 pub mod nocsr;
+pub mod trust;
 pub mod x509;
 
 use crate::crypto::{
@@ -48,6 +49,7 @@ use crate::tlv::{ContainerKind, Tag, TlvReader, TlvWriter, Value, set_once};
 pub use cd::{CertificationElements, CertificationType, SignedData};
 pub use chain::{DacChain, check_declaration_against_chain, verify_dac_chain};
 pub use nocsr::{Csr, NocsrElements, build_csr, sign_nocsr, verify_nocsr};
+pub use trust::{AttestationFailure, KeyId, TrustAnchors, TrustStore, verify_device};
 pub use x509::{VidPid, X509Certificate};
 
 /// "The Commissioner SHALL generate a random 32 byte attestation nonce" (§6.2.3).

@@ -24,14 +24,19 @@
     clippy::cast_sign_loss
 )]
 
+mod common;
+
 use core::cell::{Cell, RefCell};
 
 use matter_kit::clusters::device_energy_management::{
     self as dem, AdjustmentCauseEnum, CauseEnum, ConstraintsStruct, DemHooks,
-    DeviceEnergyManagement, ESAStateEnum, ESATypeEnum, Event, ForecastSummary, OptOutStateEnum,
+    DeviceEnergyManagement, ESAStateEnum, ESATypeEnum, ForecastSummary, OptOutStateEnum,
     PowerAdjustReasonEnum, PowerAdjustStruct, SlotAdjustmentStruct,
 };
 use matter_kit::clusters::generated;
+use matter_kit::clusters::generated::device_energy_management::{
+    PausedEvent, PowerAdjustEndEvent, PowerAdjustStartEvent, ResumedEvent,
+};
 use matter_kit::dm::spec::Optional;
 use matter_kit::dm::{ClusterDescriptor, Endpoint, Node};
 use matter_kit::im::{
@@ -56,6 +61,8 @@ struct Esa {
     modifications: RefCell<Vec<usize>>,
     constraints: RefCell<Vec<usize>>,
     cancels: Cell<usize>,
+    utc: Cell<Option<u32>>,
+    energy: Cell<i64>,
 }
 
 impl Default for Esa {
@@ -72,7 +79,7 @@ impl Default for Esa {
                 slot_is_pausable: true,
                 min_pause_duration: 60,
                 max_pause_duration: 600,
-                adjusted: false,
+                adjusted_for: None,
             })),
             may_interrupt: Cell::new(true),
             ranges: vec![PowerAdjustStruct {
@@ -88,6 +95,8 @@ impl Default for Esa {
             modifications: RefCell::new(Vec::new()),
             constraints: RefCell::new(Vec::new()),
             cancels: Cell::new(0),
+            utc: Cell::new(Some(5_000)),
+            energy: Cell::new(1_000),
         }
     }
 }
@@ -111,6 +120,14 @@ impl DemHooks for Esa {
 
     fn base_state(&self) -> ESAStateEnum {
         self.base_state.get()
+    }
+
+    fn utc(&self) -> Option<u32> {
+        self.utc.get()
+    }
+
+    fn net_energy(&self) -> i64 {
+        self.energy.get()
     }
 
     fn abs_min_power(&self) -> i64 {
@@ -156,13 +173,13 @@ impl DemHooks for Esa {
     fn adjust_start_time(
         &self,
         requested_start_time: u32,
-        _cause: AdjustmentCauseEnum,
+        cause: AdjustmentCauseEnum,
     ) -> Result<(), Status> {
         self.with_forecast(|f| {
             let span = f.end_time - f.start_time;
             f.start_time = requested_start_time;
             f.end_time = requested_start_time + span;
-            f.adjusted = true;
+            f.adjusted_for = Some(cause);
         });
         Ok(())
     }
@@ -180,12 +197,12 @@ impl DemHooks for Esa {
     fn modify_forecast(
         &self,
         adjustments: &[SlotAdjustmentStruct],
-        _cause: AdjustmentCauseEnum,
+        cause: AdjustmentCauseEnum,
     ) -> Result<(), Status> {
         self.modifications.borrow_mut().push(adjustments.len());
         self.with_forecast(|f| {
             f.forecast_id += 1;
-            f.adjusted = true;
+            f.adjusted_for = Some(cause);
         });
         Ok(())
     }
@@ -193,16 +210,16 @@ impl DemHooks for Esa {
     fn constraint_based_forecast(
         &self,
         constraints: &[ConstraintsStruct],
-        _cause: AdjustmentCauseEnum,
+        cause: AdjustmentCauseEnum,
     ) -> Result<(), Status> {
         self.constraints.borrow_mut().push(constraints.len());
-        self.with_forecast(|f| f.adjusted = true);
+        self.with_forecast(|f| f.adjusted_for = Some(cause));
         Ok(())
     }
 
     fn cancel_adjustments(&self) -> Result<(), Status> {
         self.cancels.set(self.cancels.get() + 1);
-        self.with_forecast(|f| f.adjusted = false);
+        self.with_forecast(|f| f.adjusted_for = None);
         Ok(())
     }
 }
@@ -222,6 +239,41 @@ const ALL: u32 = PA | PFR | STA | PAU | FA | CON;
 struct Device<'a> {
     node: Node<'a>,
     cluster: DeviceEnergyManagement<'a, Esa>,
+    /// What it raised and no test has looked at yet.
+    log: RefCell<Vec<Event>>,
+    now: Cell<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Event {
+    PowerAdjustStart,
+    PowerAdjustEnd(CauseEnum),
+    Paused,
+    Resumed(CauseEnum),
+}
+
+impl Device<'_> {
+    /// Gives the cluster its turn at `now`.
+    fn poll(&self, now: Instant) {
+        self.now.set(now);
+        let raised = common::events(&self.cluster, now);
+        self.log.borrow_mut().extend(raised.iter().map(|event| {
+            if event.is::<PowerAdjustStartEvent>() {
+                Event::PowerAdjustStart
+            } else if event.is::<PausedEvent>() {
+                Event::Paused
+            } else if event.is::<ResumedEvent>() {
+                Event::Resumed(event.get::<ResumedEvent>().cause)
+            } else {
+                Event::PowerAdjustEnd(event.get::<PowerAdjustEndEvent>().cause)
+            }
+        }));
+    }
+
+    fn take_events(&self) -> Vec<Event> {
+        self.poll(self.now.get());
+        self.log.take()
+    }
 }
 
 fn device(esa: &Esa, feature_map: u32) -> Device<'_> {
@@ -234,10 +286,13 @@ fn device(esa: &Esa, feature_map: u32) -> Device<'_> {
     Device {
         node: Node::new(endpoints),
         cluster: DeviceEnergyManagement::new(esa, feature_map),
+        log: RefCell::default(),
+        now: Cell::new(at(0)),
     }
 }
 
 fn invoke(device: &Device<'_>, command: u32, fields: Option<&[u8]>, now: Instant) -> Status {
+    device.now.set(now);
     let data = CommandData {
         fields,
         ..CommandData::new(CommandPath::command(1, dem::ID, command))
@@ -307,8 +362,10 @@ fn constraints(count: usize, cause: AdjustmentCauseEnum) -> Vec<u8> {
     w.start_array(Tag::Context(0)).unwrap();
     for index in 0..count {
         w.start_structure(Tag::Anonymous).unwrap();
-        w.unsigned(Tag::Context(0), 10_000 + index as u64).unwrap();
+        w.unsigned(Tag::Context(0), 10_000 + 3_600 * index as u64)
+            .unwrap();
         w.unsigned(Tag::Context(1), 3_600).unwrap();
+        w.signed(Tag::Context(2), 2_000_000).unwrap();
         w.end_container().unwrap();
     }
     w.end_container().unwrap();
@@ -465,8 +522,10 @@ fn the_opt_out_is_per_reason_not_a_switch() {
         ),
         Status::Success
     );
-    device.cluster.abort(CauseEnum::UserOptOut);
-    device.cluster.take_events();
+    assert_eq!(
+        invoke(&device, dem::CANCEL_POWER_ADJUST_REQUEST, None, at(0)),
+        Status::Success
+    );
 
     esa.opt_out.set(OptOutStateEnum::GridOptOut);
     assert_eq!(
@@ -487,8 +546,10 @@ fn the_opt_out_is_per_reason_not_a_switch() {
         ),
         Status::Success
     );
-    device.cluster.abort(CauseEnum::UserOptOut);
-    device.cluster.take_events();
+    assert_eq!(
+        invoke(&device, dem::CANCEL_POWER_ADJUST_REQUEST, None, at(0)),
+        Status::Success
+    );
 
     esa.opt_out.set(OptOutStateEnum::OptOut);
     for cause in [LOCAL, GRID] {
@@ -552,18 +613,15 @@ fn an_adjustment_within_the_advertised_range_is_accepted() {
         PowerAdjustReasonEnum::LocalOptimizationAdjustment
     );
     assert_eq!(*esa.adjusts.borrow(), vec![(3_000_000, 300, LOCAL)]);
-    assert_eq!(
-        device.cluster.take_events().as_slice(),
-        &[Event::PowerAdjustStart]
-    );
+    assert_eq!(device.take_events().as_slice(), &[Event::PowerAdjustStart]);
 
     // §9.2.9.1.4: "After the elapsed duration, the ESA SHALL revert to normal (or idle) power
     // levels ... with a cause code to indicate a 'Normal completion'."
-    assert_eq!(device.cluster.wake_at(), Some(at(300)));
-    device.cluster.poll(at(300));
+    assert_eq!(device.cluster.next_turn(), Some(at(300)));
+    device.poll(at(300));
     assert_eq!(device.cluster.state(), ESAStateEnum::Online);
     assert_eq!(
-        device.cluster.take_events().as_slice(),
+        device.take_events().as_slice(),
         &[Event::PowerAdjustEnd(CauseEnum::NormalCompletion)]
     );
     assert_eq!(*esa.ends.borrow(), vec![CauseEnum::NormalCompletion]);
@@ -632,21 +690,21 @@ fn overlapping_adjustments_emit_one_start_and_one_end() {
             ),
             Status::Success
         );
-        device.cluster.poll(at(tick * 5));
+        device.poll(at(tick * 5));
     }
     assert_eq!(esa.adjusts.borrow().len(), 12, "each was applied");
     assert_eq!(
-        device.cluster.take_events().as_slice(),
+        device.take_events().as_slice(),
         &[Event::PowerAdjustStart],
         "a replacement emitted an event"
     );
 
     // Only the last one's duration ends it.
-    device.cluster.poll(at(55 + 59));
-    assert!(device.cluster.take_events().is_empty());
-    device.cluster.poll(at(55 + 60));
+    device.poll(at(55 + 59));
+    assert!(device.take_events().is_empty());
+    device.poll(at(55 + 60));
     assert_eq!(
-        device.cluster.take_events().as_slice(),
+        device.take_events().as_slice(),
         &[Event::PowerAdjustEnd(CauseEnum::NormalCompletion)]
     );
 }
@@ -694,17 +752,17 @@ fn cancelling_an_adjustment_that_is_not_running_is_invalid_in_state() {
         Some(&power_adjust(3_000_000, 300, LOCAL)),
         at(0),
     );
-    device.cluster.take_events();
+    device.take_events();
     assert_eq!(
         invoke(&device, dem::CANCEL_POWER_ADJUST_REQUEST, None, at(10)),
         Status::Success
     );
     assert_eq!(
-        device.cluster.take_events().as_slice(),
+        device.take_events().as_slice(),
         &[Event::PowerAdjustEnd(CauseEnum::Cancelled)]
     );
     assert_eq!(device.cluster.state(), ESAStateEnum::Online);
-    assert_eq!(device.cluster.wake_at(), None);
+    assert_eq!(device.cluster.next_turn(), None);
 }
 
 #[test]
@@ -721,12 +779,11 @@ fn a_user_opting_out_mid_adjustment_ends_it_with_the_right_cause() {
         Some(&power_adjust(3_000_000, 3_600, LOCAL)),
         at(0),
     );
-    device.cluster.take_events();
+    device.take_events();
 
     esa.opt_out.set(OptOutStateEnum::OptOut);
-    device.cluster.abort(CauseEnum::UserOptOut);
     assert_eq!(
-        device.cluster.take_events().as_slice(),
+        device.take_events().as_slice(),
         &[Event::PowerAdjustEnd(CauseEnum::UserOptOut)]
     );
     assert_eq!(device.cluster.state(), ESAStateEnum::Online);
@@ -750,15 +807,15 @@ fn a_pause_runs_for_its_duration_and_resumes_itself() {
         Status::Success
     );
     assert_eq!(device.cluster.state(), ESAStateEnum::Paused);
-    assert_eq!(device.cluster.take_events().as_slice(), &[Event::Paused]);
+    assert_eq!(device.take_events().as_slice(), &[Event::Paused]);
     assert_eq!(*esa.pauses.borrow(), vec![300]);
 
-    device.cluster.poll(at(299));
+    device.poll(at(299));
     assert_eq!(device.cluster.state(), ESAStateEnum::Paused);
-    device.cluster.poll(at(300));
+    device.poll(at(300));
     assert_eq!(device.cluster.state(), ESAStateEnum::Online);
     assert_eq!(
-        device.cluster.take_events().as_slice(),
+        device.take_events().as_slice(),
         &[Event::Resumed(CauseEnum::NormalCompletion)]
     );
     assert_eq!(esa.resumes.get(), 1);
@@ -777,7 +834,7 @@ fn a_second_pause_extends_the_timer_rather_than_replacing_it() {
         Some(&two_fields(300, LOCAL)),
         at(0),
     );
-    device.cluster.take_events();
+    device.take_events();
     assert_eq!(
         invoke(
             &device,
@@ -788,14 +845,14 @@ fn a_second_pause_extends_the_timer_rather_than_replacing_it() {
         Status::Success
     );
     // No second `Paused` event: the appliance never left the state.
-    assert!(device.cluster.take_events().is_empty());
-    device.cluster.poll(at(300));
+    assert!(device.take_events().is_empty());
+    device.poll(at(300));
     assert_eq!(
         device.cluster.state(),
         ESAStateEnum::Paused,
         "the timer was replaced"
     );
-    device.cluster.poll(at(420));
+    device.poll(at(420));
     assert_eq!(device.cluster.state(), ESAStateEnum::Online);
 }
 
@@ -857,14 +914,14 @@ fn resuming_when_not_paused_is_invalid_in_state() {
         Some(&two_fields(300, LOCAL)),
         at(0),
     );
-    device.cluster.take_events();
+    device.take_events();
     assert_eq!(
         invoke(&device, dem::RESUME_REQUEST, None, at(30)),
         Status::Success
     );
     assert_eq!(device.cluster.state(), ESAStateEnum::Online);
     assert_eq!(
-        device.cluster.take_events().as_slice(),
+        device.take_events().as_slice(),
         &[Event::Resumed(CauseEnum::Cancelled)]
     );
 }
@@ -1111,4 +1168,198 @@ fn the_fixed_attributes_come_from_the_appliance() {
         read(&device, dem::OPT_OUT_STATE),
         i64::from(OptOutStateEnum::NoOptOut.value())
     );
+}
+
+// --- Ends, energy and time ---------------------------------------------------------------------
+
+#[test]
+fn an_adjustments_end_says_how_long_it_ran_and_what_it_used() {
+    let esa = Esa::default();
+    let device = device(&esa, ALL);
+    invoke(
+        &device,
+        dem::POWER_ADJUST_REQUEST,
+        Some(&power_adjust(3_000_000, 300, LOCAL)),
+        at(0),
+    );
+    // A replacement carries on the same adjustment.
+    esa.energy.set(1_500);
+    invoke(
+        &device,
+        dem::POWER_ADJUST_REQUEST,
+        Some(&power_adjust(3_000_000, 300, LOCAL)),
+        at(100),
+    );
+    esa.energy.set(-250);
+    let raised = common::events(&device.cluster, at(400));
+    let end: PowerAdjustEndEvent = raised.last().unwrap().get();
+    assert_eq!(end.cause, CauseEnum::NormalCompletion);
+    assert_eq!(end.duration, 400);
+    assert_eq!(
+        end.energy_use, -1_250,
+        "imported less exported since it began"
+    );
+}
+
+#[test]
+fn a_fault_ends_what_was_running() {
+    let esa = Esa::default();
+    let device = device(&esa, ALL);
+    invoke(
+        &device,
+        dem::POWER_ADJUST_REQUEST,
+        Some(&power_adjust(3_000_000, 300, LOCAL)),
+        at(0),
+    );
+    device.take_events();
+    esa.base_state.set(ESAStateEnum::Fault);
+    device.poll(at(5));
+    assert_eq!(
+        device.take_events(),
+        [Event::PowerAdjustEnd(CauseEnum::Fault)]
+    );
+    assert_eq!(device.cluster.next_turn(), None);
+}
+
+#[test]
+fn an_opt_out_ends_only_what_it_forbids() {
+    let esa = Esa::default();
+    let device = device(&esa, ALL);
+    invoke(
+        &device,
+        dem::POWER_ADJUST_REQUEST,
+        Some(&power_adjust(3_000_000, 300, LOCAL)),
+        at(0),
+    );
+    device.take_events();
+    esa.opt_out.set(OptOutStateEnum::GridOptOut);
+    device.poll(at(5));
+    assert!(device.take_events().is_empty());
+    assert_eq!(device.cluster.state(), ESAStateEnum::PowerAdjustActive);
+}
+
+#[test]
+fn an_opt_out_withdraws_a_plan_made_for_that_reason() {
+    // §9.2.8.8: "as if it had received a CancelRequest command".
+    let esa = Esa::default();
+    let device = device(&esa, ALL);
+    invoke(
+        &device,
+        dem::START_TIME_ADJUST_REQUEST,
+        Some(&two_fields(20_000, GRID)),
+        at(0),
+    );
+    esa.opt_out.set(OptOutStateEnum::LocalOptOut);
+    device.poll(at(5));
+    assert_eq!(esa.cancels.get(), 0);
+    esa.opt_out.set(OptOutStateEnum::GridOptOut);
+    device.poll(at(6));
+    device.poll(at(7));
+    assert_eq!(esa.cancels.get(), 1, "once");
+}
+
+#[test]
+fn a_request_about_the_future_needs_a_clock() {
+    let esa = Esa::default();
+    let device = device(&esa, ALL);
+    let start = two_fields(20_000, LOCAL);
+    let plan = constraints(1, LOCAL);
+    esa.utc.set(None);
+    for (command, fields) in [
+        (dem::START_TIME_ADJUST_REQUEST, &start),
+        (dem::REQUEST_CONSTRAINT_BASED_FORECAST, &plan),
+    ] {
+        assert_eq!(
+            invoke(&device, command, Some(fields), at(0)),
+            Status::Failure
+        );
+    }
+    // The plan began at 10 000, so there is nothing left to move, and a constraint at 10 000 is
+    // in the past.
+    esa.utc.set(Some(12_000));
+    assert_eq!(
+        invoke(&device, dem::START_TIME_ADJUST_REQUEST, Some(&start), at(0)),
+        Status::Failure
+    );
+    assert_eq!(
+        invoke(
+            &device,
+            dem::REQUEST_CONSTRAINT_BASED_FORECAST,
+            Some(&plan),
+            at(0)
+        ),
+        Status::ConstraintError
+    );
+}
+
+#[test]
+fn a_paused_appliance_refuses_an_adjustment() {
+    // §9.2.9.1.4: the ESAState has to be Online, and a pause is not that.
+    let esa = Esa::default();
+    let device = device(&esa, ALL);
+    invoke(
+        &device,
+        dem::PAUSE_REQUEST,
+        Some(&two_fields(300, LOCAL)),
+        at(0),
+    );
+    let answer = invoke(
+        &device,
+        dem::POWER_ADJUST_REQUEST,
+        Some(&power_adjust(3_000_000, 60, LOCAL)),
+        at(1),
+    );
+    assert_ne!(answer, Status::Success);
+    assert!(esa.adjusts.borrow().is_empty());
+}
+
+#[test]
+fn a_start_time_that_has_passed_is_refused() {
+    let esa = Esa::default();
+    let mut forecast = esa.forecast.get().unwrap();
+    forecast.earliest_start_time = None;
+    esa.forecast.set(Some(forecast));
+    let device = device(&esa, ALL);
+    assert_eq!(
+        invoke(
+            &device,
+            dem::START_TIME_ADJUST_REQUEST,
+            Some(&two_fields(0, LOCAL)),
+            at(0)
+        ),
+        Status::ConstraintError
+    );
+}
+
+#[test]
+fn constraints_that_overlap_are_refused() {
+    // The second period starts one second before the first ends.
+    let esa = Esa::default();
+    let device = device(&esa, ALL);
+    let mut buf = [0u8; 128];
+    let mut w = TlvWriter::new_in(&mut buf, ContainerKind::Structure);
+    w.start_structure(Tag::Context(1)).unwrap();
+    w.start_array(Tag::Context(0)).unwrap();
+    for start in [20_000, 23_599] {
+        w.start_structure(Tag::Anonymous).unwrap();
+        w.unsigned(Tag::Context(0), start).unwrap();
+        w.unsigned(Tag::Context(1), 3_600).unwrap();
+        w.signed(Tag::Context(2), 2_000_000).unwrap();
+        w.end_container().unwrap();
+    }
+    w.end_container().unwrap();
+    w.unsigned(Tag::Context(1), u64::from(LOCAL.value()))
+        .unwrap();
+    w.end_container().unwrap();
+    let fields = w.finish().unwrap();
+    assert_eq!(
+        invoke(
+            &device,
+            dem::REQUEST_CONSTRAINT_BASED_FORECAST,
+            Some(fields),
+            at(0)
+        ),
+        Status::ConstraintError
+    );
+    assert!(esa.constraints.borrow().is_empty());
 }

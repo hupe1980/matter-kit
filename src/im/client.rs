@@ -31,7 +31,7 @@
 //! is how each block says which it is.
 
 use crate::error::{Error, ErrorCode, Result, bail};
-use crate::im::ib::AttributeReport;
+use crate::im::ib::{AttributeReport, EventReport};
 use crate::im::message::ReportData;
 use crate::tlv::{ContainerKind, TlvReader, Value};
 
@@ -48,18 +48,36 @@ const END_OF_CONTAINER: u8 = 0x18;
 /// definition larger than any single message, or it would not have been chunked.
 #[derive(Debug)]
 pub struct ReportAssembler<const N: usize> {
-    /// A real `Array` element: the header, then every member seen so far, then — once the
-    /// last chunk has arrived — its end-of-container.
+    /// Two whole `Array` elements, the attribute reports and then the event reports, each closed
+    /// once the last chunk has arrived.
     ///
     /// Storing the members bare would be smaller and wrong: §A.1 says "all valid TLV
     /// encodings consist of a single top-level element", so a bare run of members is not TLV
-    /// anything can read, and [`ReportAssembler::assembled`] promises bytes that can be
+    /// anything can read, and [`ReportAssembler::attribute_bytes`] promises bytes that can be
     /// forwarded without looking.
     buf: [u8; N],
+    /// Where the attribute reports end and the event reports begin.
+    split: usize,
     len: usize,
     subscription_id: Option<u32>,
     chunks: usize,
-    complete: bool,
+    state: State,
+}
+
+/// How far an answer has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Open,
+    Complete,
+    /// A chunk could not be kept, so what is here is not the answer.
+    Failed,
+}
+
+/// Which of the two arrays of a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Attributes,
+    Events,
 }
 
 impl<const N: usize> Default for ReportAssembler<N> {
@@ -72,30 +90,37 @@ impl<const N: usize> ReportAssembler<N> {
     /// An empty assembler.
     #[must_use]
     pub const fn new() -> Self {
+        const {
+            assert!(N >= 4, "an assembler must hold two empty arrays");
+        }
         let mut buf = [0u8; N];
         buf[0] = ANONYMOUS_ARRAY;
+        buf[1] = ANONYMOUS_ARRAY;
         Self {
             buf,
-            len: 1,
+            split: 1,
+            len: 2,
             subscription_id: None,
             chunks: 0,
-            complete: false,
+            state: State::Open,
         }
     }
 
     /// Forgets everything, for the next read on the same buffer.
     pub const fn reset(&mut self) {
         self.buf[0] = ANONYMOUS_ARRAY;
-        self.len = 1;
+        self.buf[1] = ANONYMOUS_ARRAY;
+        self.split = 1;
+        self.len = 2;
         self.subscription_id = None;
         self.chunks = 0;
-        self.complete = false;
+        self.state = State::Open;
     }
 
-    /// Whether the last chunk has arrived.
+    /// Whether the last chunk has arrived, and every one before it was kept.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
-        self.complete
+        matches!(self.state, State::Complete)
     }
 
     /// How many messages the answer took.
@@ -115,14 +140,16 @@ impl<const N: usize> ReportAssembler<N> {
     /// `false` means another `ReportData` is coming — and that the server is waiting for a
     /// `StatusResponse` before it sends one (§10.2.3).
     ///
-    /// [`ErrorCode::NoSpace`] means the answer is larger than `N`. Nothing partial is kept:
-    /// half a report is not a smaller report, it is a wrong one.
+    /// [`ErrorCode::NoSpace`] means the answer is larger than `N`. After any error the answer has
+    /// a hole in it, so every further chunk is refused with [`ErrorCode::InvalidState`] until
+    /// [`reset`](Self::reset): the last chunk of a broken answer must not make it look whole.
     pub fn push(&mut self, report: &ReportData<'_>) -> Result<bool> {
-        if self.complete {
-            // A chunk after the last one is not part of this answer. Accepting it would
+        if self.state != State::Open {
+            // A chunk after the last one is not part of this answer either. Accepting it would
             // silently splice two reports together.
             bail!(InvalidState)
         }
+        self.state = State::Failed;
         // §8.5.3.2 requires every report of one subscription to carry the same id; a change
         // mid-answer means these are not chunks of the same thing.
         match (self.subscription_id, report.subscription_id) {
@@ -132,23 +159,29 @@ impl<const N: usize> ReportAssembler<N> {
         }
 
         if let Some(bytes) = report.attribute_reports_bytes() {
-            self.append_members(bytes)?;
+            self.append_members(Part::Attributes, bytes)?;
+        }
+        if let Some(bytes) = report.event_reports_bytes() {
+            self.append_members(Part::Events, bytes)?;
         }
 
         self.chunks = self.chunks.saturating_add(1);
-        if !report.more_chunked_messages {
-            self.push_byte(END_OF_CONTAINER)?;
-            self.complete = true;
+        if report.more_chunked_messages {
+            self.state = State::Open;
+        } else {
+            self.insert(Part::Attributes, &[END_OF_CONTAINER], 0)?;
+            self.insert(Part::Events, &[END_OF_CONTAINER], 0)?;
+            self.state = State::Complete;
         }
-        Ok(self.complete)
+        Ok(self.is_complete())
     }
 
-    /// Copies each member of a captured `AttributeReports` array into the accumulator.
+    /// Copies each member of a captured array into the accumulator.
     ///
     /// Member by member rather than wholesale, because each chunk carries a *complete* array
     /// element — header and end-of-container included — and concatenating two of those would
     /// produce two arrays rather than one.
-    fn append_members(&mut self, array: &[u8]) -> Result<()> {
+    fn append_members(&mut self, part: Part, array: &[u8]) -> Result<()> {
         let mut reader = TlvReader::new_in(array, ContainerKind::Structure);
         let Some(head) = reader.next_element()? else {
             bail!(TlvTruncated)
@@ -165,257 +198,119 @@ impl<const N: usize> ReportAssembler<N> {
                 return Ok(());
             }
             reader.skip_value(&element)?;
-            let member = reader.slice_from(start)?;
-            let end = self
-                .len
-                .checked_add(member.len())
-                // One byte is always reserved for the end-of-container, so a report that
-                // exactly fills the buffer still closes.
-                .and_then(|end| (end < N).then_some(end))
-                .ok_or(Error::new(ErrorCode::NoSpace))?;
-            let Some(slot) = self.buf.get_mut(self.len..end) else {
-                bail!(NoSpace)
-            };
-            slot.copy_from_slice(member);
-            self.len = end;
+            // Both arrays still have to be closed, so a report that exactly fills the buffer is
+            // one that leaves room for that.
+            self.insert(part, reader.slice_from(start)?, 2)?;
         }
     }
 
-    fn push_byte(&mut self, byte: u8) -> Result<()> {
-        let Some(slot) = self.buf.get_mut(self.len) else {
+    /// Puts `bytes` at the end of one array, leaving at least `spare` octets free.
+    fn insert(&mut self, part: Part, bytes: &[u8], spare: usize) -> Result<()> {
+        let len = self
+            .len
+            .checked_add(bytes.len())
+            .filter(|len| len.checked_add(spare).is_some_and(|len| len <= N))
+            .ok_or(Error::new(ErrorCode::NoSpace))?;
+        let at = match part {
+            Part::Attributes => self.split,
+            Part::Events => self.len,
+        };
+        let end = at.saturating_add(bytes.len());
+        self.buf.copy_within(at..self.len, end);
+        let Some(slot) = self.buf.get_mut(at..end) else {
             bail!(NoSpace)
         };
-        *slot = byte;
-        self.len = self.len.saturating_add(1);
+        slot.copy_from_slice(bytes);
+        if part == Part::Attributes {
+            self.split = end;
+        }
+        self.len = len;
         Ok(())
     }
 
-    /// Every attribute report the answer carried, in the order it arrived.
+    /// Every attribute report the answer carried, in the order it arrived. Empty until
+    /// [`is_complete`](Self::is_complete).
     ///
     /// Order is part of the answer: §10.6.4.3.1's list encoding is a clearing block followed
     /// by its items, and reordering them would change what the list means.
-    pub fn reports(&self) -> Reports<'_> {
-        let mut reader = TlvReader::new(self.assembled());
-        // Step over the array header. An incomplete answer has no end-of-container yet, so
-        // this is also where an iteration before the last chunk stops being meaningful.
+    pub fn attributes(&self) -> Reports<'_, AttributeReport<'_>> {
+        Reports::new(self.attribute_bytes(), AttributeReport::decode)
+    }
+
+    /// Every event report the answer carried, in the order it arrived. Empty until
+    /// [`is_complete`](Self::is_complete).
+    pub fn events(&self) -> Reports<'_, EventReport<'_>> {
+        Reports::new(self.event_bytes(), EventReport::decode)
+    }
+
+    /// The attribute reports as one `Array` element, forwardable verbatim — a bridge relaying a
+    /// report it does not understand needs exactly this. Empty until
+    /// [`is_complete`](Self::is_complete).
+    #[must_use]
+    pub fn attribute_bytes(&self) -> &[u8] {
+        self.whole(0..self.split)
+    }
+
+    /// The event reports as one `Array` element, like
+    /// [`attribute_bytes`](Self::attribute_bytes).
+    #[must_use]
+    pub fn event_bytes(&self) -> &[u8] {
+        self.whole(self.split..self.len)
+    }
+
+    fn whole(&self, range: core::ops::Range<usize>) -> &[u8] {
+        if self.is_complete() {
+            self.buf.get(range).unwrap_or(&[])
+        } else {
+            &[]
+        }
+    }
+}
+
+/// The reports of an assembled answer, decoded one at a time.
+#[derive(Debug)]
+pub struct Reports<'a, T> {
+    reader: TlvReader<'a>,
+    decode: fn(&mut TlvReader<'a>) -> Result<T>,
+    done: bool,
+}
+
+impl<'a, T> Reports<'a, T> {
+    fn new(array: &'a [u8], decode: fn(&mut TlvReader<'a>) -> Result<T>) -> Self {
+        let mut reader = TlvReader::new(array);
         let opened = matches!(
             reader.next_element(),
             Ok(Some(element)) if element.value.container() == Some(ContainerKind::Array)
         );
-        Reports {
+        Self {
             reader,
+            decode,
             done: !opened,
         }
     }
 
-    /// The assembled answer as one `Array` element.
-    ///
-    /// Valid TLV once [`ReportAssembler::is_complete`], and forwardable verbatim — a bridge
-    /// relaying a report it does not understand needs exactly this.
-    #[must_use]
-    pub fn assembled(&self) -> &[u8] {
-        self.buf.get(..self.len).unwrap_or(&[])
+    fn step(&mut self) -> Result<Option<T>> {
+        let Some(element) = self.reader.next_element()? else {
+            return Ok(None);
+        };
+        match element.value.container() {
+            _ if element.value == Value::EndOfContainer => Ok(None),
+            Some(ContainerKind::Structure) => (self.decode)(&mut self.reader).map(Some),
+            _ => bail!(TlvWrongType),
+        }
     }
 }
 
-/// The attribute reports of an assembled answer, decoded one at a time.
-#[derive(Debug)]
-pub struct Reports<'a> {
-    reader: TlvReader<'a>,
-    done: bool,
-}
-
-impl<'a> Iterator for Reports<'a> {
-    type Item = Result<AttributeReport<'a>>;
+impl<T> Iterator for Reports<'_, T> {
+    type Item = Result<T>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
             return None;
         }
-        let element = match self.reader.next_element() {
-            Ok(Some(element)) => element,
-            Ok(None) => {
-                self.done = true;
-                return None;
-            }
-            Err(e) => {
-                self.done = true;
-                return Some(Err(e));
-            }
-        };
-        if element.value == Value::EndOfContainer {
-            self.done = true;
-            return None;
-        }
-        if element.value.container() != Some(ContainerKind::Structure) {
-            self.done = true;
-            return Some(Err(Error::new(ErrorCode::TlvWrongType)));
-        }
-        match AttributeReport::decode(&mut self.reader) {
-            Ok(report) => Some(Ok(report)),
-            Err(e) => {
-                self.done = true;
-                Some(Err(e))
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::im::ib::AttributeData;
-    use crate::im::{AttributePath, encode_report_data};
-    use crate::tlv::{Tag, TlvWriter};
-
-    /// Builds a `ReportData` carrying `values` for attributes `first..`.
-    fn chunk(buf: &mut [u8], first: u32, values: &[u64], more: bool) -> usize {
-        let mut value_bufs: heapless::Vec<heapless::Vec<u8, 16>, 8> = heapless::Vec::new();
-        for value in values {
-            let mut scratch = [0u8; 16];
-            let mut w = TlvWriter::new_in(&mut scratch, ContainerKind::Structure);
-            w.unsigned(Tag::Context(2), *value).expect("value");
-            let encoded = w.finish().expect("finish");
-            value_bufs
-                .push(heapless::Vec::from_slice(encoded).expect("fits"))
-                .expect("fits");
-        }
-        let reports: heapless::Vec<AttributeReport<'_>, 8> = values
-            .iter()
-            .enumerate()
-            .map(|(index, _)| {
-                AttributeReport::Data(AttributeData {
-                    data_version: Some(1),
-                    path: AttributePath::attribute(1, 0x0006, first + index as u32),
-                    data: &value_bufs[index],
-                })
-            })
-            .collect();
-        let bytes = encode_report_data(buf, None, reports, more, false).expect("encode");
-        bytes.len()
-    }
-
-    #[test]
-    fn a_report_split_across_messages_comes_back_whole_and_in_order() {
-        let mut assembler = ReportAssembler::<512>::new();
-
-        let mut first = [0u8; 256];
-        let n = chunk(&mut first, 0, &[10, 11], true);
-        let report = ReportData::decode(&first[..n]).expect("decode");
-        assert!(
-            !assembler.push(&report).expect("push"),
-            "more is coming, and the server is waiting for a StatusResponse"
-        );
-
-        let mut second = [0u8; 256];
-        let n = chunk(&mut second, 2, &[12], false);
-        let report = ReportData::decode(&second[..n]).expect("decode");
-        assert!(assembler.push(&report).expect("push"), "the last chunk");
-
-        assert!(assembler.is_complete());
-        assert_eq!(assembler.chunks(), 2);
-
-        let paths: heapless::Vec<u32, 8> = assembler
-            .reports()
-            .map(|r| r.expect("decode").path().attribute.expect("concrete"))
-            .collect();
-        assert_eq!(
-            paths.as_slice(),
-            &[0, 1, 2],
-            "every block, in the order it arrived — order is part of the answer"
-        );
-    }
-
-    #[test]
-    fn a_single_message_answer_is_complete_at_once() {
-        let mut assembler = ReportAssembler::<256>::new();
-        let mut buf = [0u8; 256];
-        let n = chunk(&mut buf, 0, &[42], false);
-        let report = ReportData::decode(&buf[..n]).expect("decode");
-        assert!(assembler.push(&report).expect("push"));
-        assert_eq!(assembler.chunks(), 1);
-        assert_eq!(assembler.reports().count(), 1);
-    }
-
-    #[test]
-    fn an_answer_larger_than_the_buffer_is_refused_rather_than_truncated() {
-        // Half a report is not a smaller report, it is a wrong one — and a client that kept
-        // the fraction would have no way to tell.
-        let mut assembler = ReportAssembler::<24>::new();
-        let mut buf = [0u8; 256];
-        let n = chunk(&mut buf, 0, &[1, 2, 3, 4], false);
-        let report = ReportData::decode(&buf[..n]).expect("decode");
-        assert_eq!(
-            assembler.push(&report).map_err(|e| e.code()),
-            Err(ErrorCode::NoSpace)
-        );
-    }
-
-    #[test]
-    fn a_chunk_after_the_last_one_is_refused() {
-        // Accepting it would splice two separate answers into one.
-        let mut assembler = ReportAssembler::<256>::new();
-        let mut buf = [0u8; 256];
-        let n = chunk(&mut buf, 0, &[1], false);
-        let report = ReportData::decode(&buf[..n]).expect("decode");
-        assert!(assembler.push(&report).expect("push"));
-        assert_eq!(
-            assembler.push(&report).map_err(|e| e.code()),
-            Err(ErrorCode::InvalidState)
-        );
-    }
-
-    #[test]
-    fn chunks_of_two_different_subscriptions_are_not_spliced_together() {
-        // §8.5.3.2 requires every report of one subscription to carry the same id, so a
-        // change mid-answer means these are not chunks of the same thing.
-        let mut assembler = ReportAssembler::<512>::new();
-        let mut first = [0u8; 256];
-        let mut scratch = [0u8; 16];
-        let mut w = TlvWriter::new_in(&mut scratch, ContainerKind::Structure);
-        w.unsigned(Tag::Context(2), 1).expect("value");
-        let value = w.finish().expect("finish").to_vec();
-        let report = AttributeReport::Data(AttributeData {
-            data_version: Some(1),
-            path: AttributePath::attribute(1, 0x0006, 0),
-            data: &value,
-        });
-        let bytes = encode_report_data(&mut first, Some(7), [report], true, false).expect("encode");
-        let len = bytes.len();
-        let decoded = ReportData::decode(&first[..len]).expect("decode");
-        assert!(!assembler.push(&decoded).expect("push"));
-        assert_eq!(assembler.subscription_id(), Some(7));
-
-        let mut second = [0u8; 256];
-        let report = AttributeReport::Data(AttributeData {
-            data_version: Some(1),
-            path: AttributePath::attribute(1, 0x0006, 1),
-            data: &value,
-        });
-        let bytes =
-            encode_report_data(&mut second, Some(9), [report], false, false).expect("encode");
-        let len = bytes.len();
-        let decoded = ReportData::decode(&second[..len]).expect("decode");
-        assert_eq!(
-            assembler.push(&decoded).map_err(|e| e.code()),
-            Err(ErrorCode::InvalidState),
-            "a different subscription id is a different answer"
-        );
-    }
-
-    #[test]
-    fn reset_makes_it_usable_for_the_next_read() {
-        let mut assembler = ReportAssembler::<256>::new();
-        let mut buf = [0u8; 256];
-        let n = chunk(&mut buf, 0, &[1], false);
-        let report = ReportData::decode(&buf[..n]).expect("decode");
-        assembler.push(&report).expect("push");
-        assembler.reset();
-        assert!(!assembler.is_complete());
-        assert_eq!(assembler.chunks(), 0);
-        assert_eq!(assembler.reports().count(), 0);
-        assembler.push(&report).expect("usable again");
-        assert!(assembler.is_complete());
+        let next = self.step().transpose();
+        self.done = !matches!(next, Some(Ok(_)));
+        next
     }
 }
 
@@ -517,3 +412,185 @@ impl Subscription {
 /// one MRP retransmission cycle over a sleepy network, which is the case that makes an exact
 /// deadline wrong.
 pub const LIVENESS_MARGIN: crate::platform::Duration = crate::platform::Duration::from_secs(10);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::im::ib::AttributeData;
+    use crate::im::{AttributePath, encode_report_data};
+    use crate::tlv::{Tag, TlvWriter};
+
+    /// Builds a `ReportData` carrying `values` for attributes `first..`.
+    fn chunk(buf: &mut [u8], first: u32, values: &[u64], more: bool) -> usize {
+        let mut value_bufs: heapless::Vec<heapless::Vec<u8, 16>, 8> = heapless::Vec::new();
+        for value in values {
+            let mut scratch = [0u8; 16];
+            let mut w = TlvWriter::new_in(&mut scratch, ContainerKind::Structure);
+            w.unsigned(Tag::Context(2), *value).expect("value");
+            let encoded = w.finish().expect("finish");
+            value_bufs
+                .push(heapless::Vec::from_slice(encoded).expect("fits"))
+                .expect("fits");
+        }
+        let reports: heapless::Vec<AttributeReport<'_>, 8> = values
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                AttributeReport::Data(AttributeData {
+                    data_version: Some(1),
+                    path: AttributePath::attribute(1, 0x0006, first + index as u32),
+                    data: &value_bufs[index],
+                })
+            })
+            .collect();
+        let bytes = encode_report_data(buf, None, reports, more, false).expect("encode");
+        bytes.len()
+    }
+
+    #[test]
+    fn a_report_split_across_messages_comes_back_whole_and_in_order() {
+        let mut assembler = ReportAssembler::<512>::new();
+
+        let mut first = [0u8; 256];
+        let n = chunk(&mut first, 0, &[10, 11], true);
+        let report = ReportData::decode(&first[..n]).expect("decode");
+        assert!(
+            !assembler.push(&report).expect("push"),
+            "more is coming, and the server is waiting for a StatusResponse"
+        );
+
+        let mut second = [0u8; 256];
+        let n = chunk(&mut second, 2, &[12], false);
+        let report = ReportData::decode(&second[..n]).expect("decode");
+        assert!(assembler.push(&report).expect("push"), "the last chunk");
+
+        assert!(assembler.is_complete());
+        assert_eq!(assembler.chunks(), 2);
+
+        let paths: heapless::Vec<u32, 8> = assembler
+            .attributes()
+            .map(|r| r.expect("decode").path().attribute.expect("concrete"))
+            .collect();
+        assert_eq!(
+            paths.as_slice(),
+            &[0, 1, 2],
+            "every block, in the order it arrived — order is part of the answer"
+        );
+    }
+
+    #[test]
+    fn a_single_message_answer_is_complete_at_once() {
+        let mut assembler = ReportAssembler::<256>::new();
+        let mut buf = [0u8; 256];
+        let n = chunk(&mut buf, 0, &[42], false);
+        let report = ReportData::decode(&buf[..n]).expect("decode");
+        assert!(assembler.push(&report).expect("push"));
+        assert_eq!(assembler.chunks(), 1);
+        assert_eq!(assembler.attributes().count(), 1);
+    }
+
+    #[test]
+    fn an_answer_larger_than_the_buffer_is_refused_rather_than_truncated() {
+        // Half a report is not a smaller report, it is a wrong one — and a client that kept
+        // the fraction would have no way to tell.
+        let mut assembler = ReportAssembler::<24>::new();
+        let mut buf = [0u8; 256];
+        let n = chunk(&mut buf, 0, &[1, 2, 3, 4], false);
+        let report = ReportData::decode(&buf[..n]).expect("decode");
+        assert_eq!(
+            assembler.push(&report).map_err(|e| e.code()),
+            Err(ErrorCode::NoSpace)
+        );
+        assert!(!assembler.is_complete());
+    }
+
+    #[test]
+    fn an_answer_with_a_hole_in_it_is_never_complete() {
+        // The chunk that did not fit is followed by a last one that does.
+        let mut assembler = ReportAssembler::<48>::new();
+        let mut buf = [0u8; 256];
+        let n = chunk(&mut buf, 0, &[1, 2, 3, 4], true);
+        let report = ReportData::decode(&buf[..n]).expect("decode");
+        assert_eq!(
+            assembler.push(&report).map_err(|e| e.code()),
+            Err(ErrorCode::NoSpace)
+        );
+        let n = chunk(&mut buf, 4, &[], false);
+        let report = ReportData::decode(&buf[..n]).expect("decode");
+        assert_eq!(
+            assembler.push(&report).map_err(|e| e.code()),
+            Err(ErrorCode::InvalidState)
+        );
+        assert!(!assembler.is_complete());
+        assert_eq!(assembler.attributes().count(), 0);
+        assembler.reset();
+        assert!(assembler.push(&report).expect("usable again"));
+    }
+
+    #[test]
+    fn a_chunk_after_the_last_one_is_refused() {
+        // Accepting it would splice two separate answers into one.
+        let mut assembler = ReportAssembler::<256>::new();
+        let mut buf = [0u8; 256];
+        let n = chunk(&mut buf, 0, &[1], false);
+        let report = ReportData::decode(&buf[..n]).expect("decode");
+        assert!(assembler.push(&report).expect("push"));
+        assert_eq!(
+            assembler.push(&report).map_err(|e| e.code()),
+            Err(ErrorCode::InvalidState)
+        );
+    }
+
+    #[test]
+    fn chunks_of_two_different_subscriptions_are_not_spliced_together() {
+        // §8.5.3.2 requires every report of one subscription to carry the same id, so a
+        // change mid-answer means these are not chunks of the same thing.
+        let mut assembler = ReportAssembler::<512>::new();
+        let mut first = [0u8; 256];
+        let mut scratch = [0u8; 16];
+        let mut w = TlvWriter::new_in(&mut scratch, ContainerKind::Structure);
+        w.unsigned(Tag::Context(2), 1).expect("value");
+        let value = w.finish().expect("finish").to_vec();
+        let report = AttributeReport::Data(AttributeData {
+            data_version: Some(1),
+            path: AttributePath::attribute(1, 0x0006, 0),
+            data: &value,
+        });
+        let bytes = encode_report_data(&mut first, Some(7), [report], true, false).expect("encode");
+        let len = bytes.len();
+        let decoded = ReportData::decode(&first[..len]).expect("decode");
+        assert!(!assembler.push(&decoded).expect("push"));
+        assert_eq!(assembler.subscription_id(), Some(7));
+
+        let mut second = [0u8; 256];
+        let report = AttributeReport::Data(AttributeData {
+            data_version: Some(1),
+            path: AttributePath::attribute(1, 0x0006, 1),
+            data: &value,
+        });
+        let bytes =
+            encode_report_data(&mut second, Some(9), [report], false, false).expect("encode");
+        let len = bytes.len();
+        let decoded = ReportData::decode(&second[..len]).expect("decode");
+        assert_eq!(
+            assembler.push(&decoded).map_err(|e| e.code()),
+            Err(ErrorCode::InvalidState),
+            "a different subscription id is a different answer"
+        );
+    }
+
+    #[test]
+    fn reset_makes_it_usable_for_the_next_read() {
+        let mut assembler = ReportAssembler::<256>::new();
+        let mut buf = [0u8; 256];
+        let n = chunk(&mut buf, 0, &[1], false);
+        let report = ReportData::decode(&buf[..n]).expect("decode");
+        assembler.push(&report).expect("push");
+        assembler.reset();
+        assert!(!assembler.is_complete());
+        assert_eq!(assembler.chunks(), 0);
+        assert_eq!(assembler.attributes().count(), 0);
+        assembler.push(&report).expect("usable again");
+        assert!(assembler.is_complete());
+    }
+}

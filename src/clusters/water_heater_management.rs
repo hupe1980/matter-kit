@@ -32,7 +32,7 @@ use core::cell::{Cell, RefCell};
 use crate::clusters::generated::water_heater_management as spec_water;
 use crate::dm::spec::{Conforming, Optional};
 use crate::dm::{Resolved, ResolvedCommand};
-use crate::im::{ClusterHandler, ClusterId, CommandId, InteractionContext, Status, StatusIb};
+use crate::im::{ClusterHandler, ClusterId, CommandId, InteractionContext, Status, StatusIb, Turn};
 use crate::platform::{Duration, Instant};
 use crate::tlv::{Tag, TlvWriter};
 
@@ -84,7 +84,11 @@ pub trait WaterHeaterHooks {
         0
     }
 
-    /// §9.5.8.1: start heating on the terms in `info`.
+    /// The Thermostat's `MinHeatSetpointLimit` and `MaxHeatSetpointLimit`, in hundredths of a
+    /// degree Celsius, which a `TemporarySetpoint` must respect (§9.5.6.3.4).
+    fn setpoint_limits(&self) -> (i16, i16);
+
+    /// §9.5.8.1: start heating on the terms in `info`, which already meet §9.5.6.3.
     ///
     /// Return `Err(Status::InvalidInState)` when the appliance cannot honour it — §9.5.8.1
     /// names exactly that case: "If the duration field is too short for the water heater to
@@ -96,13 +100,10 @@ pub trait WaterHeaterHooks {
     fn cancel_boost(&self) {}
 }
 
-/// An event this cluster produced, for the device to record in its own store (§7.14).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Event {
-    /// §9.5.9.1 — "generated whenever a Boost command is accepted", carrying the command's own
-    /// fields so a client can see the terms that were accepted rather than the ones it sent.
+/// What happened since the last turn, in order.
+#[derive(Debug, Clone, Copy)]
+enum Event {
     BoostStarted(WaterHeaterBoostInfoStruct),
-    /// §9.5.9.2 — "generated whenever the BoostState transitions from Active to Inactive".
     BoostEnded,
 }
 
@@ -110,6 +111,7 @@ pub enum Event {
 #[derive(Debug)]
 pub struct WaterHeaterManagement<'a, H: WaterHeaterHooks> {
     hooks: &'a H,
+    feature_map: u32,
     heater_types: WaterHeaterHeatSourceBitmap,
     boost: Cell<Option<WaterHeaterBoostInfoStruct>>,
     /// When the running boost's `Duration` runs out.
@@ -118,14 +120,15 @@ pub struct WaterHeaterManagement<'a, H: WaterHeaterHooks> {
 }
 
 impl<'a, H: WaterHeaterHooks> WaterHeaterManagement<'a, H> {
-    /// A cluster over an appliance with the given heat sources.
+    /// A cluster over an appliance with the given features and heat sources.
     ///
     /// `heater_types` is `F` — fixed (§9.5.7.1) — because it is what the tank physically has:
     /// an immersion element, a heat pump, a boiler, or several.
     #[must_use]
-    pub fn new(hooks: &'a H, heater_types: WaterHeaterHeatSourceBitmap) -> Self {
+    pub fn new(hooks: &'a H, feature_map: u32, heater_types: WaterHeaterHeatSourceBitmap) -> Self {
         Self {
             hooks,
+            feature_map,
             heater_types,
             boost: Cell::new(None),
             expires: Cell::new(None),
@@ -163,23 +166,24 @@ impl<'a, H: WaterHeaterHooks> WaterHeaterManagement<'a, H> {
         self.boost.get()
     }
 
-    /// When [`WaterHeaterManagement::poll`] next has something to do.
-    #[must_use]
-    pub fn wake_at(&self) -> Option<Instant> {
-        self.expires.get()
-    }
-
-    /// Ends a boost whose `Duration` has run out.
-    ///
-    /// §9.5.8.1: "or the boost command's duration times out after the specified Duration, then
-    /// BoostState transitions to Inactive". A boost with no end is an immersion heater that
-    /// ignores the tariff it was installed to follow.
-    pub fn poll(&self, now: Instant) {
-        if let Some(expires) = self.expires.get()
-            && now >= expires
-        {
-            self.end();
-        }
+    /// Whether §9.5.6.3 allows these terms on this appliance.
+    fn acceptable(&self, info: &WaterHeaterBoostInfoStruct) -> bool {
+        let percent = self.feature_map & feature::TANK_PERCENT != 0;
+        let (low, high) = self.hooks.setpoint_limits();
+        // "min 1": a boost for no time would expire on the tick it started.
+        info.duration > 0
+            && info
+                .temporary_setpoint
+                .is_none_or(|t| (low..=high).contains(&t))
+            // A target is `TP`'s, and is a percentage.
+            && info.target_percentage.is_none_or(|p| percent && p <= 100)
+            // "This field SHALL be less than or equal to the TargetPercentage field", which is
+            // therefore mandatory with it, and it excludes OneShot: a boost that ends at the
+            // target never reheats.
+            && info.target_reheat.is_none_or(|reheat| {
+                info.target_percentage.is_some_and(|target| reheat <= target)
+                    && info.one_shot != Some(true)
+            })
     }
 
     /// The appliance reached the target by itself — a `OneShot` boost is over (§9.5.8.1).
@@ -201,11 +205,6 @@ impl<'a, H: WaterHeaterHooks> WaterHeaterManagement<'a, H> {
         }
     }
 
-    /// Takes the event records the cluster has produced, for the device's own store.
-    pub fn take_events(&self) -> heapless::Vec<Event, 4> {
-        core::mem::take(&mut self.events.borrow_mut())
-    }
-
     fn push(&self, event: Event) {
         let mut events = self.events.borrow_mut();
         if events.is_full() {
@@ -225,6 +224,27 @@ impl<'a, H: WaterHeaterHooks> WaterHeaterManagement<'a, H> {
 }
 
 impl<H: WaterHeaterHooks> ClusterHandler for WaterHeaterManagement<'_, H> {
+    fn turn(&self, turn: &mut Turn<'_>) {
+        // §9.5.8.1: "or the boost command's duration times out after the specified Duration,
+        // then BoostState transitions to Inactive".
+        if self.expires.get().is_some_and(|at| turn.now() >= at) {
+            self.end();
+        }
+        for event in core::mem::take(&mut *self.events.borrow_mut()) {
+            match event {
+                Event::BoostStarted(boost_info) => {
+                    turn.raise(&spec_water::BoostStartedEvent { boost_info });
+                }
+                Event::BoostEnded => turn.raise(&spec_water::BoostEndedEvent),
+            }
+        }
+        turn.sample(ID);
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        self.expires.get()
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,
@@ -257,23 +277,7 @@ impl<H: WaterHeaterHooks> ClusterHandler for WaterHeaterManagement<'_, H> {
                 let decoded: spec_water::BoostFields =
                     super::decode_fields(fields.ok_or(StatusIb::from(Status::InvalidCommand))?)?;
                 let info = decoded.boost_info;
-                // §9.5.6.3's constraint on `Duration` is "min 1": a boost for no time is not a
-                // boost, and it would expire on the tick it started.
-                if info.duration == 0 {
-                    return Err(Status::ConstraintError.into());
-                }
-                // §9.5.6.3.6: "This field SHALL be less than or equal to the TargetPercentage
-                // field." Reheating to a level above the target would never stop.
-                if let (Some(target), Some(reheat)) = (info.target_percentage, info.target_reheat)
-                    && reheat > target
-                {
-                    return Err(Status::ConstraintError.into());
-                }
-                // Both are percentages; §7.19.2's rule about values a type cannot hold applies
-                // to a `percent` just as much as to an enumeration.
-                if info.target_percentage.is_some_and(|p| p > 100)
-                    || info.target_reheat.is_some_and(|p| p > 100)
-                {
+                if !self.acceptable(&info) {
                     return Err(Status::ConstraintError.into());
                 }
                 // §9.5.8.1: the appliance may refuse, and `INVALID_IN_STATE` is the only code

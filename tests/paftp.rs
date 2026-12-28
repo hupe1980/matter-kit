@@ -100,17 +100,12 @@ fn a_matter_message_crosses_a_paftp_session_in_both_directions() {
 fn a_message_larger_than_one_frame_is_segmented_and_reassembled() {
     // §4.20.3.5's segmentation, which is BTP's — the point of the test is that the *shared*
     // session does it with PAFTP's frame size rather than BTP's.
-    let (mut commissioner, mut device, agreed) = handshake(paftp::DEFAULT_SSI_LENGTH, 4);
-    let segment = agreed.segment_size();
-    assert_eq!(
-        segment, 345,
-        "350 less the PAFTP header, not BTP's ATT_MTU - 3"
-    );
-
+    let (mut commissioner, mut device, _) = handshake(paftp::DEFAULT_SSI_LENGTH, 4);
     let big: Vec<u8> = (0..1500u16).map(|i| (i % 251) as u8).collect();
-    let (got, packets, _) = carry(&mut commissioner, &mut device, &big);
+    let (got, packets, largest) = carry(&mut commissioner, &mut device, &big);
     assert_eq!(got, big);
-    // Five segments of at most 345 octets, plus whatever acknowledgements the window forced.
+    // The first frame is full: 350 octets, the header among them.
+    assert_eq!(largest, 350);
     assert!(
         packets >= 5,
         "1500 octets needs at least five frames, got {packets}"
@@ -122,21 +117,19 @@ fn a_narrow_frame_still_completes() {
     // A chipset that can only manage a small Service Specific Info turns the same message into
     // many more frames, and the receive window closes part way through every one of them. The
     // transfer continues only because §4.20.3.8's stand-alone acknowledgement exists.
-    let (mut commissioner, mut device, agreed) = handshake(64, 2);
-    assert_eq!(agreed.segment_size(), 59);
+    let (mut commissioner, mut device, _) = handshake(64, 2);
 
     let message: Vec<u8> = (0..600u16).map(|i| (i % 251) as u8).collect();
     let (got, packets, largest) = carry(&mut commissioner, &mut device, &message);
     assert_eq!(got, message);
-    assert!(largest <= 64, "no frame exceeds the negotiated length");
+    assert_eq!(largest, 64, "the negotiated length, and no more");
     assert!(packets > 10, "a narrow frame means many of them");
 }
 
 #[test]
 fn the_two_handshakes_are_not_interchangeable() {
-    // Byte for byte the same shape, and a different meaning in the middle: BTP's 16-bit field
-    // is a GATT MTU that three octets come off, PAFTP's is a frame length that five do. Reading
-    // one as the other would negotiate a 350-octet segment over a 23-octet BLE connection.
+    // Byte for byte the same shape, with different limits: a GATT characteristic value holds
+    // 244 octets, a Public Action Frame 350.
     let paf = HandshakeResponse {
         version: paftp::VERSION,
         ssi_length: 350,
@@ -146,13 +139,9 @@ fn the_two_handshakes_are_not_interchangeable() {
     let n = paf.encode(&mut buf).unwrap();
 
     let as_btp = matter_kit::transport::btp::HandshakeResponse::decode(&buf[..n]).unwrap();
-    assert_eq!(as_btp.att_mtu, 350, "the octets are the same");
-    assert_eq!(
-        as_btp.segment_size(),
-        244,
-        "but BTP caps at MAX_SEGMENT and subtracts a GATT header"
-    );
-    assert_eq!(paf.segment_size(), 345, "PAFTP does neither");
+    assert_eq!(as_btp.segment_size, 350, "the octets are the same");
+    assert_eq!(as_btp.params().segment_size, 244);
+    assert_eq!(paf.params().segment_size, 350);
 }
 
 #[test]

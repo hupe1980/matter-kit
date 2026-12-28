@@ -1,36 +1,26 @@
-//! A Matter implementation in Rust: one crate, `no_std`, no allocation, and no runtime of
-//! its own.
+//! A Matter 1.6.1 stack for smart-home devices, bridges and controllers: `no_std`, no heap, and no
+//! async runtime of its own.
 //!
-//! [Matter](https://csa-iot.org/all-solutions/matter/) is the CSA's smart-home standard —
-//! the protocol behind Apple Home, Google Home, Alexa and SmartThings. This crate targets
-//! **Matter 1.6.1** (the 1.6 specification of 2026-06-16, data model 1.6.1) and is built to
-//! be *certifiable* rather than merely interoperable: the same data model the certification
-//! Test Harness reads is the data model this crate is generated from.
+//! [Matter](https://csa-iot.org/all-solutions/matter/) is the smart-home standard of the
+//! Connectivity Standards Alliance. The
+//! [guides](https://hupe1980.github.io/matter-kit) explain it and show how to build a device; the
+//! [status page](https://hupe1980.github.io/matter-kit/docs/status/) says what is supported.
 //!
-//! # Status
+//! # Where to start
 //!
-//! Under construction and pre-1.0. A device can be commissioned into a fabric end to end — over
-//! IPv6, BLE, Wi-Fi PAF or NFC — answer Reads, Writes and Invokes against a `const` data model,
-//! hold subscriptions, enforce §6.6's access control, take part in groupcast, move a firmware
-//! image over BDX and advertise itself over DNS-SD, with [`messaging`] composing the layers so
-//! that a datagram finds its session, exchange and protocol. The CHIP SDK's own `chip-tool`
-//! commissions the `light` example through the whole of §5.5, and eleven of the CSA Test
-//! Harness's certification cases pass against it.
+//! | To | See |
+//! |---|---|
+//! | Run a device | [`node::Runtime`] and [`node::Root`], with `examples/light.rs` |
+//! | Choose and check clusters | [`clusters`] |
+//! | Commission a device | [`commissioning::commissioner`], [`ca`] |
+//! | Find energy devices in a node | [`energy`] |
+//! | Test without a network or a clock | [`platform::sim`] |
 //!
-//! What is missing is most of the application clusters' *behaviour* behind the generated
-//! descriptors, and the facades — `Node::builder`, `Controller` — that would turn the examples'
-//! hand-assembly into three lines. The
-//! [README](https://github.com/hupe1980/matter-kit#status) carries the layer-by-layer table;
-//! each module here states which sections it implements.
+//! # Three rules of the whole crate
 //!
-//! # Three things that shape the whole crate
-//!
-//! **A capacity is declared once, and the specification checks it.** Every table in the stack
-//! — fabrics, sessions, exchanges, subscriptions, access-control entries — is a fixed-capacity
-//! array whose length is its own const parameter, and each one carries a `const` assertion that
-//! the length can keep the promises [`Config`] makes to each fabric. A node that could not pass
-//! certification does not compile, and the failing rule is named in the build error. Two
-//! libraries in one binary cannot fight over it the way they fight over a Cargo feature.
+//! **Table sizes are checked against the specification.** Every table is a fixed-size array whose
+//! length is its own const parameter. One too small for what [`Config`] promises each fabric does
+//! not compile.
 //!
 //! ```compile_fail
 //! use matter_kit::{Config, DefaultConfig, acl::Acl};
@@ -42,35 +32,22 @@
 //! ```
 //! use matter_kit::{Capacity, Config, DefaultConfig, acl::Acl};
 //!
-//! // The defaults are the specification's own minima, so naming none of them is conformant.
+//! // The defaults are the specification's minimum.
 //! let acl: Acl<DefaultConfig> = Acl::new();
 //! assert_eq!(<Acl<DefaultConfig> as Capacity>::PER_FABRIC, DefaultConfig::ACL_ENTRIES_PER_FABRIC);
 //! ```
 //!
-//! **No runtime is chosen for you.** The crate is `async` over [`core::future`] and talks
-//! to the outside world through the traits in [`platform`]: sockets, timers, randomness,
-//! storage, cryptography. No executor crate is in the dependency tree at all; `examples/`
-//! run on a `block_on` of their own. One consequence worth having: every timeout in the
-//! specification — MRP backoff, the fail-safe, an intermittently-connected device's idle
-//! period — is driven by a [`platform::Timer`], so [`platform::sim`] runs an hour-long
-//! scenario in microseconds.
+//! **The platform is yours.** The crate is `async` over [`core::future`] and reaches the outside
+//! through the traits in [`platform`]. Protocol layers take the time as an argument.
 //!
-//! **Nothing panics on network input.** `unwrap`, `expect`, `panic!` and slice indexing
-//! are denied crate-wide; every parser returns [`Error`]. Resource exhaustion is a value
-//! ([`ErrorCode::NoSpace`], [`ErrorCode::Busy`]), so a device that runs out of exchanges
-//! answers rather than aborts.
+//! **Nothing panics on network input.** Parsers return [`Error`]. A full table is a value
+//! ([`ErrorCode::NoSpace`], [`ErrorCode::Busy`]) that becomes an answer on the wire.
 //!
-//! # Commissioning, in miniature
+//! # Example: PASE
 //!
-//! The whole of PASE: a printed passcode becomes three shared keys, without the passcode
-//! ever crossing the wire. Needs the `rustcrypto` feature, which is on by default.
-//!
-//! The salt and iteration count below are the CHIP test vectors, so that this example is the
-//! protocol and nothing else. A product's are neither: §3.9 allows 1 000 to 100 000 iterations
-//! and the floor is what an offline attack on leaked verifier material is priced at, and a salt
-//! shared between devices shares its pre-computation with all of them. Draw the salt per device
-//! at manufacture and put the iteration count well above the minimum — `examples/light` does
-//! both.
+//! A passcode becomes three shared keys without crossing the wire. The salt and the iteration count
+//! are test values. A product draws its own salt for each device and uses more than the minimum of
+//! 1 000 iterations (§3.9).
 //!
 //! ```
 //! # #[cfg(feature = "rustcrypto")]
@@ -112,10 +89,8 @@
 //!
 //! # Matching on an event
 //!
-//! Enums this crate *reports* through are `#[non_exhaustive]`; enums the **specification**
-//! closes are not. So a `match` on a protocol state is still checked for completeness —
-//! which is where you want to be told about a new variant — and a `match` on a stream of
-//! events does not break when a new one is worth reporting.
+//! Enums that report events are `#[non_exhaustive]`, so a new variant does not break a `match`.
+//! Enums the specification closes are not.
 //!
 //! ---
 //!

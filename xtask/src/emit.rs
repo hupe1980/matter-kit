@@ -264,10 +264,17 @@ fn cluster_file(model: &DataModel, cluster: &Cluster, module: &str, types: &Type
 
     emit_features(&mut out, cluster);
     emit_ids(&mut out, cluster);
+    for name in &cluster.shared {
+        let _ = writeln!(out, "pub use super::globals::{};", ident::pascal(name));
+    }
+    if !cluster.shared.is_empty() {
+        out.push('\n');
+    }
     emit_enums(&mut out, cluster);
     emit_bitmaps(&mut out, cluster);
     emit_structs(&mut out, cluster, types);
     emit_payloads(&mut out, cluster, types);
+    emit_events(&mut out, cluster, types);
     if cluster.is_base {
         // An abstract base defines types for the clusters derived from it and is not a
         // cluster anything serves, so it has no table and no entry in `ALL`.
@@ -1008,6 +1015,7 @@ fn device_conform_expr(conform: &Conform) -> String {
         bitmaps: Vec::new(),
         structs: Vec::new(),
         typedefs: Vec::new(),
+        shared: Vec::new(),
         attributes: Vec::new(),
         commands: Vec::new(),
         events: Vec::new(),
@@ -1094,6 +1102,10 @@ fn members(fields: &[Field], cluster: &Cluster, types: &Types) -> Option<Vec<Mem
 fn emit_struct(out: &mut String, name: &str, doc: &str, members: &[Member], borrows: bool) {
     let lifetime = if borrows { "<'a>" } else { "" };
     let _ = writeln!(out, "/// {doc}");
+    if members.is_empty() {
+        emit_unit_struct(out, name);
+        return;
+    }
     let _ = writeln!(
         out,
         "#[derive(Debug, Clone, Copy, PartialEq)]\npub struct {name}{lifetime} {{"
@@ -1103,14 +1115,6 @@ fn emit_struct(out: &mut String, name: &str, doc: &str, members: &[Member], borr
             out,
             "    /// `{}`, field {}.\n    pub {}: {},",
             member.spec_name, member.tag, member.name, member.rust
-        );
-    }
-    if members.is_empty() {
-        // A command with no fields still needs a type, so that `invoke` has something to
-        // decode into and the generated code has one shape rather than two.
-        let _ = writeln!(
-            out,
-            "    /// This structure has no fields.\n    pub _empty: (),"
         );
     }
     out.push_str("}\n\n");
@@ -1189,6 +1193,14 @@ fn emit_struct(out: &mut String, name: &str, doc: &str, members: &[Member], borr
     for member in members {
         if member.optional {
             let _ = writeln!(out, "            {},", member.name);
+        } else if member.tag == 254 {
+            let _ = writeln!(
+                out,
+                "            // §7.19.1.8: a client leaves this out of what it writes, and the server\n\
+                 \x20           // supplies the accessing fabric. Zero is \"not said\".\n\
+                 \x20           {}: {}.unwrap_or(crate::msg::FabricIndex(0)),",
+                member.name, member.name
+            );
         } else {
             let _ = writeln!(
                 out,
@@ -1197,10 +1209,28 @@ fn emit_struct(out: &mut String, name: &str, doc: &str, members: &[Member], borr
             );
         }
     }
-    if members.is_empty() {
-        out.push_str("            _empty: (),\n");
-    }
     out.push_str("        })\n    }\n}\n\n");
+}
+
+/// A structure with no fields: an event such as `Paused`, whose arrival is all it says.
+fn emit_unit_struct(out: &mut String, name: &str) {
+    let _ = writeln!(
+        out,
+        "#[derive(Debug, Clone, Copy, PartialEq)]\npub struct {name};\n\n\
+         impl ToTlv for {name} {{\n\
+         \x20   fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {{\n\
+         \x20       w.start_structure(tag)?;\n\
+         \x20       w.end_container()\n\
+         \x20   }}\n}}\n\n\
+         impl<'a> FromTlv<'a> for {name} {{\n\
+         \x20   fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {{\n\
+         \x20       if element.value.container() != Some(ContainerKind::Structure) {{\n\
+         \x20           return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));\n\
+         \x20       }}\n\
+         \x20       reader.skip_value(element)?;\n\
+         \x20       Ok(Self)\n\
+         \x20   }}\n}}\n"
+    );
 }
 
 fn emit_structs(out: &mut String, cluster: &Cluster, types: &Types) {
@@ -1272,5 +1302,45 @@ fn emit_payloads(out: &mut String, cluster: &Cluster, types: &Types) {
             command.name, command.id
         );
         emit_struct(out, name, &doc, &members, borrows);
+    }
+}
+
+/// Writes a payload type for every event, tied to its cluster, id and priority.
+///
+/// Tied, because an event record names all four separately: a payload raised under a
+/// neighbouring event's id decodes as something else, and nothing on the device notices.
+fn emit_events(out: &mut String, cluster: &Cluster, types: &Types) {
+    let mut names: Vec<String> = cluster
+        .events
+        .iter()
+        .map(|event| format!("{}Event", ident::pascal(&event.name)))
+        .collect();
+    ident::unique(&mut names);
+    for (name, event) in names.iter().zip(&cluster.events) {
+        let Some(members) = members(&event.fields, cluster, types) else {
+            let _ = writeln!(
+                out,
+                "// `{}`'s payload is not generated: one field has a type with no Rust mapping.\n",
+                event.name
+            );
+            continue;
+        };
+        let borrows = members.iter().any(|m| m.borrows);
+        let doc = format!("The data of `{}` (event `{:#04X}`).", event.name, event.id);
+        emit_struct(out, name, &doc, &members, borrows);
+        let lifetime = if borrows { "<'_>" } else { "" };
+        let priority = match event.priority.as_str() {
+            "debug" => "Debug",
+            "critical" => "Critical",
+            _ => "Info",
+        };
+        let _ = writeln!(
+            out,
+            "impl crate::dm::events::Payload for {name}{lifetime} {{\n\
+             \x20   const CLUSTER: ClusterId = ID;\n\
+             \x20   const EVENT: EventId = {:#04X};\n\
+             \x20   const PRIORITY: EventPriority = EventPriority::{priority};\n}}\n",
+            event.id
+        );
     }
 }

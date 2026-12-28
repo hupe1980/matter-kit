@@ -1,140 +1,70 @@
 +++
 title = "Commissioning"
-description = "From a printed passcode to a fabric member: PASE, device attestation, operational certificates, CASE, and the fail-safe that makes an interrupted attempt safe."
+description = "How a Matter device is commissioned: the passcode and PASE, attempt limits, device attestation, operational certificates, CASE, the fail-safe and multi-admin."
 weight = 9
+
+[extra]
+seo_title = "Matter commissioning explained: PASE, attestation, CASE, fail-safe"
 +++
 
-Commissioning turns a factory-fresh device into a member of a fabric. Every step below is
-implemented and exercised end to end against the specification's own published test vectors.
-
-## PASE — the passcode never crosses the wire
-
-The first thing any Matter device does is turn the eight-digit code on its label into an
-encrypted session, using SPAKE2+ so that an attacker gets exactly one guess per exchange.
-
-```rust,ignore
-use matter_kit::crypto::Spake2pVerifierData;
-use matter_kit::sc::{PaseResponder, PbkdfParameters, ResponderConfig};
-
-// What a factory burns in. The device stores (w0, L) and *not* the passcode: reading its
-// flash does not tell you what is printed on the label.
-let parameters = PbkdfParameters::new(1_000, b"SPAKE2P Key Salt")?;
-let verifier =
-    Spake2pVerifierData::from_passcode(20_202_021, &parameters.salt, parameters.iterations)?;
-
-let mut device = PaseResponder::new(
-    ResponderConfig { verifier, parameters, session_params: None },
-    SessionId(1),
-);
-```
-
-Five messages later both ends hold `I2RKey`, `R2IKey` and an `AttestationChallenge`. The
-implementation reproduces all four of the specification's published vectors byte for byte,
-including the three with non-empty identities that Matter never uses but which exercise the
-transcript's length prefixes.
-
-## One guess per exchange is only half of it
-
-SPAKE2+ gives an attacker exactly one passcode guess per handshake. What decides whether that
-is enough is how many handshakes it is allowed, and Core §5.5 answers with three rules that
-live outside the handshake — so `PaseResponder` does not enforce them, and
-`commissioning::admission` does:
-
-```rust
-use matter_kit::commissioning::{Admit, PaseAdmission};
-use matter_kit::platform::Instant;
-
-let mut gate = PaseAdmission::new();
-let now = Instant::ZERO;
-
-// `commissionable` is the node's own answer to "am I in commissioning mode?" — a window is
-// open, or there are no fabrics yet.
-assert_eq!(gate.admit(true, now), Admit::Admitted);
-
-// §5.5: "the Commissionee SHALL NOT accept any more requests for new PASE sessions" while
-// one is in flight. Answer this one and the second commissioner replaces the first.
-assert_eq!(gate.admit(true, now), Admit::Busy);
-```
-
-The rules, and what each is for:
-
-| Rule | §5.5 | Without it |
-|---|---|---|
-| One handshake at a time | "SHALL NOT accept any more requests for new PASE sessions until …" | an attacker waits for the owner to start pairing, interrupts, and finishes the handshake in their place — no passcode guessing and no physical access |
-| Sixty seconds to finish one | "SHALL expect a PASE session to be established within 60 seconds … SHALL terminate … using the INVALID_PARAMETER status code" | one unanswered request holds the channel, and the device never pairs again |
-| Twenty failures ends commissioning mode | "the Commissionee SHALL exit Commissioning Mode after 20 failed attempts" | the passcode space is searched online, at whatever rate the network allows |
-
-`admit` starts the sixty-second clock; `established`, `failed` and `closed` report what
-happened, and `poll` is what the event loop calls to enforce the deadline. Time is a
-parameter, so the sixty seconds is a unit test rather than a minute of waiting.
-
-## Attestation — proving the device is genuine
-
-The commissioner asks for three things and checks them against each other: a **Device
-Attestation Certificate** chain rooted in a Product Attestation Authority, a **Certification
-Declaration** signed by the Alliance, and a signature over a nonce plus the session's
-attestation challenge.
-
-Two properties are worth calling out:
-
-- **The signature covers the attestation challenge**, which "SHALL NOT be included in any of
-  the payloads conveyed". A signature made over it proves the signer is on *this* session,
-  which is what stops a recorded attestation from being replayed.
-- **"No product id" and "a malformed product id" must not be the same answer.** A
-  Certification Declaration may legitimately omit the DAC-origin fields; it may not contain
-  them in a form that does not parse. Collapsing the two accepts the second.
-
-## Operational certificates
-
-A Matter certificate is an X.509 certificate with everything Matter does not use taken out,
-re-encoded in Matter TLV for the wire and in DER for the signature. Both forms are
-implemented, and the specification's published RCAC, ICAC and NOC (§6.5.15) round-trip
-through both.
-
-The surprise: a Matter certificate's extensions are **not** in tag order and must not be
-normalised into it. The encoding is what was signed; reordering it produces a certificate
-that is byte-different from the one the CA issued, and the signature no longer verifies.
-
-## The fail-safe
-
-Everything from attestation onward runs inside a fail-safe — a timer the commissioner arms
-and must keep re-arming. If it lapses, the device rolls back every credential, key and
-network setting the attempt created.
-
-Three rules that read like boilerplate and are not:
-
-- **The cumulative timer is never extended.** Re-arming resets the expiry but not the total
-  budget; otherwise an administrator can hold a device hostage forever by re-arming in a
-  loop.
-- **A lapsed context is reaped before the next is armed.** Expiring lazily means a re-arm
-  inherits a half-commissioned state — a fabric that was added but never completed, adopted
-  by whoever arms next.
-- **The candidate operational key dies with the period.** §6.4.6.1: the key pair is "valid
-  for the duration of the Fail-Safe Context currently in progress" and "SHALL only be
-  committed to persistent storage upon successful execution of the next AddNOC".
-
-## The credentials flow, end to end
+`node::Runtime` and `node::Root` run the device's side of commissioning. This page describes what they
+do and what a product has to provide. For the other side, see [Controllers](@/docs/controller.md).
 
 ```text
-ArmFailSafe
-  → CSRRequest                       device generates a key pair, signs a request
-  → AddTrustedRootCertificate        the fabric's root
-  → AddNOC                           the certificate issued over that request
-  → (network configuration)
-  → CASE                             a fresh session on the new credentials
+PASE                             a session from the passcode
+  → ArmFailSafe                  a timer that undoes everything below
+  → attestation                  is this a genuine product?
+  → CSRRequest                   the device creates a key pair
+  → AddTrustedRootCertificate    the fabric's root
+  → AddNOC                       the device's certificate and its first administrator
+  → network settings
+CASE                             a session from the certificates
   → CommissioningComplete
 ```
 
-`CommissioningComplete` is CASE-only and fabric-matched: it is refused over the PASE session
-that started the process, and refused from a fabric other than the one being commissioned.
-Otherwise another node could complete a commissioning it did not perform.
+## What does a product have to provide?
 
-## A second administrator
+- **A passcode of its own**, with its own salt. The device stores a verifier, from which the
+  passcode cannot be read. The specification allows 1 000 to 100 000 iterations; use more than the
+  minimum.
+- **A discriminator**, which helps a commissioner to pick the right device.
+- **Attestation**: a certificate and key from manufacture, the intermediate certificate, and the
+  Alliance's Certification Declaration.
 
-Once a device belongs to one fabric, a second ecosystem joins through the Administrator
-Commissioning cluster: an existing administrator opens a temporary commissioning window with
-a fresh verifier, and the new commissioner runs the whole flow again over it.
+```rust,ignore
+let passcode = Passcode::new(passcode, 10_000, &rng)?;
+let root = Root::new(&tables, &PRODUCT, attestation, &passcode, &diagnostics)?;
+```
 
-The window's own rules are exact — an armed fail-safe blocks opening one, `RevokeCommissioning`
-acts even when no window is open, and only a *PASE-held* fail-safe is expired by a revoke.
-Getting the last one wrong lets any administrator cancel another's commissioning.
+`commissioning::payload` creates the QR code's content and the manual pairing code.
+
+## How is the passcode protected from guessing?
+
+SPAKE2+ allows one guess per attempt, and §5.5 limits the attempts:
+
+| Rule | Stops |
+|---|---|
+| One attempt at a time | Somebody taking over a pairing the owner has started |
+| An attempt ends after 60 seconds | An abandoned attempt blocking the device |
+| Commissioning mode ends after 20 failures | Trying all passcodes |
+| A commissioned device needs an open window | Pairing again with the passcode on the label |
+
+## What does attestation prove?
+
+That the device holds the private key of its certificate, in this session, and that the Alliance has
+certified the product. The signature covers a value from the session that is never sent, so a recorded
+answer is useless elsewhere.
+
+## What does the fail-safe do?
+
+If the commissioner disappears, the timer runs out and the device removes the fabric, keys and
+network settings of the attempt. Extending the timer does not extend the total time allowed
+(§11.10.7.2).
+
+`CommissioningComplete` ends it. It is accepted only over CASE and only from the new fabric.
+
+## How is a device added to a second home?
+
+An administrator opens a commissioning window with a new passcode, for up to 15 minutes. The second
+controller then commissions the device in the same way, and both keep separate access. The window
+closes when the time is up, when commissioning completes or when an administrator revokes it.

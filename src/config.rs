@@ -4,10 +4,8 @@
 //! flight, subscriptions it serves, access-control entries it enforces. On a microcontroller
 //! every one of those is a fixed-capacity array whose length has to be known at compile time.
 //!
-//! The obvious way to express that is Cargo features — `fabrics-5`, `sessions-16` — which is
-//! what the other Rust implementation does, with seventy-odd of them. Cargo features are
-//! *additive and global*: two crates in one binary that want different sizes silently get the
-//! union, and nothing checks the result against the specification.
+//! The sizes are not Cargo features, because features are global: two crates in one binary that
+//! want different sizes would silently get the union.
 //!
 //! # Capacity is declared once, on the table
 //!

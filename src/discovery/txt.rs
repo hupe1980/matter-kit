@@ -138,6 +138,21 @@ pub struct MrpAdvertisement {
 pub const MRP_INTERVAL_MAX_MS: u32 = 3_600_000;
 
 impl MrpAdvertisement {
+    /// The timings of `params` that are not the default, which is what a querier uses when a key
+    /// is absent.
+    #[must_use]
+    pub fn of(params: &crate::sc::SessionParams) -> Self {
+        let default = crate::sc::SessionParams::default();
+        Self {
+            idle_interval_ms: (params.idle_interval_ms != default.idle_interval_ms)
+                .then_some(params.idle_interval_ms),
+            active_interval_ms: (params.active_interval_ms != default.active_interval_ms)
+                .then_some(params.active_interval_ms),
+            active_threshold_ms: (params.active_threshold_ms != default.active_threshold_ms)
+                .then_some(params.active_threshold_ms),
+        }
+    }
+
     /// Whether both intervals are within §4.3.4's one-hour bound.
     ///
     /// `SAT`'s own bound — "SHALL NOT exceed 65535" — is the `u16` itself.

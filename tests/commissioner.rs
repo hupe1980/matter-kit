@@ -22,7 +22,10 @@
 
 use core::cell::RefCell;
 
-use matter_kit::attestation::factory::DevelopmentChain;
+use matter_kit::attestation::factory::{
+    DevelopmentChain, EXAMPLE_CERTIFICATION_DECLARATION, EXAMPLE_DECLARATION_SIGNER,
+};
+use matter_kit::attestation::{AttestationFailure, CertificationType, TrustAnchors, TrustStore};
 use matter_kit::ca::{CertAuthority, Identity, Validity};
 use matter_kit::clusters::basic_information::Location;
 use matter_kit::clusters::general_commissioning::{self, GeneralCommissioning, RegulatoryLocation};
@@ -32,7 +35,7 @@ use matter_kit::clusters::operational_credentials::{
 use matter_kit::commissioning::commissioner::{Attestation, Commissioner, Plan, Stage, Step};
 use matter_kit::commissioning::failsafe::{BasicCommissioningInfo, FailSafe};
 use matter_kit::commissioning::window::CommissioningWindow;
-use matter_kit::crypto::{KeyHandle, KeyPurpose, KeyStore, SoftKeyStore, SymmetricKey};
+use matter_kit::crypto::{KeyHandle, KeyPurpose, KeyStore, PublicKey, SoftKeyStore, SymmetricKey};
 use matter_kit::dm::{ClusterDescriptor, Endpoint, Node, Privilege};
 use matter_kit::fabric::FabricTable;
 use matter_kit::im::{
@@ -51,6 +54,8 @@ const FABRIC_ID: FabricId = FabricId(0xFAB0_0000_0000_001D);
 const DEVICE_NODE_ID: NodeId = NodeId(0xDEDE_DEDE_0001_0001);
 const CASE_ADMIN_SUBJECT: u64 = 0xDEDE_DEDE_0001_00AA;
 const DER_MAX: usize = 600;
+/// The fabric's IPK, which its administrator drew once and keeps.
+const IPK: [u8; 16] = [0x1D; 16];
 
 type Store = SoftKeyStore<8>;
 type Fabrics = FabricTable<DefaultConfig, { DefaultConfig::FABRICS }>;
@@ -139,11 +144,6 @@ struct Device<'a> {
     opcreds: OperationalCredentials<'a, DefaultConfig, Store, SimRng, { DefaultConfig::FABRICS }>,
 }
 
-/// Stand-in for the Certification Declaration, whose contents `tests/attestation_vectors.rs`
-/// checks against Appendix F. What matters here is that it round-trips inside the signed
-/// attestation elements.
-const CD: &[u8] = &[0x30, 0x03, 0x02, 0x01, 0x03];
-
 fn device(owned: &Commissionee) -> Device<'_> {
     Device {
         node: Node::new(ENDPOINTS),
@@ -161,7 +161,7 @@ fn device(owned: &Commissionee) -> Device<'_> {
             DeviceAttestation {
                 dac: &owned.dac,
                 pai: &owned.pai,
-                certification_declaration: CD,
+                certification_declaration: EXAMPLE_CERTIFICATION_DECLARATION,
                 dac_key: owned.dac_key,
                 firmware_information: None,
             },
@@ -226,6 +226,7 @@ fn over_case(
         session: Some(SessionId(2)),
         attestation_challenge: Some(challenge),
         peer_node_id: Some(NodeId(CASE_ADMIN_SUBJECT)),
+        session_kind: Some(matter_kit::session::SessionKind::Case),
         now,
         ..InteractionContext::default()
     }
@@ -252,6 +253,7 @@ fn base_plan() -> Plan {
         CASE_ADMIN_SUBJECT,
         VendorId(0xFFF1),
         Validity::years(NOW, 1),
+        SymmetricKey::new(IPK),
     )
 }
 
@@ -260,50 +262,80 @@ fn new_challenge() -> SymmetricKey {
     SymmetricKey::from_slice(&[0x5Au8; 16]).expect("16 octets")
 }
 
-/// Runs the whole PASE-phase sequence, driving the commissioner against the device.
-///
-/// Returns the stage it stopped at, so a test can assert it reached the operational handover
-/// rather than merely not failing.
-fn run_pase_phase(
-    commissioner: &mut Commissioner,
+/// A commissioner that trusts `paas` and the specification's sample declaration signer.
+fn trusting<'a>(paas: &'a [&'a [u8]]) -> TrustAnchors<'a> {
+    TrustAnchors {
+        paas,
+        declaration_signers: &[EXAMPLE_DECLARATION_SIGNER],
+        development: true,
+    }
+}
+
+/// Drives the commissioner against the device until it reaches `until`, or stops by itself.
+fn walk<T: TrustStore>(
+    commissioner: &mut Commissioner<'_, T>,
+    admin: &Administrator,
+    device: &Device<'_>,
+    challenge: &SymmetricKey,
+    until: Stage,
+) -> Stage {
+    for _ in 0..16 {
+        if commissioner.stage() == until || answer(commissioner, admin, device, challenge).is_none()
+        {
+            return commissioner.stage();
+        }
+    }
+    panic!("the flow did not terminate");
+}
+
+/// One step: what the commissioner asks, asked of the device. `None` when it asks nothing.
+fn answer<T: TrustStore>(
+    commissioner: &mut Commissioner<'_, T>,
+    admin: &Administrator,
+    device: &Device<'_>,
+    challenge: &SymmetricKey,
+) -> Option<()> {
+    let ctx = over_pase(challenge, at(0));
+    // §5.5 step 13's two credential commands need the CA, so they have their own entry points.
+    let step = match commissioner.stage() {
+        Stage::AddTrustedRoot => commissioner.add_root(&admin.ca, &admin.keys),
+        Stage::AddNoc => commissioner.add_noc(&admin.ca, &admin.keys, None),
+        _ => commissioner.step(),
+    }
+    .expect("a step");
+    let (cluster, command, fields) = match step {
+        Step::Invoke {
+            cluster,
+            command,
+            fields,
+            ..
+        } => (cluster, command, fields.to_vec()),
+        Step::Read { .. } => {
+            commissioner
+                .on_product(VendorId(0xFFF1), PRODUCT_ID)
+                .expect("asked for");
+            return Some(());
+        }
+        _ => return None,
+    };
+    let mut buf = [0u8; 4096];
+    let response = invoke(device, cluster, command, &fields, &ctx, &mut buf)
+        .expect("the device answered")
+        .map(<[u8]>::to_vec);
+    commissioner
+        .on_response(response.as_deref())
+        .expect("the commissioner accepted the response");
+    Some(())
+}
+
+/// Runs the whole PASE phase and returns the stage it stopped at.
+fn run_pase_phase<T: TrustStore>(
+    commissioner: &mut Commissioner<'_, T>,
     admin: &Administrator,
     device: &Device<'_>,
     challenge: &SymmetricKey,
 ) -> Stage {
-    let ctx = over_pase(challenge, at(0));
-    for _ in 0..16 {
-        // §5.5 step 13's two credential commands need the CA, so they have their own entry
-        // points — everything else is `step`.
-        let step = match commissioner.stage() {
-            Stage::AddTrustedRoot => commissioner.add_root(&admin.ca, &admin.keys),
-            Stage::AddNoc => commissioner.add_noc(&admin.ca, &admin.keys, None),
-            _ => commissioner.step(),
-        }
-        .expect("a step");
-        let (cluster, command, fields) = match step {
-            Step::Invoke {
-                cluster,
-                command,
-                fields,
-                ..
-            } => (cluster, command, fields.to_vec()),
-            _ => return commissioner.stage(),
-        };
-        let mut buf = [0u8; 4096];
-        let response = invoke(device, cluster, command, &fields, &ctx, &mut buf)
-            .expect("the device answered")
-            .map(<[u8]>::to_vec);
-        commissioner
-            .on_response(response.as_deref())
-            .expect("the commissioner accepted the response");
-
-        // §6.2.3's chain check needs a PAA from the commissioner's own trust store, so it
-        // happens here rather than inside the flow.
-        if commissioner.stage() == Stage::RequestCsr && commissioner.attestation().is_some() {
-            // Left to the caller deliberately; see the attestation tests below.
-        }
-    }
-    panic!("the flow did not terminate");
+    walk(commissioner, admin, device, challenge, Stage::Operational)
 }
 
 /// Finishes a commissioning: the operational handover and `CommissioningComplete` over CASE.
@@ -311,8 +343,8 @@ fn run_pase_phase(
 /// §11.10.7.6 makes that command CASE-only, which is what proves the credentials just installed
 /// actually work — and it is what commits the fabric, so a caller that stops before it leaves
 /// the device with a fabric the next `ArmFailSafe` will revert.
-fn complete(
-    commissioner: &mut Commissioner,
+fn complete<T: TrustStore>(
+    commissioner: &mut Commissioner<'_, T>,
     device: &Device<'_>,
     challenge: &SymmetricKey,
     index: FabricIndex,
@@ -345,10 +377,13 @@ fn complete(
 #[test]
 fn a_commissioner_walks_a_device_through_the_whole_flow() {
     let owned = commissionee();
+    let paas = [owned.paa.as_slice()];
+    let trust = trusting(&paas);
     let device = device(&owned);
     let admin = administrator();
     let challenge = new_challenge();
-    let mut commissioner = Commissioner::new(base_plan(), new_challenge(), [0xA1; 32], [0xB2; 32]);
+    let mut commissioner =
+        Commissioner::new(base_plan(), &trust, new_challenge(), [0xA1; 32], [0xB2; 32]);
 
     assert_eq!(commissioner.stage(), Stage::ArmFailSafe);
     let stage = run_pase_phase(&mut commissioner, &admin, &device, &challenge);
@@ -358,15 +393,7 @@ fn a_commissioner_walks_a_device_through_the_whole_flow() {
         "the PASE phase did not reach the operational handover"
     );
 
-    // §5.5 step 10's decision is the caller's, and it needs a PAA the *commissioner* trusts.
-    let outcome = commissioner
-        .verify_attestation_against(&owned.paa)
-        .expect("the check ran");
-    assert_eq!(
-        outcome,
-        Attestation::Trusted,
-        "the device's own chain did not verify"
-    );
+    assert_eq!(commissioner.attestation(), Some(Attestation::Trusted));
 
     // The device is on the fabric: one entry, with the identity the commissioner chose.
     let fabrics = owned.fabrics.borrow();
@@ -420,10 +447,13 @@ fn the_order_is_the_flows_and_a_caller_cannot_skip_a_step() {
     // CSR is signed by the same DAC key the attestation proved possession of; the root goes in
     // before the NOC because the device cannot check a chain whose anchor it lacks.
     let owned = commissionee();
+    let paas = [owned.paa.as_slice()];
+    let trust = trusting(&paas);
     let device = device(&owned);
     let admin = administrator();
     let challenge = new_challenge();
-    let mut commissioner = Commissioner::new(base_plan(), new_challenge(), [0xA1; 32], [0xB2; 32]);
+    let mut commissioner =
+        Commissioner::new(base_plan(), &trust, new_challenge(), [0xA1; 32], [0xB2; 32]);
 
     // The credential commands are not available before their turn.
     assert!(commissioner.add_root(&admin.ca, &admin.keys).is_err());
@@ -432,6 +462,7 @@ fn the_order_is_the_flows_and_a_caller_cannot_skip_a_step() {
 
     let expected = [
         Stage::ArmFailSafe,
+        Stage::ReadProduct,
         Stage::RequestDac,
         Stage::RequestPai,
         Stage::RequestAttestation,
@@ -440,36 +471,9 @@ fn the_order_is_the_flows_and_a_caller_cannot_skip_a_step() {
         Stage::AddNoc,
         Stage::Operational,
     ];
-    let ctx = over_pase(&challenge, at(0));
-    let mut seen = Vec::new();
-    loop {
+    let mut seen = vec![commissioner.stage()];
+    while answer(&mut commissioner, &admin, &device, &challenge).is_some() {
         seen.push(commissioner.stage());
-        if commissioner.stage() == Stage::Operational {
-            break;
-        }
-        let step = match commissioner.stage() {
-            Stage::AddTrustedRoot => commissioner.add_root(&admin.ca, &admin.keys),
-            Stage::AddNoc => commissioner.add_noc(&admin.ca, &admin.keys, None),
-            _ => commissioner.step(),
-        }
-        .expect("a step");
-        let Step::Invoke {
-            cluster,
-            command,
-            fields,
-            ..
-        } = step
-        else {
-            break;
-        };
-        let fields = fields.to_vec();
-        let mut buf = [0u8; 4096];
-        let response = invoke(&device, cluster, command, &fields, &ctx, &mut buf)
-            .expect("answered")
-            .map(<[u8]>::to_vec);
-        commissioner
-            .on_response(response.as_deref())
-            .expect("accepted");
     }
     assert_eq!(seen, expected);
 }
@@ -485,34 +489,27 @@ fn a_nonce_the_device_does_not_echo_back_fails_attestation() {
     // Driven by *rewriting* the commissioner's expectation rather than the device's answer,
     // because the device is the honest one here and the mismatch is what matters.
     let owned = commissionee();
+    let paas = [owned.paa.as_slice()];
+    let trust = trusting(&paas);
     let device = device(&owned);
+    let admin = administrator();
     let challenge = new_challenge();
-    let mut commissioner = Commissioner::new(base_plan(), new_challenge(), [0xA1; 32], [0xB2; 32]);
+    let mut commissioner =
+        Commissioner::new(base_plan(), &trust, new_challenge(), [0xA1; 32], [0xB2; 32]);
 
     // Walk to the attestation step.
     let ctx = over_pase(&challenge, at(0));
-    while commissioner.stage() != Stage::RequestAttestation {
-        let Step::Invoke {
-            cluster,
-            command,
-            fields,
-            ..
-        } = commissioner.step().expect("a step")
-        else {
-            panic!("expected an invoke");
-        };
-        let fields = fields.to_vec();
-        let mut buf = [0u8; 4096];
-        let response = invoke(&device, cluster, command, &fields, &ctx, &mut buf)
-            .expect("answered")
-            .map(<[u8]>::to_vec);
-        commissioner
-            .on_response(response.as_deref())
-            .expect("accepted");
-    }
+    walk(
+        &mut commissioner,
+        &admin,
+        &device,
+        &challenge,
+        Stage::RequestAttestation,
+    );
 
     // A second commissioner with a *different* nonce, fed the first one's response.
-    let mut impostor = Commissioner::new(base_plan(), new_challenge(), [0xFF; 32], [0xB2; 32]);
+    let mut impostor =
+        Commissioner::new(base_plan(), &trust, new_challenge(), [0xFF; 32], [0xB2; 32]);
     let Step::Invoke {
         cluster,
         command,
@@ -530,28 +527,17 @@ fn a_nonce_the_device_does_not_echo_back_fails_attestation() {
         .to_vec();
 
     // Walk the impostor to the same stage without letting it send its own nonce.
-    while impostor.stage() != Stage::RequestAttestation {
-        let Step::Invoke {
-            cluster,
-            command,
-            fields,
-            ..
-        } = impostor.step().expect("a step")
-        else {
-            panic!("expected an invoke");
-        };
-        let fields = fields.to_vec();
-        let mut buf = [0u8; 4096];
-        let reply = invoke(&device, cluster, command, &fields, &ctx, &mut buf)
-            .expect("answered")
-            .map(<[u8]>::to_vec);
-        impostor.on_response(reply.as_deref()).expect("accepted");
-    }
+    walk(
+        &mut impostor,
+        &admin,
+        &device,
+        &challenge,
+        Stage::RequestAttestation,
+    );
     impostor.on_response(Some(&response)).expect("recorded");
-    assert!(
-        matches!(impostor.attestation(), Some(Attestation::Failed(_))),
-        "a replayed attestation was accepted: {:?}",
-        impostor.attestation()
+    assert_eq!(
+        impostor.attestation(),
+        Some(Attestation::Failed(AttestationFailure::Nonce))
     );
 
     // The honest one passes.
@@ -559,20 +545,111 @@ fn a_nonce_the_device_does_not_echo_back_fails_attestation() {
     assert_eq!(commissioner.attestation(), Some(Attestation::Trusted));
 }
 
+/// Runs a commissioning up to the attestation, and says how that went.
+fn attested(owned: &Commissionee, trust: &impl TrustStore, product: u16) -> Attestation {
+    let device = device(owned);
+    let admin = administrator();
+    let challenge = new_challenge();
+    let mut commissioner =
+        Commissioner::new(base_plan(), trust, new_challenge(), [0xA1; 32], [0xB2; 32]);
+    walk(
+        &mut commissioner,
+        &admin,
+        &device,
+        &challenge,
+        Stage::ReadProduct,
+    );
+    commissioner
+        .on_product(VendorId(0xFFF1), product)
+        .expect("asked for");
+    walk(
+        &mut commissioner,
+        &admin,
+        &device,
+        &challenge,
+        Stage::RequestCsr,
+    );
+    commissioner.attestation().expect("decided")
+}
+
+/// The device's own trust anchors, less one certificate.
+struct Revoking<'a>(TrustAnchors<'a>);
+
+impl TrustStore for Revoking<'_> {
+    fn paa(&self, key_id: &matter_kit::attestation::KeyId) -> Option<&[u8]> {
+        self.0.paa(key_id)
+    }
+    fn declaration_signer(&self, key_id: &matter_kit::attestation::KeyId) -> Option<PublicKey> {
+        self.0.declaration_signer(key_id)
+    }
+    fn is_revoked(&self, certificate: &matter_kit::attestation::X509Certificate<'_>) -> bool {
+        // The PAI, which is the one that is a CA.
+        certificate.is_ca()
+    }
+}
+
 #[test]
-fn a_chain_that_does_not_reach_the_commissioners_paa_is_reported() {
-    // §6.2.3's chain check needs a root the *commissioner* trusts; a device supplying its own
-    // would be attesting to itself. §5.5 step 10 makes the outcome a report rather than a
-    // verdict — a development device with an uncertified PAA is a case the specification
-    // explicitly wants commissionable, with a warning.
+fn each_way_to_fail_attestation_has_its_own_reason() {
+    let owned = commissionee();
+    let paas = [owned.paa.as_slice()];
+    let trust = trusting(&paas);
+    let failed = Attestation::Failed;
+    assert_eq!(attested(&owned, &trust, PRODUCT_ID), Attestation::Trusted);
+    assert_eq!(
+        attested(&owned, &TrustAnchors { paas: &[], ..trust }, PRODUCT_ID),
+        failed(AttestationFailure::UntrustedRoot)
+    );
+    assert_eq!(
+        attested(&owned, &Revoking(trust), PRODUCT_ID),
+        failed(AttestationFailure::Revoked)
+    );
+    let unsigned = TrustAnchors {
+        declaration_signers: &[],
+        ..trust
+    };
+    assert_eq!(
+        attested(&owned, &unsigned, PRODUCT_ID),
+        failed(AttestationFailure::Declaration)
+    );
+    // Another key under the right identifier.
+    let (id, _) = EXAMPLE_DECLARATION_SIGNER;
+    let wrong = owned
+        .keys
+        .borrow()
+        .public_key(owned.dac_key)
+        .expect("a public key");
+    let forged = TrustAnchors {
+        declaration_signers: &[(id, wrong)],
+        ..trust
+    };
+    assert_eq!(
+        attested(&owned, &forged, PRODUCT_ID),
+        failed(AttestationFailure::Declaration)
+    );
+    // A device that calls itself another product than the one its declaration is for.
+    assert_eq!(
+        attested(&owned, &trust, 0x8001),
+        failed(AttestationFailure::OtherProduct)
+    );
+    let production = TrustAnchors {
+        development: false,
+        ..trust
+    };
+    assert_eq!(
+        attested(&owned, &production, PRODUCT_ID),
+        failed(AttestationFailure::NotCertified(
+            CertificationType::DevelopmentAndTest
+        ))
+    );
+}
+
+#[test]
+fn nothing_is_issued_to_an_unattested_device_until_the_caller_says_so() {
     let owned = commissionee();
     let device = device(&owned);
     let admin = administrator();
     let challenge = new_challenge();
-    let mut commissioner = Commissioner::new(base_plan(), new_challenge(), [0xA1; 32], [0xB2; 32]);
-    run_pase_phase(&mut commissioner, &admin, &device, &challenge);
-
-    // Somebody else's PAA.
+    // Somebody else's PAA, with the same name and another key.
     let mut other_keys = Store::new();
     let other_paa_key = import(&mut other_keys, KeyPurpose::DeviceAttestation, 77);
     let mut buf = [0u8; DER_MAX];
@@ -580,18 +657,70 @@ fn a_chain_that_does_not_reach_the_commissioners_paa_is_reported() {
         .paa(&other_keys, &mut buf, other_paa_key)
         .expect("a PAA")
         .to_vec();
+    let paas = [other_paa.as_slice()];
+    let trust = trusting(&paas);
+    let mut commissioner =
+        Commissioner::new(base_plan(), &trust, new_challenge(), [0xA1; 32], [0xB2; 32]);
 
-    let outcome = commissioner
-        .verify_attestation_against(&other_paa)
-        .expect("the check ran");
-    assert!(
-        matches!(outcome, Attestation::Failed(_)),
-        "a chain verified against a PAA that signed nothing in it"
+    assert_eq!(
+        run_pase_phase(&mut commissioner, &admin, &device, &challenge),
+        Stage::AttestationFailed
     );
+    assert!(matches!(
+        commissioner.step().expect("a step"),
+        Step::AttestationFailed(AttestationFailure::UntrustedRoot)
+    ));
+    assert!(commissioner.add_root(&admin.ca, &admin.keys).is_err());
+    assert!(owned.fabrics.borrow().is_empty());
 
-    // ...and the commissioning itself had already completed its PASE phase, which is the point:
-    // the policy decision is the caller's and it comes after the facts are in.
-    assert_eq!(commissioner.stage(), Stage::Operational);
+    commissioner
+        .accept_unattested()
+        .expect("the caller's choice");
+    assert_eq!(
+        run_pase_phase(&mut commissioner, &admin, &device, &challenge),
+        Stage::Operational
+    );
+    assert_eq!(
+        commissioner.attestation(),
+        Some(Attestation::Failed(AttestationFailure::UntrustedRoot)),
+        "going on does not make the device genuine"
+    );
+}
+
+#[test]
+fn every_node_of_a_fabric_gets_the_fabrics_ipk() {
+    let mut keys = [[0u8; 16]; 2];
+    for (slot, node) in keys.iter_mut().zip([1u64, 2]) {
+        let owned = commissionee();
+        let paas = [owned.paa.as_slice()];
+        let trust = trusting(&paas);
+        let device = device(&owned);
+        let admin = administrator();
+        let challenge = new_challenge();
+        let mut plan = base_plan();
+        plan.identity.node_id = NodeId(node);
+        let mut commissioner =
+            Commissioner::new(plan, &trust, new_challenge(), [0xA1; 32], [0xB2; 32]);
+        walk(
+            &mut commissioner,
+            &admin,
+            &device,
+            &challenge,
+            Stage::AddNoc,
+        );
+        let Step::Invoke { fields, .. } = commissioner
+            .add_noc(&admin.ca, &admin.keys, None)
+            .expect("a step")
+        else {
+            panic!("expected an invoke");
+        };
+        let sent = fields
+            .windows(16)
+            .find(|window| *window == IPK)
+            .expect("the plan's key");
+        slot.copy_from_slice(sent);
+    }
+    assert_eq!(keys, [IPK; 2]);
 }
 
 // --- The CSR ------------------------------------------------------------------------------------
@@ -603,10 +732,13 @@ fn the_noc_is_issued_for_the_key_the_device_generated() {
     // issues is for the public half the CSR carried — which is what makes the certificate
     // useless to anybody else.
     let owned = commissionee();
+    let paas = [owned.paa.as_slice()];
+    let trust = trusting(&paas);
     let device = device(&owned);
     let admin = administrator();
     let challenge = new_challenge();
-    let mut commissioner = Commissioner::new(base_plan(), new_challenge(), [0xA1; 32], [0xB2; 32]);
+    let mut commissioner =
+        Commissioner::new(base_plan(), &trust, new_challenge(), [0xA1; 32], [0xB2; 32]);
     run_pase_phase(&mut commissioner, &admin, &device, &challenge);
 
     let operational = commissioner
@@ -635,11 +767,13 @@ fn a_second_administrator_joins_the_same_device_to_its_own_fabric() {
     // Two fabrics sharing one key would let either read the other's CASE traffic, which the
     // fabric isolation of §6.4.5 rests on not being true.
     let owned = commissionee();
+    let paas = [owned.paa.as_slice()];
+    let trust = trusting(&paas);
     let device = device(&owned);
     let admin = administrator();
     let challenge = new_challenge();
 
-    let mut first = Commissioner::new(base_plan(), new_challenge(), [0xA1; 32], [0xB2; 32]);
+    let mut first = Commissioner::new(base_plan(), &trust, new_challenge(), [0xA1; 32], [0xB2; 32]);
     run_pase_phase(&mut first, &admin, &device, &challenge);
     let first_key = first.operational_key().expect("a key");
     let first_index = owned
@@ -669,8 +803,10 @@ fn a_second_administrator_joins_the_same_device_to_its_own_fabric() {
         CASE_ADMIN_SUBJECT,
         VendorId(0xFFF1),
         Validity::years(NOW, 1),
+        SymmetricKey::new(IPK),
     );
-    let mut second = Commissioner::new(second_plan, new_challenge(), [0xC3; 32], [0xD4; 32]);
+    let mut second =
+        Commissioner::new(second_plan, &trust, new_challenge(), [0xC3; 32], [0xD4; 32]);
     run_pase_phase(&mut second, &second_admin, &device, &challenge);
     let second_key = second.operational_key().expect("a key");
     let second_index = owned
@@ -709,12 +845,15 @@ fn a_device_that_needs_regulatory_config_is_sent_it() {
     // device has none, and sending it anyway wastes a round trip on a device with no radio — so
     // it is in the plan rather than always.
     let owned = commissionee();
+    let paas = [owned.paa.as_slice()];
+    let trust = trusting(&paas);
     let device = device(&owned);
     let challenge = new_challenge();
     let configured = base_plan().with_regulatory_config(
         matter_kit::clusters::generated::general_commissioning::RegulatoryLocationTypeEnum::Indoor,
     );
-    let mut commissioner = Commissioner::new(configured, new_challenge(), [0xA1; 32], [0xB2; 32]);
+    let mut commissioner =
+        Commissioner::new(configured, &trust, new_challenge(), [0xA1; 32], [0xB2; 32]);
 
     let ctx = over_pase(&challenge, at(0));
     let Step::Invoke { .. } = commissioner.step().expect("a step") else {
@@ -746,7 +885,7 @@ fn a_device_that_needs_regulatory_config_is_sent_it() {
     );
 
     // ...and without it, the flow goes straight to attestation.
-    let mut plain = Commissioner::new(base_plan(), new_challenge(), [0xA1; 32], [0xB2; 32]);
+    let mut plain = Commissioner::new(base_plan(), &trust, new_challenge(), [0xA1; 32], [0xB2; 32]);
     let Step::Invoke {
         cluster,
         command,
@@ -762,7 +901,7 @@ fn a_device_that_needs_regulatory_config_is_sent_it() {
         .expect("answered")
         .map(<[u8]>::to_vec);
     plain.on_response(response.as_deref()).expect("accepted");
-    assert_eq!(plain.stage(), Stage::RequestDac);
+    assert_eq!(plain.stage(), Stage::ReadProduct);
 }
 
 #[test]
@@ -772,10 +911,13 @@ fn the_fail_safe_is_armed_to_the_plans_duration() {
     // itself at step 6; this is the commissioner replacing it with something long enough to
     // finish in.
     let owned = commissionee();
+    let paas = [owned.paa.as_slice()];
+    let trust = trusting(&paas);
     let device = device(&owned);
     let challenge = new_challenge();
     let mut commissioner = Commissioner::new(
         base_plan().with_fail_safe(120),
+        &trust,
         new_challenge(),
         [0xA1; 32],
         [0xB2; 32],
@@ -805,41 +947,21 @@ fn a_csr_nonce_the_device_does_not_echo_back_is_refused() {
     // would put a *previous* device's public key into this device's certificate, and the
     // certificate would then be useless to the device that holds it.
     let owned = commissionee();
+    let paas = [owned.paa.as_slice()];
+    let trust = trusting(&paas);
     let device = device(&owned);
     let admin = administrator();
     let challenge = new_challenge();
-    let mut honest = Commissioner::new(base_plan(), new_challenge(), [0xA1; 32], [0xB2; 32]);
+    let mut honest =
+        Commissioner::new(base_plan(), &trust, new_challenge(), [0xA1; 32], [0xB2; 32]);
     // A second commissioner asking for a different CSR nonce.
-    let mut impostor = Commissioner::new(base_plan(), new_challenge(), [0xA1; 32], [0xFF; 32]);
+    let mut impostor =
+        Commissioner::new(base_plan(), &trust, new_challenge(), [0xA1; 32], [0xFF; 32]);
     let ctx = over_pase(&challenge, at(0));
 
     // Walk both to the CSR step.
     for commissioner in [&mut honest, &mut impostor] {
-        while commissioner.stage() != Stage::RequestCsr {
-            let step = match commissioner.stage() {
-                Stage::AddTrustedRoot => commissioner.add_root(&admin.ca, &admin.keys),
-                Stage::AddNoc => commissioner.add_noc(&admin.ca, &admin.keys, None),
-                _ => commissioner.step(),
-            }
-            .expect("a step");
-            let Step::Invoke {
-                cluster,
-                command,
-                fields,
-                ..
-            } = step
-            else {
-                panic!("expected an invoke");
-            };
-            let fields = fields.to_vec();
-            let mut buf = [0u8; 4096];
-            let response = invoke(&device, cluster, command, &fields, &ctx, &mut buf)
-                .expect("answered")
-                .map(<[u8]>::to_vec);
-            commissioner
-                .on_response(response.as_deref())
-                .expect("accepted");
-        }
+        walk(commissioner, &admin, &device, &challenge, Stage::RequestCsr);
     }
 
     // The honest commissioner's `CSRRequest`, and the device's answer to it.
@@ -882,36 +1004,20 @@ fn a_csr_whose_inner_signature_is_wrong_is_refused() {
     // signed by its own DAC — and the commissioner would issue a certificate for a key the
     // device does not hold, which nothing would ever be able to use.
     let owned = commissionee();
+    let paas = [owned.paa.as_slice()];
+    let trust = trusting(&paas);
     let device = device(&owned);
     let admin = administrator();
     let challenge = new_challenge();
-    let mut commissioner = Commissioner::new(base_plan(), new_challenge(), [0xA1; 32], [0xB2; 32]);
-    let ctx = over_pase(&challenge, at(0));
-    while commissioner.stage() != Stage::RequestCsr {
-        let step = match commissioner.stage() {
-            Stage::AddTrustedRoot => commissioner.add_root(&admin.ca, &admin.keys),
-            Stage::AddNoc => commissioner.add_noc(&admin.ca, &admin.keys, None),
-            _ => commissioner.step(),
-        }
-        .expect("a step");
-        let Step::Invoke {
-            cluster,
-            command,
-            fields,
-            ..
-        } = step
-        else {
-            panic!("expected an invoke");
-        };
-        let fields = fields.to_vec();
-        let mut buf = [0u8; 4096];
-        let response = invoke(&device, cluster, command, &fields, &ctx, &mut buf)
-            .expect("answered")
-            .map(<[u8]>::to_vec);
-        commissioner
-            .on_response(response.as_deref())
-            .expect("accepted");
-    }
+    let mut commissioner =
+        Commissioner::new(base_plan(), &trust, new_challenge(), [0xA1; 32], [0xB2; 32]);
+    walk(
+        &mut commissioner,
+        &admin,
+        &device,
+        &challenge,
+        Stage::RequestCsr,
+    );
 
     // Build a `CSRResponse` whose outer DAC signature is perfectly good and whose inner CSR
     // self-signature is not — which is exactly what a device handing over a stolen key would
@@ -959,72 +1065,4 @@ fn a_csr_whose_inner_signature_is_wrong_is_refused() {
         "a CSR that does not prove possession of its own key was accepted"
     );
     assert!(commissioner.operational_key().is_none());
-}
-
-#[test]
-fn a_good_chain_does_not_rescue_a_signature_that_did_not_verify() {
-    // §6.2.3 is a *procedure*, not a menu: the attestation signature and the certificate chain
-    // are two separate checks and passing one does not excuse failing the other. A device whose
-    // chain is impeccable and whose signature is a replay has not proved it holds the DAC key,
-    // which is the only thing the chain is evidence *about*.
-    let owned = commissionee();
-    let device = device(&owned);
-    let admin = administrator();
-    let challenge = new_challenge();
-    let mut honest = Commissioner::new(base_plan(), new_challenge(), [0xA1; 32], [0xB2; 32]);
-    let mut impostor = Commissioner::new(base_plan(), new_challenge(), [0xFF; 32], [0xB2; 32]);
-    let ctx = over_pase(&challenge, at(0));
-
-    for commissioner in [&mut honest, &mut impostor] {
-        while commissioner.stage() != Stage::RequestAttestation {
-            let Step::Invoke {
-                cluster,
-                command,
-                fields,
-                ..
-            } = commissioner.step().expect("a step")
-            else {
-                panic!("expected an invoke");
-            };
-            let fields = fields.to_vec();
-            let mut buf = [0u8; 4096];
-            let response = invoke(&device, cluster, command, &fields, &ctx, &mut buf)
-                .expect("answered")
-                .map(<[u8]>::to_vec);
-            commissioner
-                .on_response(response.as_deref())
-                .expect("accepted");
-        }
-    }
-
-    let Step::Invoke {
-        cluster,
-        command,
-        fields,
-        ..
-    } = honest.step().expect("a step")
-    else {
-        panic!("expected an invoke");
-    };
-    let fields = fields.to_vec();
-    let mut buf = [0u8; 4096];
-    let response = invoke(&device, cluster, command, &fields, &ctx, &mut buf)
-        .expect("answered")
-        .expect("a response command")
-        .to_vec();
-    impostor.on_response(Some(&response)).expect("recorded");
-    assert!(matches!(
-        impostor.attestation(),
-        Some(Attestation::Failed(_))
-    ));
-
-    // The chain is the device's own and verifies perfectly — and the outcome stays Failed.
-    let outcome = impostor
-        .verify_attestation_against(&owned.paa)
-        .expect("the check ran");
-    assert!(
-        matches!(outcome, Attestation::Failed(_)),
-        "a good chain rescued a signature that did not verify"
-    );
-    let _ = admin;
 }

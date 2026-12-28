@@ -1,7 +1,7 @@
 # https://www.getzola.org/documentation/getting-started/configuration/
 base_url = "https://hupe1980.github.io/matter-kit"
 title = "matter-kit"
-description = "A Matter 1.6.1 protocol implementation in Rust: one crate, no_std, no allocation, and no runtime of its own."
+description = "Matter 1.6.1 smart-home stack in Rust for devices, bridges and controllers."
 default_language = "en"
 author = "hupe1980"
 

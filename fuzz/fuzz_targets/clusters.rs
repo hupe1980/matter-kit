@@ -133,7 +133,7 @@ fuzz_target!(|data: &[u8]| {
         Descriptor::new(node, 0),
         BasicInformation::new(&PRODUCT, &location),
         GeneralCommissioning::new(&location, capability, &fail_safe, &window),
-        AdministratorCommissioning::new(&window, &fail_safe, &NO_VENDOR).with_basic(),
+        AdministratorCommissioning::new(&window, &fail_safe, &NO_VENDOR).with_basic(3840),
         OperationalCredentials::new(
             &fabrics,
             &keys,
@@ -192,7 +192,13 @@ fuzz_target!(|data: &[u8]| {
             ..matter_kit::im::InteractionContext::default()
         };
         if let Ok(writes) = request.writes() {
-            if let Ok((bytes, _)) = server.serve_write(writes, &ctx, false, &mut buf) {
+            if let Ok((bytes, _)) = server.serve_write(
+                writes,
+                &ctx,
+                false,
+                &mut matter_kit::im::WriteAction::new(),
+                &mut buf,
+            ) {
                 let response = WriteResponse::decode(bytes)
                     .expect("a served write must produce a decodable response");
                 if let Ok(statuses) = response.statuses() {

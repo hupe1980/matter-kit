@@ -72,6 +72,14 @@ impl DemHooks for Battery {
         true
     }
 
+    fn utc(&self) -> Option<u32> {
+        None
+    }
+
+    fn net_energy(&self) -> i64 {
+        0
+    }
+
     fn base_state(&self) -> ESAStateEnum {
         self.state.get()
     }
@@ -247,7 +255,10 @@ fn a_controller_subscribes_to_an_energy_device_and_is_told_the_real_interval() {
 
     let mut assembler: ReportAssembler<2048> = ReportAssembler::new();
     assert!(assembler.push(&report).expect("push"), "one chunk is whole");
-    let reports: Vec<_> = assembler.reports().map(|r| r.expect("decodes")).collect();
+    let reports: Vec<_> = assembler
+        .attributes()
+        .map(|r| r.expect("decodes"))
+        .collect();
     assert_eq!(reports.len(), 2, "both attributes were reported");
 }
 
@@ -296,7 +307,7 @@ fn a_change_the_controller_asked_about_produces_a_report() {
     assembler.push(&report).expect("push");
 
     let value = assembler
-        .reports()
+        .attributes()
         .next()
         .expect("one report")
         .expect("decodes");

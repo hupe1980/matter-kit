@@ -40,11 +40,15 @@ use super::message::{
     InvokeRequest, ReadRequest, StatusResponse, SubscribeRequest, TimedRequest, WriteRequest,
     opcode,
 };
-use super::server::{AccessControl, ClusterHandler, InteractionContext, ReadCursor, Server};
+use super::server::{
+    AccessControl, ClusterHandler, InteractionContext, ReadCursor, Server, WriteAction,
+};
 use super::status::Status;
 use super::timed::TimedWindows;
 use crate::error::Result;
+use crate::exchange::EXCHANGE_IDLE_TIMEOUT;
 use crate::msg::{ExchangeId, SessionId};
+use crate::platform::Instant;
 
 /// One arriving interaction-model message, with the exchange facts §8.7.4 keys its window on.
 ///
@@ -151,6 +155,8 @@ pub enum Served<'a> {
 #[derive(Debug)]
 pub struct Dispatcher<const W: usize> {
     timed: TimedWindows<W>,
+    /// The chunked writes still going on, each with what its first messages were granted.
+    writes: heapless::Vec<(Option<SessionId>, ExchangeId, Instant, WriteAction), W>,
     max_paths_per_invoke: u16,
 }
 
@@ -168,6 +174,7 @@ impl<const W: usize> Dispatcher<W> {
     pub const fn new(max_paths_per_invoke: u16) -> Self {
         Self {
             timed: TimedWindows::new(),
+            writes: heapless::Vec::new(),
             max_paths_per_invoke: if max_paths_per_invoke == 0 {
                 1
             } else {
@@ -326,9 +333,40 @@ impl<const W: usize> Dispatcher<W> {
         };
         let mut ctx = *ctx;
         ctx.timed = timed;
-        let writes = write.writes()?;
-        let (bytes, _) = server.serve_write(writes, &ctx, write.more_chunked_messages, buf)?;
+        if let Some(status) = server.check_write(write.writes()?, buf.len()) {
+            return if request.groupcast {
+                Ok(Served::Silent)
+            } else {
+                status_reply(status, buf)
+            };
+        }
+        // §10.2.3: the messages of a chunked write are one action, so a list cleared in the
+        // first and filled in the second was granted once.
+        let of_this = |(s, e, _, _): &(Option<SessionId>, ExchangeId, Instant, WriteAction)| {
+            *s == request.session && *e == request.exchange
+        };
+        self.writes
+            .retain(|w| ctx.now.saturating_duration_since(w.2) < EXCHANGE_IDLE_TIMEOUT);
+        let mut action = match self.writes.iter().position(of_this) {
+            Some(i) => self.writes.swap_remove(i).3,
+            None => WriteAction::new(),
+        };
+        let (bytes, _) = server.serve_write(
+            write.writes()?,
+            &ctx,
+            write.more_chunked_messages,
+            &mut action,
+            buf,
+        )?;
         let len = bytes.len();
+        if write.more_chunked_messages {
+            if self.writes.is_full() {
+                self.writes.remove(0);
+            }
+            let _ = self
+                .writes
+                .push((request.session, request.exchange, ctx.now, action));
+        }
         // "If this action was unicast and SuppressResponse is FALSE, a Write Response action
         // SHALL be generated … otherwise no Write Response SHALL be sent."
         if request.groupcast || write.suppress_response {

@@ -91,15 +91,22 @@ pub type Confirmation = [u8; HASH_LEN_BYTES];
 /// "When the computation of `Crypto_PAKEValues_Responder` is done, fields `w0` and `L`
 /// SHALL be stored in the Responder and `w1` SHALL NOT be stored in the Responder."
 ///
-/// This is what goes into a device's factory data. It is 87 octets and it is *not* secret
+/// This is what goes into a device's factory data. It is 97 octets and it is *not* secret
 /// in the way a private key is — but it is not public either: anyone holding it can
 /// impersonate the device to a commissioner, so it is protected like a credential.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Spake2pVerifierData {
     /// `w0` — a scalar, big-endian.
     pub w0: [u8; GROUP_SIZE_BYTES],
     /// `L = w1 · P` — an uncompressed point.
     pub l: [u8; PUBLIC_KEY_SIZE_BYTES],
+}
+
+impl core::fmt::Debug for Spake2pVerifierData {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Whoever holds `w0` and `L` can pose as the device, so they stay out of logs.
+        f.write_str("Spake2pVerifierData(<redacted>)")
+    }
 }
 
 impl Spake2pVerifierData {

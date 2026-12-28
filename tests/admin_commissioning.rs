@@ -145,6 +145,7 @@ fn ctx(now: Instant) -> InteractionContext<'static> {
 fn on_fabric(fabric: u8, now: Instant) -> InteractionContext<'static> {
     InteractionContext {
         fabric_index: Some(FabricIndex(fabric)),
+        session_kind: Some(matter_kit::session::SessionKind::Case),
         now,
         // Every command here is Timed, so a context that reaches the cluster has one open.
         timed: true,
@@ -209,7 +210,7 @@ fn only_one_window_can_be_open_at_a_time() {
     let window = RefCell::new(CommissioningWindow::new());
     let fail_safe = RefCell::new(FailSafe::new(BasicCommissioningInfo::default()));
     let vendor = |_: FabricIndex| None;
-    let cluster = AdministratorCommissioning::new(&window, &fail_safe, &vendor).with_basic();
+    let cluster = AdministratorCommissioning::new(&window, &fail_safe, &vendor).with_basic(3840);
 
     let bytes = verifier_bytes();
     cluster
@@ -221,7 +222,7 @@ fn only_one_window_can_be_open_at_a_time() {
     );
     // The Basic command hits the same rule.
     assert_eq!(
-        cluster.open_basic_commissioning_window(300, 840, &on_fabric(2, at(1))),
+        cluster.open_basic_commissioning_window(300, &on_fabric(2, at(1))),
         Err(AdminStatus::Busy.as_status())
     );
     // And the first window is untouched.
@@ -461,14 +462,14 @@ fn the_basic_command_is_refused_without_the_feature() {
     let vendor = |_: FabricIndex| None;
     let cluster = AdministratorCommissioning::new(&window, &fail_safe, &vendor);
     assert_eq!(
-        cluster.open_basic_commissioning_window(300, 840, &on_fabric(1, at(0))),
+        cluster.open_basic_commissioning_window(300, &on_fabric(1, at(0))),
         Err(StatusIb::new(Status::UnsupportedCommand))
     );
 
-    let cluster = AdministratorCommissioning::new(&window, &fail_safe, &vendor).with_basic();
+    let cluster = AdministratorCommissioning::new(&window, &fail_safe, &vendor).with_basic(3840);
     assert!(
         cluster
-            .open_basic_commissioning_window(300, 840, &on_fabric(1, at(0)))
+            .open_basic_commissioning_window(300, &on_fabric(1, at(0)))
             .is_ok()
     );
     let borrowed = window.borrow();
@@ -514,7 +515,7 @@ fn a_verifier_that_is_only_the_right_length_is_not_a_verifier() {
         "a non-canonical w0 is a verifier nobody computed"
     );
 
-    // And the wrong length, which is the only case the first version caught.
+    // And the wrong length.
     assert!(Spake2pVerifierData::from_bytes(&good[..96]).is_err());
     assert!(Spake2pVerifierData::from_bytes(&[]).is_err());
 }
@@ -599,7 +600,7 @@ fn a_cluster_specific_status_code_reaches_the_wire() {
     let window = RefCell::new(CommissioningWindow::new());
     let fail_safe = RefCell::new(FailSafe::new(BasicCommissioningInfo::default()));
     let vendor = |_: FabricIndex| Some(VendorId(0xFFF1));
-    let cluster = AdministratorCommissioning::new(&window, &fail_safe, &vendor).with_basic();
+    let cluster = AdministratorCommissioning::new(&window, &fail_safe, &vendor).with_basic(3840);
     let bytes = verifier_bytes();
 
     // Success is a plain SUCCESS status: "Response: Y".

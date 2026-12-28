@@ -168,6 +168,363 @@ pub mod event {
     pub const MULTI_PRESS_COMPLETE: EventId = 0x06;
 }
 
+/// The data of `SwitchLatched` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwitchLatchedEvent {
+    /// `NewPosition`, field 0.
+    pub new_position: u8,
+}
+
+impl ToTlv for SwitchLatchedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.new_position.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for SwitchLatchedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut new_position = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => new_position = Some(<u8>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            new_position: new_position.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for SwitchLatchedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `InitialPress` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InitialPressEvent {
+    /// `NewPosition`, field 0.
+    pub new_position: u8,
+}
+
+impl ToTlv for InitialPressEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.new_position.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for InitialPressEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut new_position = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => new_position = Some(<u8>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            new_position: new_position.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for InitialPressEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `LongPress` (event `0x02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LongPressEvent {
+    /// `NewPosition`, field 0.
+    pub new_position: u8,
+}
+
+impl ToTlv for LongPressEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.new_position.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for LongPressEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut new_position = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => new_position = Some(<u8>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            new_position: new_position.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for LongPressEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x02;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `ShortRelease` (event `0x03`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShortReleaseEvent {
+    /// `PreviousPosition`, field 0.
+    pub previous_position: u8,
+}
+
+impl ToTlv for ShortReleaseEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.previous_position.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for ShortReleaseEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut previous_position = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => previous_position = Some(<u8>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            previous_position: previous_position
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for ShortReleaseEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x03;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `LongRelease` (event `0x04`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LongReleaseEvent {
+    /// `PreviousPosition`, field 0.
+    pub previous_position: u8,
+}
+
+impl ToTlv for LongReleaseEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.previous_position.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for LongReleaseEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut previous_position = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => previous_position = Some(<u8>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            previous_position: previous_position
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for LongReleaseEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x04;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `MultiPressOngoing` (event `0x05`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MultiPressOngoingEvent {
+    /// `NewPosition`, field 0.
+    pub new_position: u8,
+    /// `CurrentNumberOfPressesCounted`, field 1.
+    pub current_number_of_presses_counted: u8,
+}
+
+impl ToTlv for MultiPressOngoingEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.new_position.to_tlv(w, Tag::Context(0))?;
+        self.current_number_of_presses_counted
+            .to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for MultiPressOngoingEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut new_position = None;
+        let mut current_number_of_presses_counted = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => new_position = Some(<u8>::from_tlv(reader, &field)?),
+                Some(1) => {
+                    current_number_of_presses_counted = Some(<u8>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            new_position: new_position.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            current_number_of_presses_counted: current_number_of_presses_counted
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for MultiPressOngoingEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x05;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `MultiPressComplete` (event `0x06`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MultiPressCompleteEvent {
+    /// `PreviousPosition`, field 0.
+    pub previous_position: u8,
+    /// `TotalNumberOfPressesCounted`, field 1.
+    pub total_number_of_presses_counted: u8,
+}
+
+impl ToTlv for MultiPressCompleteEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.previous_position.to_tlv(w, Tag::Context(0))?;
+        self.total_number_of_presses_counted
+            .to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for MultiPressCompleteEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut previous_position = None;
+        let mut total_number_of_presses_counted = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => previous_position = Some(<u8>::from_tlv(reader, &field)?),
+                Some(1) => total_number_of_presses_counted = Some(<u8>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            previous_position: previous_position
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            total_number_of_presses_counted: total_number_of_presses_counted
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for MultiPressCompleteEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x06;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

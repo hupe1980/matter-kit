@@ -63,6 +63,7 @@ pub fn load(dm: &Path) -> Result<DataModel, String> {
             bitmaps: Vec::new(),
             structs: Vec::new(),
             typedefs: Vec::new(),
+            shared: Vec::new(),
             attributes: Vec::new(),
             commands: Vec::new(),
             events: Vec::new(),
@@ -78,6 +79,9 @@ pub fn load(dm: &Path) -> Result<DataModel, String> {
             collect_data_types(root, &mut global);
         }
         if !global.enums.is_empty() || !global.structs.is_empty() || !global.bitmaps.is_empty() {
+            for cluster in &mut clusters {
+                share(cluster, &global);
+            }
             clusters.push(global);
         }
     }
@@ -157,6 +161,66 @@ fn next_base_id() -> u32 {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0xFFFF_0001);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Removes from `cluster` the types that are a global one written out again.
+///
+/// A cluster's file repeats the global types its elements use, sometimes as an older copy that
+/// lacks the newest values. Generated twice they would be two Rust types, and a product with a
+/// power meter and an energy meter would need two of everything. An enumeration or bitmap is the
+/// global one if every entry it has is there; a structure if it has the same fields and none of
+/// them has a type that the cluster defines for itself.
+fn share(cluster: &mut Cluster, global: &Cluster) {
+    let mut shared = Vec::new();
+    cluster.enums.retain(|own| {
+        let same = global.enums.iter().any(|g| {
+            g.name == own.name
+                && own.items.iter().all(|i| {
+                    g.items
+                        .iter()
+                        .any(|o| o.value == i.value && o.name == i.name)
+                })
+        });
+        if same {
+            shared.push(own.name.clone());
+        }
+        !same
+    });
+    cluster.bitmaps.retain(|own| {
+        let same = global.bitmaps.iter().any(|g| {
+            g.name == own.name
+                && own
+                    .fields
+                    .iter()
+                    .all(|f| g.fields.iter().any(|o| o.bit == f.bit && o.name == f.name))
+        });
+        if same {
+            shared.push(own.name.clone());
+        }
+        !same
+    });
+    // A structure may hold another one, so this goes on until nothing more can be shared.
+    while let Some(at) = cluster.structs.iter().position(|own| {
+        let local = |kind: &str| {
+            cluster.enums.iter().any(|t| t.name == kind)
+                || cluster.bitmaps.iter().any(|t| t.name == kind)
+                || cluster.structs.iter().any(|t| t.name == kind)
+        };
+        global.structs.iter().any(|g| {
+            g.name == own.name
+                && g.fabric_scoped == own.fabric_scoped
+                && g.fields.len() == own.fields.len()
+                && g.fields.iter().zip(&own.fields).all(|(g, o)| {
+                    (g.id, &g.name, &g.kind, &g.entry, g.nullable, &g.conform)
+                        == (o.id, &o.name, &o.kind, &o.entry, o.nullable, &o.conform)
+                        && !local(&o.kind)
+                        && !o.entry.as_deref().is_some_and(local)
+                })
+        })
+    }) {
+        shared.push(cluster.structs.remove(at).name);
+    }
+    cluster.shared = shared;
 }
 
 /// The synthetic id the `globals` module is filed under.
@@ -697,6 +761,7 @@ fn parse_clusters(root: Node<'_, '_>) -> Vec<Cluster> {
             bitmaps: clone_bitmaps(&bitmaps),
             structs: clone_structs(&structs),
             typedefs: typedefs.clone(),
+            shared: Vec::new(),
             attributes: clone_attributes(&attributes),
             commands: clone_commands(&commands),
             events: clone_events(&events),
@@ -1123,6 +1188,7 @@ fn clone_cluster(cluster: &Cluster) -> Cluster {
         bitmaps: clone_bitmaps(&cluster.bitmaps),
         structs: clone_structs(&cluster.structs),
         typedefs: cluster.typedefs.clone(),
+        shared: cluster.shared.clone(),
         attributes: clone_attributes(&cluster.attributes),
         commands: clone_commands(&cluster.commands),
         events: clone_events(&cluster.events),

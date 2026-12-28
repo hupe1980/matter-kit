@@ -233,7 +233,7 @@ jobs:
       - run: |
           host="$(rustc -vV | sed -n 's/^host: //p')"
           echo "fuzzing on $host"
-          for target in tlv tlv_roundtrip message pase cert case attestation x509 im dm dispatch clusters discovery subscribe chunking acl messaging btp checkin persist conformance scenes energy bdx tcp group ntl; do
+          for target in $(cargo fuzz list); do
             cargo fuzz run --target "$host" "$target" -- \
               -max_total_time=${{ github.event_name == 'schedule' && 600 || 60 }} \
               -rss_limit_mb=4096
@@ -278,6 +278,16 @@ jobs:
       # see, because everything else has matter-kit on both ends. The image is 1.6-era and
       # also carries the SDK's 618 Python certification scripts, which `python.sh` runs.
       - run: ./interop/chip/run.sh
+
+  matter-server:
+    name: Interop (Home Assistant Matter Server)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The controller most energy devices will meet at home, and matter.js inside it is a third
+      # reading of the specification. Both are pinned by `package-lock.json`. Docker builds the
+      # device, so this job needs no toolchain.
+      - run: ./interop/js/run.sh
 
   chip-latest:
     name: Interop (CHIP SDK, upstream tip — advisory)

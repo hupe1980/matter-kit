@@ -49,8 +49,15 @@ pub const MANUAL_CODE_MAX_DIGITS: usize = 21;
 /// There is no way to build one that a device may not ship with, which is the point: the
 /// check belongs at the type, not at each of the several places a passcode enters the
 /// stack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Passcode(u32);
+
+impl core::fmt::Debug for Passcode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Whoever reads it can pair the device, so it stays out of logs.
+        f.write_str("Passcode(<redacted>)")
+    }
+}
 
 impl Passcode {
     /// The smallest legal value.

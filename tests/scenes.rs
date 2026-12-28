@@ -343,12 +343,33 @@ fn the_cluster_matches_the_specification_for_every_feature_combination() {
 #[test]
 fn a_fabric_gets_half_the_table_and_no_more() {
     // §1.4.6: "less than half (rounded down towards 0) of the Scene Table entries". Sixteen
-    // entries, so eight each — and the second fabric still has its eight after the first has
-    // used all of its own.
+    // entries, so seven each: eight would be half, not less than it.
     let table = Table::new(true);
     assert_eq!(table.size(), 16);
-    assert_eq!(table.per_fabric(), 8);
-    assert_eq!(table.capacity(A), 8);
+    assert_eq!(table.per_fabric(), 7);
+    assert_eq!(table.capacity(A), 7);
+}
+
+#[test]
+fn a_fabric_has_scene_info_from_its_first_scene() {
+    // Added but never recalled: there is a count to report and no current scene.
+    let table = Table::new(true);
+    let lamp = Lamp::default();
+    let device = device(&table, &lamp, NAMES);
+    join(&device, A, 1);
+    let fields = add_scene(1, 1, 0, "x", Some(true));
+    invoke(
+        &device,
+        A,
+        scenes::ID,
+        scenes::ADD_SCENE,
+        Some(&fields),
+        None,
+    );
+    assert_eq!(
+        read_fabric_scene_info(&device, A),
+        vec![(A, scenes::UNDEFINED_SCENE, 0, false, 1, 6)]
+    );
 }
 
 // --- AddScene --------------------------------------------------------------------------------
@@ -917,14 +938,14 @@ fn two_fabrics_can_use_the_same_group_and_scene_ids() {
 
 #[test]
 fn one_fabric_cannot_exhaust_the_table() {
-    // The point of §1.4.6's ceiling: eight of sixteen, and the second ecosystem still has its
-    // own eight rather than a table somebody else filled.
+    // The point of §1.4.6's ceiling: seven of sixteen, and the second ecosystem still has its
+    // own seven rather than a table somebody else filled.
     let table = Table::new(true);
     let lamp = Lamp::default();
     let device = device(&table, &lamp, NAMES);
     join(&device, A, 7);
     join(&device, B, 7);
-    for scene in 1..=8u8 {
+    for scene in 1..=7u8 {
         let answer = invoke(
             &device,
             A,
@@ -940,12 +961,12 @@ fn one_fabric_cannot_exhaust_the_table() {
         A,
         scenes::ID,
         scenes::ADD_SCENE,
-        Some(&add_scene(7, 9, 0, "", Some(true))),
+        Some(&add_scene(7, 8, 0, "", Some(true))),
         None,
     );
     assert_eq!(status_of(&answer), Status::ResourceExhausted.value());
     assert_eq!(table.capacity(A), 0);
-    assert_eq!(table.capacity(B), 8);
+    assert_eq!(table.capacity(B), 7);
 
     let answer = invoke(
         &device,
@@ -1033,8 +1054,8 @@ fn get_scene_membership_lists_one_groups_scenes_with_the_capacity_left() {
             assert_eq!(status, SUCCESS);
             assert_eq!(group, 7);
             assert_eq!(list, Some(vec![1, 4]));
-            // Three of this fabric's eight used.
-            assert_eq!(capacity, Some(5));
+            // Three of this fabric's seven used.
+            assert_eq!(capacity, Some(4));
         }
         other => panic!("{other:?}"),
     }
@@ -1135,17 +1156,22 @@ fn recalling_a_scene_invalidates_every_other_fabrics_view() {
             None,
         );
     }
-    // B recalled last, so only B's view is still valid.
+    // B recalled last, so only B's view is still valid. Which scene a fabric recalled is
+    // fabric-sensitive: each reads its own, and of the other only what is not.
     let info = read_fabric_scene_info(&device, A);
     assert_eq!(info.len(), 2);
-    assert_eq!(info[0], (A, 1u8, 7u16, false, 1u8, 7u8));
-    assert_eq!(info[1], (B, 1, 7, true, 1, 7));
+    assert_eq!(info[0], (A, 1u8, 7u16, false, 1u8, 6u8));
+    assert_eq!(info[1], (B, 0, 0, false, 1, 6));
+    let info = read_fabric_scene_info(&device, B);
+    assert_eq!(info[1], (B, 1, 7, true, 1, 6));
 
     // Any S-quality attribute changing by other means invalidates them all — turning the
     // light on by hand means the endpoint matches nobody's scene.
     table.invalidate();
-    let info = read_fabric_scene_info(&device, A);
-    assert!(info.iter().all(|entry| !entry.3));
+    for fabric in [A, B] {
+        let info = read_fabric_scene_info(&device, fabric);
+        assert!(info.iter().all(|entry| !entry.3));
+    }
 }
 
 #[test]

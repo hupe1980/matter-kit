@@ -92,12 +92,23 @@ fn node() -> Node<'static> {
     Node::new(ENDPOINTS)
 }
 
+/// Every cluster at one version.
+#[derive(Debug)]
+struct Fixed(u32);
+
+impl matter_kit::dm::DataVersionSource for Fixed {
+    fn version(&self, _endpoint: u16, _cluster: u32) -> u32 {
+        self.0
+    }
+    fn touch(&self, _endpoint: u16, _cluster: u32) {}
+}
+
 /// Records what was written and what was invoked.
 #[derive(Default)]
 struct Handler {
     writes: RefCell<heapless::Vec<(u32, u8), 16>>,
     invokes: RefCell<heapless::Vec<u32, 16>>,
-    /// The data version this handler reports; `None` disables the staleness check.
+    /// The cluster's data version; `None` leaves the server without any.
     version: Option<u32>,
 }
 
@@ -110,10 +121,6 @@ impl matter_kit::im::ClusterHandler for Handler {
         tag: Tag,
     ) -> Result<(), Status> {
         w.unsigned(tag, 1).map_err(|_| Status::Failure)
-    }
-
-    fn data_version(&self, _resolved: &Resolved<'_>) -> Option<u32> {
-        self.version
     }
 
     fn write(
@@ -190,9 +197,19 @@ fn write<A: AccessControl>(
     ctx: &InteractionContext,
 ) -> Vec<(AttributePath, Status)> {
     let mut buf = [0u8; 2048];
-    let server = Server::new(node(), access, handler, 64);
+    let versions = handler.version.map(Fixed);
+    let mut server = Server::new(node(), access, handler, 64);
+    if let Some(versions) = &versions {
+        server = server.with_data_versions(versions);
+    }
     let (bytes, _) = server
-        .serve_write(writes.iter().copied().map(Ok), ctx, false, &mut buf)
+        .serve_write(
+            writes.iter().copied().map(Ok),
+            ctx,
+            false,
+            &mut matter_kit::im::WriteAction::new(),
+            &mut buf,
+        )
         .expect("serve");
     let response = WriteResponse::decode(bytes).expect("decode");
     response
@@ -905,6 +922,7 @@ fn a_handler_that_does_not_implement_write_or_invoke_refuses_them() {
             })],
             &untimed(),
             false,
+            &mut matter_kit::im::WriteAction::new(),
             &mut buf,
         )
         .expect("serve");
@@ -1172,19 +1190,37 @@ fn a_timed_write_may_not_be_chunked() {
     let server = Server::new(node(), &Holds(Privilege::Administer), &handler, 64);
 
     let err = server
-        .serve_write([Ok(data)], &timed(), true, &mut buf)
+        .serve_write(
+            [Ok(data)],
+            &timed(),
+            true,
+            &mut matter_kit::im::WriteAction::new(),
+            &mut buf,
+        )
         .expect_err("a chunked timed write is refused");
     assert_eq!(err.code(), matter_kit::ErrorCode::InvalidAction);
 
     // The same write unchunked is fine, and an untimed chunked one is ordinary.
     assert!(
         server
-            .serve_write([Ok(data)], &timed(), false, &mut buf)
+            .serve_write(
+                [Ok(data)],
+                &timed(),
+                false,
+                &mut matter_kit::im::WriteAction::new(),
+                &mut buf
+            )
             .is_ok()
     );
     assert!(
         server
-            .serve_write([Ok(data)], &untimed(), true, &mut buf)
+            .serve_write(
+                [Ok(data)],
+                &untimed(),
+                true,
+                &mut matter_kit::im::WriteAction::new(),
+                &mut buf
+            )
             .is_ok()
     );
 }

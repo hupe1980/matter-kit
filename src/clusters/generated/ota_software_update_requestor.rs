@@ -278,7 +278,9 @@ impl<'a> FromTlv<'a> for ProviderLocation {
             provider_node_id: provider_node_id
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             endpoint: endpoint.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
@@ -353,6 +355,200 @@ impl<'a> FromTlv<'a> for AnnounceOTAProviderFields<'a> {
             endpoint: endpoint.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
         })
     }
+}
+
+/// The data of `StateTransition` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StateTransitionEvent {
+    /// `PreviousState`, field 0.
+    pub previous_state: UpdateStateEnum,
+    /// `NewState`, field 1.
+    pub new_state: UpdateStateEnum,
+    /// `Reason`, field 2.
+    pub reason: ChangeReasonEnum,
+    /// `TargetSoftwareVersion`, field 3.
+    pub target_software_version: Nullable<u32>,
+}
+
+impl ToTlv for StateTransitionEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.previous_state.to_tlv(w, Tag::Context(0))?;
+        self.new_state.to_tlv(w, Tag::Context(1))?;
+        self.reason.to_tlv(w, Tag::Context(2))?;
+        self.target_software_version.to_tlv(w, Tag::Context(3))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for StateTransitionEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut previous_state = None;
+        let mut new_state = None;
+        let mut reason = None;
+        let mut target_software_version = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => previous_state = Some(<UpdateStateEnum>::from_tlv(reader, &field)?),
+                Some(1) => new_state = Some(<UpdateStateEnum>::from_tlv(reader, &field)?),
+                Some(2) => reason = Some(<ChangeReasonEnum>::from_tlv(reader, &field)?),
+                Some(3) => {
+                    target_software_version = Some(<Nullable<u32>>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            previous_state: previous_state
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            new_state: new_state.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            reason: reason.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            target_software_version: target_software_version
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for StateTransitionEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `VersionApplied` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VersionAppliedEvent {
+    /// `SoftwareVersion`, field 0.
+    pub software_version: u32,
+    /// `ProductID`, field 1.
+    pub product_id: u16,
+}
+
+impl ToTlv for VersionAppliedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.software_version.to_tlv(w, Tag::Context(0))?;
+        self.product_id.to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for VersionAppliedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut software_version = None;
+        let mut product_id = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => software_version = Some(<u32>::from_tlv(reader, &field)?),
+                Some(1) => product_id = Some(<u16>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            software_version: software_version
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            product_id: product_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for VersionAppliedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `DownloadError` (event `0x02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DownloadErrorEvent {
+    /// `SoftwareVersion`, field 0.
+    pub software_version: u32,
+    /// `BytesDownloaded`, field 1.
+    pub bytes_downloaded: u64,
+    /// `ProgressPercent`, field 2.
+    pub progress_percent: Nullable<u8>,
+    /// `PlatformCode`, field 3.
+    pub platform_code: Nullable<i64>,
+}
+
+impl ToTlv for DownloadErrorEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.software_version.to_tlv(w, Tag::Context(0))?;
+        self.bytes_downloaded.to_tlv(w, Tag::Context(1))?;
+        self.progress_percent.to_tlv(w, Tag::Context(2))?;
+        self.platform_code.to_tlv(w, Tag::Context(3))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for DownloadErrorEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut software_version = None;
+        let mut bytes_downloaded = None;
+        let mut progress_percent = None;
+        let mut platform_code = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => software_version = Some(<u32>::from_tlv(reader, &field)?),
+                Some(1) => bytes_downloaded = Some(<u64>::from_tlv(reader, &field)?),
+                Some(2) => progress_percent = Some(<Nullable<u8>>::from_tlv(reader, &field)?),
+                Some(3) => platform_code = Some(<Nullable<i64>>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            software_version: software_version
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            bytes_downloaded: bytes_downloaded
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            progress_percent: progress_percent
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            platform_code: platform_code.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for DownloadErrorEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x02;
+    const PRIORITY: EventPriority = EventPriority::Info;
 }
 
 /// Every attribute the specification defines, with its conformance.

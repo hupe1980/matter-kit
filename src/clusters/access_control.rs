@@ -372,32 +372,6 @@ impl<'a, C: Config, const N: usize, const S: usize, const T: usize> AccessContro
         self.auxiliary
     }
 
-    /// Takes the pending `AuxiliaryAccessUpdated` events (§9.10.9.4), each encoded into `buf`
-    /// as the event's data and handed to `each` with its fabric.
-    pub fn take_auxiliary_updates(
-        &self,
-        each: &mut dyn FnMut(FabricIndex, crate::error::Result<&[u8]>),
-    ) {
-        let Some(auxiliary) = self.auxiliary else {
-            return;
-        };
-        auxiliary.take_updates(&mut |fabric, admin| {
-            let mut buf = [0u8; 32];
-            let mut w = TlvWriter::new_in(&mut buf, ContainerKind::Structure);
-            let encoded = (|| {
-                w.start_structure(Tag::Context(7))?;
-                match admin {
-                    Some(id) => w.unsigned(Tag::Context(0), id.0)?,
-                    None => w.null(Tag::Context(0))?,
-                }
-                w.unsigned(Tag::Context(FABRIC_INDEX_FIELD), u64::from(fabric.0))?;
-                w.end_container()?;
-                w.finish()
-            })();
-            each(fabric, encoded);
-        });
-    }
-
     /// The list this cluster edits.
     #[must_use]
     pub const fn acl(&self) -> &'a RefCell<Acl<C, N, S, T>> {
@@ -435,16 +409,6 @@ impl<'a, C: Config, const N: usize, const S: usize, const T: usize> AccessContro
         Ok(())
     }
 
-    /// Takes the [`EntryChanged`] records the last writes produced (§9.10.9.1).
-    ///
-    /// The device turns these into events in its own store. Draining rather than reading
-    /// means a record is reported once, and a device that never drains cannot silently
-    /// accumulate them forever — the buffer is fixed and the oldest records are dropped,
-    /// the same way §7.14.2's event ring drops its oldest.
-    pub fn take_changes(&self) -> heapless::Vec<EntryChanged<S, T>, PENDING> {
-        core::mem::take(&mut self.pending.borrow_mut())
-    }
-
     fn record(&self, change: EntryChanged<S, T>) {
         let mut pending = self.pending.borrow_mut();
         if pending.is_full() {
@@ -457,7 +421,7 @@ impl<'a, C: Config, const N: usize, const S: usize, const T: usize> AccessContro
 
     /// Whether a fabric's entries belong in this read (§7.19.1.8.2).
     fn visible(ctx: &InteractionContext<'_>, index: FabricIndex) -> bool {
-        !ctx.fabric_filtered || ctx.fabric_index == Some(index)
+        ctx.lists(index)
     }
 
     fn read_acl(
@@ -470,7 +434,11 @@ impl<'a, C: Config, const N: usize, const S: usize, const T: usize> AccessContro
         let acl = self.acl.borrow();
         full(w.start_array(tag))?;
         for entry in acl.entries().filter(|e| Self::visible(ctx, e.fabric_index)) {
-            full(write_entry(w, Tag::Anonymous, entry))?;
+            full(if ctx.owns(entry.fabric_index) {
+                write_entry(w, Tag::Anonymous, entry)
+            } else {
+                write_foreign_entry(w, entry.fabric_index)
+            })?;
         }
         full(w.end_container())
     }
@@ -494,13 +462,27 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> AccessControl<'_
                 return;
             }
             for chunk in endpoints.chunks(T.max(1)) {
-                result = result.and_then(|()| write_auxiliary_entry(w, fabric, group, chunk));
+                result = result.and_then(|()| {
+                    if ctx.owns(fabric) {
+                        write_auxiliary_entry(w, fabric, group, chunk)
+                    } else {
+                        write_foreign_entry(w, fabric)
+                    }
+                });
             }
         });
         result
             .and_then(|()| w.end_container())
             .map_err(|_| Status::ResourceExhausted)
     }
+}
+
+/// What another fabric is shown of an entry: whose it is. Every other field of
+/// `AccessControlEntryStruct` and `AccessControlExtensionStruct` is fabric-sensitive.
+fn write_foreign_entry(w: &mut TlvWriter<'_>, fabric: FabricIndex) -> crate::error::Result<()> {
+    w.start_structure(Tag::Anonymous)?;
+    w.unsigned(Tag::Context(FABRIC_INDEX_FIELD), u64::from(fabric.0))?;
+    w.end_container()
 }
 
 /// One generated `AccessControlEntryStruct`: Operate, Group, `[group]`, the endpoints,
@@ -691,6 +673,45 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> ClusterHandler
     /// §9.10.5.3: every ACL entry carries a `FabricIndex`, and §11.18.6.12 removes them with
     /// the fabric. An entry that survives grants the *next* holder of that index whatever it
     /// granted — the one case in this file that is an escalation rather than a leak.
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        for change in core::mem::take(&mut *self.pending.borrow_mut()) {
+            // §7.14.4: the event belongs to the fabric whose list changed, so one administrator
+            // cannot read another's audit trail.
+            turn.raise_with(
+                ID,
+                ACCESS_CONTROL_ENTRY_CHANGED,
+                EventPriority::Info,
+                Some(change.fabric_index),
+                |w| change.encode(w, Tag::Context(7)),
+            );
+        }
+        let Some(auxiliary) = self.auxiliary else {
+            return;
+        };
+        auxiliary.take_updates(&mut |fabric, admin| {
+            turn.changed(ID);
+            turn.raise_with(
+                ID,
+                AUXILIARY_ACCESS_UPDATED,
+                EventPriority::Info,
+                Some(fabric),
+                |w| {
+                    w.start_structure(Tag::Context(7))?;
+                    match admin {
+                        Some(id) => w.unsigned(Tag::Context(0), id.0)?,
+                        None => w.null(Tag::Context(0))?,
+                    }
+                    w.unsigned(Tag::Context(FABRIC_INDEX_FIELD), u64::from(fabric.0))?;
+                    w.end_container()
+                },
+            );
+        });
+    }
+
+    fn next_turn(&self) -> Option<crate::platform::Instant> {
+        (!self.pending.borrow().is_empty()).then_some(crate::platform::Instant::ZERO)
+    }
+
     fn on_lifecycle(&self, event: crate::im::Lifecycle) {
         if let crate::im::Lifecycle::FabricRemoved(fabric) = event {
             self.acl.borrow_mut().remove_fabric(fabric);
@@ -779,13 +800,11 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> ClusterHandler
                 // many would be dropped by `record` anyway; copying further would buy nothing.
                 let removed: heapless::Vec<Entry<S, T>, PENDING> =
                     acl.of_fabric(fabric_index).take(PENDING).cloned().collect();
-                // A replace that fails partway leaves the fabric's list partly rebuilt. That
-                // is not a defect to hide: §10.6.4.3.1 says so directly — "clients that
-                // receive an error status for a write action to a list attribute SHOULD NOT
-                // assume that the list contents are unchanged" — and pretending otherwise
-                // would mean buffering a second copy of the whole list to roll back to.
                 acl.replace_fabric(fabric_index, replacement)
-                    .map_err(|_| Status::ConstraintError)?;
+                    .map_err(|e| match e.code() {
+                        crate::ErrorCode::NoSpace => Status::ResourceExhausted,
+                        _ => Status::ConstraintError,
+                    })?;
                 let added: heapless::Vec<Entry<S, T>, PENDING> =
                     acl.of_fabric(fabric_index).take(PENDING).cloned().collect();
                 drop(acl);

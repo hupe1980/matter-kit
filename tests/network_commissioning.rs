@@ -22,6 +22,7 @@
 )]
 
 use core::cell::{Cell, RefCell};
+use core::task::Poll;
 
 use matter_kit::clusters::network_commissioning::{
     self as netcomm, Capabilities, ConnectOutcome, EthernetDriver, NetworkCommissioning,
@@ -463,12 +464,12 @@ impl NetworkDriver for FakeWiFi {
         NetworkKind::WiFi
     }
 
-    fn scan(&self, ssid: Option<&[u8]>, results: &mut ScanResults<'_, '_>) -> NetworkStatus {
+    fn scan(&self, ssid: Option<&[u8]>, results: &mut ScanResults<'_, '_>) -> Poll<NetworkStatus> {
         self.scanned.set(true);
         *self.last_scan_ssid.borrow_mut() = ssid.map(<[u8]>::to_vec);
         let status = self.scan_status.get().unwrap_or(NetworkStatus::Success);
         if !status.is_success() {
-            return status;
+            return Poll::Ready(status);
         }
         results
             .wifi(&WiFiScanResult {
@@ -480,7 +481,7 @@ impl NetworkDriver for FakeWiFi {
                 rssi: Some(-52),
             })
             .expect("fits");
-        status
+        Poll::Ready(status)
     }
 
     fn add_or_update_wifi(&self, ssid: &[u8], credentials: &[u8]) -> NetworkStatus {
@@ -494,8 +495,8 @@ impl NetworkDriver for FakeWiFi {
         self.credentials.borrow_mut().retain(|(ssid, _)| ssid != id);
     }
 
-    fn connect(&self, _id: &[u8]) -> ConnectOutcome {
-        self.connect.get().unwrap_or_else(ConnectOutcome::success)
+    fn connect(&self, _id: &[u8]) -> Poll<ConnectOutcome> {
+        Poll::Ready(self.connect.get().unwrap_or_else(ConnectOutcome::success))
     }
 
     fn set_interface_enabled(&self, _enabled: bool) -> Result<(), Status> {
@@ -514,7 +515,7 @@ impl NetworkDriver for FakeThread {
         NetworkKind::Thread
     }
 
-    fn scan(&self, _ssid: Option<&[u8]>, results: &mut ScanResults<'_, '_>) -> NetworkStatus {
+    fn scan(&self, _ssid: Option<&[u8]>, results: &mut ScanResults<'_, '_>) -> Poll<NetworkStatus> {
         results
             .thread(&ThreadScanResult {
                 pan_id: 0x1234,
@@ -527,7 +528,7 @@ impl NetworkDriver for FakeThread {
                 lqi: 200,
             })
             .expect("fits");
-        NetworkStatus::Success
+        Poll::Ready(NetworkStatus::Success)
     }
 
     fn add_or_update_thread(&self, dataset: &[u8]) -> NetworkStatus {
@@ -535,8 +536,8 @@ impl NetworkDriver for FakeThread {
         NetworkStatus::Success
     }
 
-    fn connect(&self, _id: &[u8]) -> ConnectOutcome {
-        ConnectOutcome::success()
+    fn connect(&self, _id: &[u8]) -> Poll<ConnectOutcome> {
+        Poll::Ready(ConnectOutcome::success())
     }
 }
 
@@ -1297,7 +1298,7 @@ impl NetworkDriver for FloodingWiFi {
         NetworkKind::WiFi
     }
 
-    fn scan(&self, _ssid: Option<&[u8]>, results: &mut ScanResults<'_, '_>) -> NetworkStatus {
+    fn scan(&self, _ssid: Option<&[u8]>, results: &mut ScanResults<'_, '_>) -> Poll<NetworkStatus> {
         for n in 0..200u8 {
             // Deliberately ignoring the error, which is the case under test.
             let _ = results.wifi(&WiFiScanResult {
@@ -1309,7 +1310,7 @@ impl NetworkDriver for FloodingWiFi {
                 rssi: Some(-40),
             });
         }
-        NetworkStatus::Success
+        Poll::Ready(NetworkStatus::Success)
     }
 }
 
@@ -1359,4 +1360,125 @@ fn a_flooding_driver_produces_a_truncated_but_well_formed_list() {
         entries < 200,
         "and the rest were dropped rather than half-written"
     );
+}
+
+/// What a real driver keeps: working credentials, and the ones it would go back to.
+#[derive(Default)]
+struct Radio {
+    working: RefCell<Vec<Vec<u8>>>,
+    saved: RefCell<Vec<Vec<u8>>>,
+    /// How many more times a scan or a connection is still under way.
+    busy: Cell<u8>,
+}
+
+impl NetworkDriver for Radio {
+    fn kind(&self) -> NetworkKind {
+        NetworkKind::WiFi
+    }
+    fn add_or_update_wifi(&self, ssid: &[u8], _credentials: &[u8]) -> NetworkStatus {
+        self.working.borrow_mut().push(ssid.to_vec());
+        NetworkStatus::Success
+    }
+    fn forget(&self, id: &[u8]) {
+        self.working.borrow_mut().retain(|ssid| ssid != id);
+    }
+    fn commit(&self) {
+        *self.saved.borrow_mut() = self.working.borrow().clone();
+    }
+    fn revert(&self) {
+        *self.working.borrow_mut() = self.saved.borrow().clone();
+    }
+    fn connect(&self, _id: &[u8]) -> Poll<ConnectOutcome> {
+        match self.busy.get() {
+            0 => Poll::Ready(ConnectOutcome::failed_with(NetworkStatus::AuthFailure, -7)),
+            n => {
+                self.busy.set(n.saturating_sub(1));
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// §11.10.7.2.2 step 5: the driver's credentials go back together with the list, or the list
+/// names a network nobody has the password for.
+#[test]
+fn an_expired_fail_safe_brings_the_forgotten_credentials_back() {
+    let driver = Radio::default();
+    driver.working.borrow_mut().push(b"Home".to_vec());
+    driver.commit();
+    let fail_safe = armed_fail_safe();
+    let cluster = NetworkCommissioning::<_, 1>::new(&driver, &fail_safe, Capabilities::default());
+    cluster.store_mut().seed(b"Home", true).unwrap();
+    let ctx = ctx(at(1));
+    let mut buf = [0u8; 2048];
+    let mut w = TlvWriter::new_in(&mut buf, ContainerKind::Structure);
+
+    // The list is full, so the driver is never told about the network that was refused.
+    cluster
+        .add_or_update_wifi(b"Other", b"password", None, &ctx, &mut w, Tag::Context(1))
+        .unwrap();
+    assert_eq!(*driver.working.borrow(), [b"Home".to_vec()]);
+
+    cluster
+        .remove_network(b"Home", None, &ctx, &mut w, Tag::Context(1))
+        .unwrap();
+    assert!(driver.working.borrow().is_empty());
+    cluster.on_fail_safe_expired();
+    assert!(cluster.store().position(b"Home").is_some());
+    assert_eq!(*driver.working.borrow(), [b"Home".to_vec()]);
+}
+
+/// §11.9.6.8: `LastConnectErrorValue` is about connecting, so a scan or a list change leaves it.
+#[test]
+fn the_last_connect_error_survives_other_commands() {
+    let driver = Radio::default();
+    let fail_safe = armed_fail_safe();
+    let cluster = NetworkCommissioning::<_, 2>::new(&driver, &fail_safe, Capabilities::default());
+    cluster.store_mut().seed(b"Home", false).unwrap();
+    let node = node(WIFI_CLUSTERS);
+    let ctx = ctx(at(1));
+    let error = || {
+        let resolved = node
+            .resolve(0, netcomm::ID, netcomm::LAST_CONNECT_ERROR_VALUE)
+            .unwrap();
+        let mut out = [0u8; 64];
+        let mut w = TlvWriter::new(&mut out);
+        cluster
+            .read(&resolved, &ctx, &mut w, Tag::Anonymous)
+            .unwrap();
+        let bytes = w.finish().unwrap();
+        let mut reader = TlvReader::new(bytes);
+        let value = reader.next_element().unwrap().unwrap();
+        value.signed().ok()
+    };
+    let mut buf = [0u8; 2048];
+    let mut w = TlvWriter::new_in(&mut buf, ContainerKind::Structure);
+    cluster
+        .connect_network(b"Home", None, &ctx, &mut w, Tag::Context(1))
+        .unwrap();
+    assert_eq!(error(), Some(-7));
+    cluster
+        .add_or_update_wifi(b"Other", b"password", None, &ctx, &mut w, Tag::Context(1))
+        .unwrap();
+    assert_eq!(error(), Some(-7));
+    for id in [&b"Home"[..], b"Other"] {
+        cluster
+            .remove_network(id, None, &ctx, &mut w, Tag::Context(1))
+            .unwrap();
+    }
+    assert_eq!(error(), None, "no network configuration is left");
+}
+
+/// With nobody to come back to it, a command without an answer is `BUSY`, and not a lie.
+#[test]
+fn a_connection_under_way_is_busy_without_a_runtime() {
+    let driver = Radio::default();
+    driver.busy.set(1);
+    let fail_safe = armed_fail_safe();
+    let cluster = NetworkCommissioning::<_, 2>::new(&driver, &fail_safe, Capabilities::default());
+    cluster.store_mut().seed(b"Home", false).unwrap();
+    let mut buf = [0u8; 256];
+    let mut w = TlvWriter::new_in(&mut buf, ContainerKind::Structure);
+    let outcome = cluster.connect_network(b"Home", None, &ctx(at(1)), &mut w, Tag::Context(1));
+    assert_eq!(outcome, Err(Status::Busy));
 }

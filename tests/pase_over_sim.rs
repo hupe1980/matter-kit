@@ -27,7 +27,7 @@ use matter_kit::msg::{
     Destination, MessageHeader, NodeId, NonceSource, ProtocolHeader, ProtocolId, SessionId,
     protect, unprotect,
 };
-use matter_kit::platform::sim::{SimNet, block_on};
+use matter_kit::platform::sim::{SimNet, SimRng, block_on};
 use matter_kit::platform::{PeerAddr, Timer, Udp};
 use matter_kit::sc::{
     PaseInitiator, PaseResponder, PbkdfParameters, ResponderConfig, SessionParams, opcode,
@@ -609,4 +609,22 @@ fn two_runs_with_the_same_passcode_produce_different_keys() {
 
     assert_ne!(a.i2r, b.i2r, "a new exchange must produce new keys");
     assert_ne!(a.attestation_challenge, b.attestation_challenge);
+}
+
+#[test]
+fn what_pairs_a_device_does_not_print_itself() {
+    // A device or a commissioner that logs its state with `{:?}` must not log the way in.
+    let rng = SimRng::new(3);
+    let secret = 20_202_021;
+    let kept = matter_kit::node::Passcode::new(secret, 1_000, &rng).expect("passcode");
+    let printed = format!(
+        "{:?} {:?} {:?}",
+        kept,
+        matter_kit::commissioning::Passcode::new(secret).expect("legal"),
+        PaseInitiator::new(secret, SessionId(1), None, None),
+    );
+    assert!(!printed.contains("20202021"), "{printed}");
+    // `w0` as a derived `Debug` would print it.
+    let w0 = format!("{:?}", kept.verifier.w0);
+    assert!(!printed.contains(&w0), "{printed}");
 }

@@ -63,6 +63,26 @@ pub mod status {
 /// not change anything would be reading a constant dressed as a control.
 pub const MODES_MIN: usize = 2;
 
+/// The encoding of one standard mode tag, for [`ModeOptionStruct::mode_tags`].
+///
+/// ```
+/// use matter_kit::clusters::mode::{self, ModeOptionStruct};
+/// use matter_kit::tlv::TlvList;
+///
+/// const TIME_OF_USE: ModeOptionStruct<'static> = ModeOptionStruct {
+///     label: "Time of use",
+///     mode: 1,
+///     mode_tags: TlvList::from_members(const { &mode::tag(0x4001) }),
+/// };
+/// assert_eq!(TIME_OF_USE.mode_tags.iter().next().unwrap().unwrap().value, 0x4001);
+/// ```
+#[must_use]
+pub const fn tag(value: u16) -> [u8; 6] {
+    let [low, high] = value.to_le_bytes();
+    // An anonymous structure with one member, `Value`, under context tag 1.
+    [0x15, 0x25, 0x01, low, high, 0x18]
+}
+
 /// What the product does when the mode changes.
 pub trait ModeHooks {
     /// §1.10.7.1.1: go to `mode`.
@@ -110,6 +130,10 @@ impl<'a, H: ModeHooks, const CLUSTER: ClusterId> Mode<'a, H, CLUSTER> {
     /// when `supported` breaks §1.10.6.1: fewer than two entries, a repeated `Mode`, a repeated
     /// `Label`, or two entries whose mode-tag *sets* are equal. A controller shown two modes it
     /// cannot tell apart has no way to know that it cannot.
+    ///
+    /// Fails too when an entry has no standard tag or the same tag twice, and when the list as a
+    /// whole breaks the derived cluster's own rules: an Energy EVSE Mode needs a `Manual` entry,
+    /// an RVC Run Mode an `Idle` and a `Cleaning` one, and so on.
     pub fn new(
         spec: &'static crate::dm::spec::Cluster,
         hooks: &'a H,
@@ -132,6 +156,7 @@ impl<'a, H: ModeHooks, const CLUSTER: ClusterId> Mode<'a, H, CLUSTER> {
                 }
             }
         }
+        check_tags(CLUSTER, supported)?;
         if !supported.iter().any(|entry| entry.mode == current) {
             // §1.10.6.2: "The value of this field SHALL match the Mode field of one of the
             // entries in the SupportedModes attribute."
@@ -252,6 +277,189 @@ impl<'a, H: ModeHooks, const CLUSTER: ClusterId> Mode<'a, H, CLUSTER> {
             Some(_) => Err(Status::ConstraintError),
         }
     }
+}
+
+/// What a derived cluster asks of the tags in `SupportedModes`.
+struct TagRules {
+    /// For each group, some entry has to carry at least one of its tags.
+    required: &'static [&'static [u16]],
+    /// No entry may carry both tags of a pair.
+    exclusive: &'static [(u16, u16)],
+}
+
+/// The derived cluster's own rules, from the "SupportedModes Attribute" section of its chapter.
+const fn tag_rules(cluster: ClusterId) -> TagRules {
+    use crate::clusters::generated as spec;
+    match cluster {
+        spec::rvc_run_mode::ID => {
+            const {
+                use spec::rvc_run_mode::ModeTag as T;
+                TagRules {
+                    required: &[&[T::Idle.value()], &[T::Cleaning.value()]],
+                    exclusive: &[
+                        (T::Idle.value(), T::Cleaning.value()),
+                        (T::Idle.value(), T::Mapping.value()),
+                        (T::Cleaning.value(), T::Mapping.value()),
+                    ],
+                }
+            }
+        }
+        spec::rvc_clean_mode::ID => {
+            const {
+                use spec::rvc_clean_mode::ModeTag as T;
+                TagRules {
+                    required: &[&[T::Vacuum.value(), T::Mop.value()]],
+                    exclusive: &[],
+                }
+            }
+        }
+        spec::refrigerator_and_temperature_controlled_cabinet_mode::ID => {
+            const {
+                use spec::refrigerator_and_temperature_controlled_cabinet_mode::ModeTag as T;
+                TagRules {
+                    required: &[&[T::Auto.value()]],
+                    exclusive: &[],
+                }
+            }
+        }
+        spec::laundry_washer_mode::ID => {
+            const {
+                use spec::laundry_washer_mode::ModeTag as T;
+                TagRules {
+                    required: &[&[T::Normal.value()]],
+                    exclusive: &[],
+                }
+            }
+        }
+        spec::dishwasher_mode::ID => {
+            const {
+                use spec::dishwasher_mode::ModeTag as T;
+                TagRules {
+                    required: &[&[T::Normal.value()]],
+                    exclusive: &[],
+                }
+            }
+        }
+        spec::oven_mode::ID => {
+            const {
+                use spec::oven_mode::ModeTag as T;
+                TagRules {
+                    required: &[&[T::Bake.value()]],
+                    exclusive: &[],
+                }
+            }
+        }
+        spec::microwave_oven_mode::ID => {
+            const {
+                use spec::microwave_oven_mode::ModeTag as T;
+                TagRules {
+                    required: &[&[T::Normal.value()]],
+                    exclusive: &[(T::Normal.value(), T::Defrost.value())],
+                }
+            }
+        }
+        spec::energy_evse_mode::ID => {
+            const {
+                use spec::energy_evse_mode::ModeTag as T;
+                TagRules {
+                    required: &[&[T::Manual.value()]],
+                    exclusive: &[
+                        (T::Manual.value(), T::TimeOfUse.value()),
+                        (T::Manual.value(), T::SolarCharging.value()),
+                    ],
+                }
+            }
+        }
+        spec::water_heater_mode::ID => {
+            const {
+                use spec::water_heater_mode::ModeTag as T;
+                TagRules {
+                    required: &[&[T::Manual.value()], &[T::Off.value()]],
+                    exclusive: &[
+                        (T::Off.value(), T::Manual.value()),
+                        (T::Off.value(), T::Timed.value()),
+                        (T::Manual.value(), T::Timed.value()),
+                    ],
+                }
+            }
+        }
+        spec::device_energy_management_mode::ID => {
+            const {
+                use spec::device_energy_management_mode::ModeTag as T;
+                TagRules {
+                    required: &[
+                        &[T::NoOptimization.value()],
+                        &[T::LocalOptimization.value()],
+                        &[T::GridOptimization.value()],
+                    ],
+                    exclusive: &[
+                        (T::NoOptimization.value(), T::DeviceOptimization.value()),
+                        (T::NoOptimization.value(), T::LocalOptimization.value()),
+                        (T::NoOptimization.value(), T::GridOptimization.value()),
+                    ],
+                }
+            }
+        }
+        _ => TagRules {
+            required: &[],
+            exclusive: &[],
+        },
+    }
+}
+
+/// How often `entry` carries the standard tag `value`.
+fn count_tag(entry: &ModeOptionStruct<'_>, value: u16) -> crate::error::Result<usize> {
+    let mut count = 0usize;
+    for tag in entry.mode_tags.iter() {
+        let tag = tag?;
+        if tag.mfg_code.is_none() && tag.value == value {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+/// The rules on mode tags: §1.10.5.2.3's for one entry, and the derived cluster's for the list.
+fn check_tags(cluster: ClusterId, supported: &[ModeOptionStruct<'_>]) -> crate::error::Result<()> {
+    let refused = || crate::Error::new(crate::ErrorCode::InvalidArgument);
+    let rules = tag_rules(cluster);
+    for entry in supported {
+        let mut standard = false;
+        for (index, tag) in entry.mode_tags.iter().enumerate() {
+            let tag = tag?;
+            standard |= tag.mfg_code.is_none();
+            for other in entry.mode_tags.iter().skip(index.saturating_add(1)) {
+                if other? == tag {
+                    return Err(refused());
+                }
+            }
+        }
+        if !standard {
+            return Err(refused());
+        }
+        for (one, other) in rules.exclusive {
+            if count_tag(entry, *one)? > 0 && count_tag(entry, *other)? > 0 {
+                return Err(refused());
+            }
+        }
+    }
+    for group in rules.required {
+        let mut entries = 0usize;
+        for entry in supported {
+            for value in *group {
+                if count_tag(entry, *value)? > 0 {
+                    entries = entries.saturating_add(1);
+                    break;
+                }
+            }
+        }
+        // "Exactly one entry" for a microwave oven, at least one everywhere else.
+        let exactly_one = cluster == crate::clusters::generated::microwave_oven_mode::ID;
+        if entries == 0 || (exactly_one && entries > 1) {
+            return Err(refused());
+        }
+    }
+    Ok(())
 }
 
 /// Whether two entries carry the same *set* of mode tags (§1.10.6.1).

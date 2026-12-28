@@ -151,7 +151,12 @@ const _: () = {
 
     // The commissioning flow's state machine and the fabric's certificate authority: what a
     // controller spawns one of per node it is bringing up.
-    assert_send::<crate::commissioning::commissioner::Commissioner>();
+    assert_send::<
+        crate::commissioning::commissioner::Commissioner<
+            'static,
+            crate::attestation::TrustAnchors<'static>,
+        >,
+    >();
     assert_send::<crate::ca::CertAuthority>();
     assert_sync::<crate::ca::CertAuthority>();
     // The client's half of a subscription — one per node a controller watches.

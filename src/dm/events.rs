@@ -344,6 +344,7 @@ pub struct EventStore<const C: usize, const I: usize, const D: usize> {
     info: PriorityBuffer<I>,
     debug: PriorityBuffer<D>,
     numbers: EventNumbers,
+    waker: Option<core::task::Waker>,
 }
 
 impl<const C: usize, const I: usize, const D: usize> Default for EventStore<C, I, D> {
@@ -375,6 +376,7 @@ impl<const C: usize, const I: usize, const D: usize> EventStore<C, I, D> {
             info: PriorityBuffer::new(),
             debug: PriorityBuffer::new(),
             numbers,
+            waker: None,
         }
     }
 
@@ -389,8 +391,17 @@ impl<const C: usize, const I: usize, const D: usize> EventStore<C, I, D> {
         self.numbers.reserved(value);
     }
 
+    /// Has the next event recorded wake `waker`, so that an urgent one is reported when it
+    /// happens.
+    pub fn wake_on_record(&mut self, waker: &core::task::Waker) {
+        self.waker = Some(waker.clone());
+    }
+
     /// Records an event, assigning it the next number.
     pub fn record(&mut self, event: &NewEvent<'_>) -> Result<u64, RecordError> {
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
         let NewEvent {
             endpoint,
             cluster,
@@ -518,6 +529,19 @@ pub struct NewEvent<'a> {
     pub data: &'a [u8],
 }
 
+/// An event's data, tied to the cluster, id and priority it is recorded under.
+///
+/// Implemented by the generated `…Event` type of every event in the cluster library. A cluster
+/// raises one through [`Turn::raise`](crate::im::Turn::raise) and names nothing twice.
+pub trait Payload: crate::tlv::ToTlv {
+    /// The cluster that defines the event.
+    const CLUSTER: ClusterId;
+    /// The event's id.
+    const EVENT: EventId;
+    /// Its default priority (§7.14.1.3).
+    const PRIORITY: EventPriority;
+}
+
 /// What a caller may ask of a priority buffer without knowing its size.
 pub trait BufferView {
     /// The records, oldest first.
@@ -569,6 +593,10 @@ pub trait EventSource: core::fmt::Debug {
     /// when nothing it asked for happened, so that a later report does not re-walk the whole
     /// log to discover that again.
     fn highest_number(&self) -> Option<u64>;
+
+    /// Every queued record numbered `from` or higher, whoever may read it, in no particular
+    /// order. For the node's own bookkeeping, not for an answer to anybody.
+    fn each_since(&self, from: u64, each: &mut dyn FnMut(&EventRecord));
 }
 
 impl<const C: usize, const I: usize, const D: usize> EventSource for EventStore<C, I, D> {
@@ -594,6 +622,16 @@ impl<const C: usize, const I: usize, const D: usize> EventSource for EventStore<
             .chain(self.debug.records())
             .map(|record| record.number)
             .max()
+    }
+
+    fn each_since(&self, from: u64, each: &mut dyn FnMut(&EventRecord)) {
+        self.critical
+            .records()
+            .iter()
+            .chain(self.info.records())
+            .chain(self.debug.records())
+            .filter(|record| record.number >= from)
+            .for_each(each);
     }
 }
 
@@ -621,5 +659,9 @@ impl<T: EventSource> EventSource for core::cell::RefCell<T> {
 
     fn highest_number(&self) -> Option<u64> {
         self.borrow().highest_number()
+    }
+
+    fn each_since(&self, from: u64, each: &mut dyn FnMut(&EventRecord)) {
+        self.borrow().each_since(from, each);
     }
 }

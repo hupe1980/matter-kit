@@ -103,10 +103,12 @@ fn base(name: &str) -> Option<Resolved> {
 
         "int8" => Scalar("i8".to_owned()),
         "int16" | "int16s" | "temperature" => Scalar("i16".to_owned()),
-        "int24" | "int32" | "power-mW" | "amperage-mA" | "voltage-mV" | "power-mVA"
-        | "power-mVAR" => Scalar("i32".to_owned()),
-        "int40" | "int48" | "int56" | "int64" | "energy-mWh" | "energy-mVAh" | "energy-mVARh"
-        | "money" => Scalar("i64".to_owned()),
+        "int24" | "int32" => Scalar("i32".to_owned()),
+        // Core §7.19.2 makes the electrical units 64 bits wide, as it does the energies.
+        "power-mW" | "power-mVA" | "power-mVAR" | "amperage-mA" | "voltage-mV" | "int40"
+        | "int48" | "int56" | "int64" | "energy-mWh" | "energy-mVAh" | "energy-mVARh" | "money" => {
+            Scalar("i64".to_owned())
+        }
 
         "single" => Scalar("f32".to_owned()),
         "double" => Scalar("f64".to_owned()),

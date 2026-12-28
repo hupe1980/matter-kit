@@ -26,8 +26,10 @@ use core::cell::RefCell;
 
 use matter_kit::commissioning::window::CommissioningWindow;
 use matter_kit::crypto::{SoftKeyStore, Spake2pVerifierData};
+use matter_kit::exchange::{ExchangeKey, Role};
 use matter_kit::fabric::FabricTable;
 use matter_kit::messaging::Messaging;
+use matter_kit::msg::{ExchangeId, SessionId};
 use matter_kit::platform::Instant;
 use matter_kit::platform::sim::SimNet;
 use matter_kit::sc::{
@@ -41,6 +43,19 @@ const SALT: &[u8] = b"a per-device salt";
 const ITERATIONS: u32 = 1_000;
 
 type Stack = Messaging<DefaultConfig>;
+
+/// The exchange a commissioner's handshake runs on, and another peer's.
+const EXCHANGE: ExchangeKey = unsecured(0);
+const OTHER: ExchangeKey = unsecured(1);
+
+const fn unsecured(context: u8) -> ExchangeKey {
+    ExchangeKey {
+        session: SessionId::UNSECURED,
+        context,
+        id: ExchangeId(1),
+        role: Role::Responder,
+    }
+}
 
 struct Node {
     channel: Channel,
@@ -88,6 +103,9 @@ fn commission(node: &mut Node, rng: &SimNet, now: Instant) -> matter_kit::Result
             window: &node.window,
             verifier: &node.verifier,
             parameters: &node.parameters,
+            session_params: matter_kit::sc::SessionParams::default(),
+            ipks: &|_| matter_kit::sc::case::Ipks::new(),
+            utc: None,
             now,
         };
         let mut buffers = ChannelBuffers {
@@ -97,6 +115,7 @@ fn commission(node: &mut Node, rng: &SimNet, now: Instant) -> matter_kit::Result
         };
         let answered = node.channel.on_message(
             &mut node.stack,
+            EXCHANGE,
             opcode,
             &request[..len],
             &ctx,
@@ -174,6 +193,9 @@ fn a_second_commissioner_is_refused_while_the_first_holds_the_channel() {
         window: &node.window,
         verifier: &node.verifier,
         parameters: &node.parameters,
+        session_params: matter_kit::sc::SessionParams::default(),
+        ipks: &|_| matter_kit::sc::case::Ipks::new(),
+        utc: None,
         now: Instant::ZERO,
     };
     let mut buffers = ChannelBuffers {
@@ -185,6 +207,7 @@ fn a_second_commissioner_is_refused_while_the_first_holds_the_channel() {
         .channel
         .on_message(
             &mut node.stack,
+            OTHER,
             opcode::PBKDF_PARAM_REQUEST,
             &request[..len],
             &ctx,
@@ -252,6 +275,9 @@ fn a_message_for_a_handshake_that_is_not_running_is_met_with_silence() {
         window: &node.window,
         verifier: &node.verifier,
         parameters: &node.parameters,
+        session_params: matter_kit::sc::SessionParams::default(),
+        ipks: &|_| matter_kit::sc::case::Ipks::new(),
+        utc: None,
         now: Instant::ZERO,
     };
     let mut buffers = ChannelBuffers {
@@ -263,6 +289,7 @@ fn a_message_for_a_handshake_that_is_not_running_is_met_with_silence() {
         .channel
         .on_message(
             &mut node.stack,
+            EXCHANGE,
             opcode::PAKE3,
             &[0u8; 8],
             &ctx,
@@ -280,7 +307,14 @@ fn a_message_for_a_handshake_that_is_not_running_is_met_with_silence() {
     };
     let answered = node
         .channel
-        .on_message(&mut node.stack, 0x7F, &[0u8; 8], &ctx, &mut buffers)
+        .on_message(
+            &mut node.stack,
+            EXCHANGE,
+            0x7F,
+            &[0u8; 8],
+            &ctx,
+            &mut buffers,
+        )
         .expect("silence");
     assert!(answered.reply.is_none());
 }

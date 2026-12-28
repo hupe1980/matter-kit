@@ -1,230 +1,139 @@
 +++
 title = "Getting started"
-description = "Install matter-kit, size a node, describe it, and run it with node::Runtime."
+description = "Build a Matter device in Rust: install matter-kit, commission the example light with chip-tool, describe endpoints and clusters, and run the node."
 weight = 2
+
+[extra]
+seo_title = "Build a Matter device in Rust: getting started"
 +++
+
+## Run the example light
+
+```sh
+git clone https://github.com/hupe1980/matter-kit && cd matter-kit
+cargo run --example light --features std
+chip-tool pairing onnetwork 1 20202021
+```
+
+This is an On/Off Light on UDP 5540 and mDNS 5353. Set `MATTER_IFINDEX` to the interface to
+advertise on; the default is loopback. The other devices are commissioned the same way:
+
+```sh
+cargo run --example bridge --features std
+cargo run --example energy_device --features std solar  # or battery, heat-pump, evse
+```
 
 ## Install
 
 ```sh
-cargo add matter-kit
+cargo add matter-kit                  # a device: no_std, no heap
+cargo add matter-kit --features std   # with sockets and a file-backed store
 ```
 
-The default build is the one a device ships: `no_std`, no allocation, UDP with the
-Message Reliability Protocol, and the RustCrypto software backend.
+| Feature | Adds |
+|---|---|
+| `rustcrypto` (default) | The software cryptography. Sessions, certificates and the node runtime need it. Private keys can still live in a secure element, behind `crypto::KeyStore`. |
+| `std` | Sockets, timers, a file-backed key-value store. Implies `alloc`. |
+| `alloc` | Growable collections. |
+| `log`, `defmt` | Logging of every `node::Notice`. Choose one. |
+| `sync-mutex` | State that can be shared between threads, for [controllers](@/docs/controller.md#threads). |
+| `paf`, `nfc` | The Wi-Fi PAF and NFC transports. |
+| `provisional` | Elements the specification calls provisional. They cannot be certified. |
 
-| Feature | Default | What it adds |
-|---|---|---|
-| `rustcrypto` | ✅ | The software cryptographic backend. The algorithms are fixed by the specification; this selects the *implementation*. |
-| `alloc` | | Growable collections, and the TCP transport with its large payloads. |
-| `std` | | Sockets, a file-backed key-value store, `std::error::Error`. Implies `alloc`. |
-| `log` / `defmt` | | Logging backends. Pick one. |
-| `provisional` | | Mechanisms the specifications call provisional — Core §2.13's ten, and the Application Cluster and Device Library lists. Never certifiable; may change in a dot revision. Without it, furnishing one is reported by `Cluster::validate` as a defect, so a certifiable build is the default build. |
+The minimum Rust version is 1.88.
 
-Minimum supported Rust version is **1.88**, edition 2024.
+## Build a device
 
-## Size the node
+A device is made of the root endpoint, your own clusters and the runtime.
+[`examples/light.rs`](https://github.com/hupe1980/matter-kit/blob/main/examples/light.rs) is the
+complete program; this is its outline.
 
-Every table in the stack is a fixed-capacity array whose length is its own const parameter, and
-every one of those parameters defaults to the specification's minimum — so a node that names no
-numbers at all is a conformant one:
+**1. The root endpoint.** `Tables` holds fabrics, keys and access control. `Root` serves the
+clusters that commissioning needs.
 
-```rust
-use matter_kit::{DefaultConfig, acl::Acl, im::SubscriptionTable};
-
-let acl: Acl<DefaultConfig> = Acl::new();
-let subscriptions: SubscriptionTable<DefaultConfig> = SubscriptionTable::new();
+```rust,ignore
+let tables = Tables::<_, _>::new(SoftKeyStore::<8>::new(), StdRng)?;
+let passcode = Passcode::new(PASSCODE, ITERATIONS, &rng)?;
+let root = Root::new(&tables, &PRODUCT, attestation.device(), &passcode, &diagnostics)?;
 ```
 
-`Config` carries what a capacity cannot tell you: how much of it each *fabric* is owed. Those
-are the numbers the node advertises — `SupportedFabrics`, `SubscriptionsPerFabric`,
-`AccessControlEntriesPerFabric`, `MaxGroupsPerFabric` — so they are promises rather than sizes.
+For development, `DevelopmentAttestation::generate` makes the attestation certificates. A product
+has its own from manufacture.
+
+**2. Your clusters.** Implement the hooks trait for what your hardware does. The cluster keeps the
+protocol's state machine.
+
+```rust,ignore
+impl OnOffHooks for Lamp {
+    fn set(&self, on: bool) { /* drive the pin */ }
+}
+let lamp_cluster = OnOff::new(&lamp, on_off::feature::LIGHTING, None);
+```
+
+**3. The node.** List endpoints, clusters and device types, and let `validate_node` check them
+against the Device Library.
+
+```rust,ignore
+let endpoints = [
+    Endpoint::new(0, &root_clusters).with_device_types(ROOT_NODE),
+    Endpoint::new(1, &lamp_clusters).with_device_types(ON_OFF_LIGHT),
+];
+let node = Node::new(&endpoints);
+validate_node(&node, |defect| eprintln!("{defect}"));
+
+let handler = Endpoints((
+    At::new(0, root.serving(node, ())),
+    At::new(1, (Descriptor::new(node, 1), &identify, &groups, &lamp_cluster, &scenes)),
+));
+let device = root.device(node, &handler)?;
+```
+
+**4. The loop.**
+
+```rust,ignore
+let mut runtime = Runtime::<DefaultConfig>::new(&rng)?;
+block_on(runtime.run(&device, &udp, Mdns { socket: &mdns, group, interface },
+                     &mut advertiser, &timer, |notice| println!("{notice:?}")));
+```
+
+To use a loop of your own, drive the runtime directly. It does no I/O:
+
+```rust,ignore
+runtime.receive(&device, &mut datagram, from, now); // a datagram came in
+runtime.poll(&device, now);                         // timers, reports, retransmissions
+while let Some((peer, bytes)) = runtime.transmit() { send(peer, bytes) }
+while let Some(notice) = runtime.notice() { log(notice) }
+let wake = runtime.next_deadline(&device);          // sleep until here
+```
+
+## Size the tables
+
+The defaults are the specification's minimum. `Config` says what each fabric is promised, and every
+table checks at compile time that it can keep those promises.
 
 ```rust
 use matter_kit::Config;
 
 struct Light;
 impl Config for Light {
-    const FABRICS: usize = 5;                  // Core §11.18.5.3 constrains this to 5..=254
-    const SUBSCRIPTIONS_PER_FABRIC: usize = 3; // Core §2.11.2.2 — a guarantee, not a cap
-    // …everything else defaults to the specification's own minimum.
+    const FABRICS: usize = 6;                  // Core §11.18.5.3: 5 to 254
+    const SUBSCRIPTIONS_PER_FABRIC: usize = 4; // Core §2.11.2.2: at least 3
 }
 ```
 
-A table that cannot keep those promises is a **build error**, not a certification failure:
+## Save state across a restart
 
-```rust,compile_fail
-use matter_kit::{DefaultConfig, acl::Acl};
+The node does not store anything by itself. A product has to save its fabrics, access control
+entries, group keys, operational keys and cluster settings through its own storage, and restore them
+before it starts. `platform::KvStore` is the storage trait, and `platform::os::FileKv` implements it
+on files. The examples save nothing and must be commissioned again after a restart.
 
-// error: Acl: Core §2.11.1.1 promises ACL_ENTRIES_PER_FABRIC to every fabric,
-//        so the list must hold FABRICS × that many
-let too_small: Acl<DefaultConfig, 4, 4, 3> = Acl::new();
-```
-
-And the numbers the node puts on the wire come from the tables themselves, never from a constant
-written beside them — §11.1.4.4 requires each `CapabilityMinima` field to be "the **actual**"
-figure the node supports:
-
-```rust
-use matter_kit::clusters::basic_information::CapabilityMinima;
-use matter_kit::{DefaultConfig, im::SubscriptionTable, session::SessionTable};
-
-type Sessions = SessionTable<DefaultConfig, 16>;
-type Subs = SubscriptionTable<DefaultConfig>;
-let minima = CapabilityMinima::from_tables::<DefaultConfig, Sessions, Subs>();
-```
-
-## Describe the device
-
-A device's shape is `const` data — endpoints holding cluster descriptors, living in flash
-and costing no RAM.
-
-```rust,ignore
-use matter_kit::dm::{ClusterDescriptor, Endpoint, Node};
-use matter_kit::im::Server;
-
-const EP1: &[ClusterDescriptor] = &[ON_OFF, LEVEL_CONTROL];
-const ENDPOINTS: &[Endpoint] = &[Endpoint { id: 1, clusters: EP1 }];
-
-let server = Server::new(Node::new(ENDPOINTS), &acl, &clusters, 24);
-```
-
-One `ClusterHandler` supplies the behaviour. `write` and `invoke` default to refusing, so a
-cluster that implements neither is read-only by construction rather than by accident.
-
-```rust,ignore
-let (bytes, _) = server.serve(paths, None, &mut scratch, &mut buf)?;              // Read
-let (bytes, _) = server.serve_write(writes, &ctx, &mut buf)?;                     // Write
-let (bytes, _) = server.serve_invoke(cmds, &ctx, false, &mut scratch, &mut buf)?; // Invoke
-```
-
-The same handler is how the node tells its clusters that something happened to *it*. A fabric
-being removed reaches scenes, groups, bindings, group keys and access-control entries — each
-owned by a different cluster, none of them visible from the one that ran `RemoveFabric` — so it
-is delivered to every member of the tuple rather than routed to one:
-
-```rust,ignore
-use matter_kit::im::Lifecycle;
-
-handler.on_lifecycle(Lifecycle::FabricRemoved(index));      // §11.18.6.12
-handler.on_lifecycle(Lifecycle::FailSafeExpired { fabric }); // §11.10.7.2.2
-handler.on_lifecycle(Lifecycle::CommissioningComplete(index)); // §11.10.7.6
-```
-
-`on_lifecycle` defaults to doing nothing, so a cluster with no fabric-scoped state writes no
-code — and adding a cluster to a device adds it to the fan-out by construction. Fabric indices
-are reused: an entry that outlives its fabric is inherited by whoever holds that index next.
-
-## Run the node
-
-`node::Runtime` drives everything else in order: the secure channel, the interaction model,
-subscriptions and reports, retransmission, and the follow-ups to `AddNOC`, `RemoveFabric`,
-`CommissioningComplete` and a lapsed fail-safe. The application hands it a `Device` — references
-to its node, its cluster handler and the system clusters the runtime has to reach:
-
-```rust,ignore
-use matter_kit::node::{Device, Mdns, Runtime};
-
-let device = Device {
-    node,
-    handler: &handler,
-    credentials: &opcreds,              // Operational Credentials: fabrics, keys, fail-safe
-    commissioning: &general_commissioning,
-    access_control: &acl_cluster,
-    group_keys: &group_keys,
-    events: &events,
-    versions: &versions,
-    verifier: &verifier,
-    parameters: &parameters,
-    memberships: Some(&memberships),    // Groups, for the multicast joins
-};
-let mut runtime = Runtime::<DefaultConfig>::new(&rng)?;
-block_on(runtime.run(&device, &udp, Mdns { socket: &mdns, group, interface },
-                     &mut advertiser, &timer, |notice| log(notice)));
-```
-
-`run` is the loop over the platform traits. Without it the runtime is sans-I/O:
-
-```rust,ignore
-runtime.receive(&device, &mut datagram, from, now); // one datagram in
-runtime.poll(&device, now);                         // timers, reports, retransmissions
-while let Some((peer, bytes)) = runtime.transmit() { send(peer, bytes) }
-let wake = runtime.next_deadline(&device);          // sleep until here
-while let Some(notice) = runtime.notice() { log(notice) }
-```
-
-`discovery::Advertiser` computes the DNS-SD records from the same state: commissionable while
-the node has no fabric or a window is open, one operational record per fabric.
-
-## Read the wire
-
-Everything Matter puts on the wire above the message header is TLV.
-
-```rust
-use matter_kit::tlv::{Pretty, Tag, TlvReader, TlvWriter};
-
-// Core Table 128's example: { 0 = 42, 1 = -17 }
-let bytes = [0x15, 0x20, 0x00, 0x2a, 0x20, 0x01, 0xef, 0x18];
-TlvReader::validate(&bytes)?;
-assert_eq!(format!("{}", Pretty(&bytes)), "{0 = 42, 1 = -17}");
-
-let mut buf = [0u8; 32];
-let mut w = TlvWriter::new(&mut buf);
-w.start_structure(Tag::Anonymous)?;
-w.signed(Tag::Context(0), 42)?;
-w.signed(Tag::Context(1), -17)?;
-w.end_container()?;
-assert_eq!(w.finish()?, &bytes);
-```
-
-The writer refuses to produce invalid TLV: an anonymous member of a structure, a tagged
-member of an array, or an unbalanced container are errors at the call rather than bytes a
-peer has to reject.
-
-## Run a real device
+## Build for a target
 
 ```sh
-cargo run --example light --features std
-chip-tool pairing onnetwork 1 20202021
-```
-
-An `On/Off Light` on UDP 5540 and mDNS 5353: On/Off with Lighting, Identify, Groups and Scenes
-Management on endpoint 1. `MATTER_IFINDEX` picks the interface to advertise on (default:
-loopback). [`examples/light.rs`](https://github.com/hupe1980/matter-kit/blob/main/examples/light.rs)
-is the answer to "what do I write myself?".
-
-## Run the simulated examples
-
-```sh
-cargo run --example commission --features std        # a full PASE exchange, then a wrong passcode
-cargo run --example reliable_exchange --features std # MRP over a lossy simulated link
-cargo run --example bridge --features std            # one node presenting devices it does not contain
-```
-
-The first two run against an in-process network with a virtual clock, so neither touches a
-socket and neither waits for a timer. `bridge` has no network at all: it builds a four-endpoint
-node — Root Node, Aggregator, and two bridged lights — and reads it the way a commissioner
-would, which is the part that is new. See [Clusters and conformance](@/docs/clusters.md#a-bridge).
-
-## Write a controller
-
-The other half of Matter: something that decides what to ask. `ca` issues the fabric's
-certificates, `commissioning::commissioner` drives §5.5's flow, and `im::client` watches what it
-commissioned — see [Controllers](@/docs/controller.md). `tests/commissioner.rs` is the shortest
-worked example, because it runs this crate's commissioner against this crate's device end to
-end.
-
-## Build for a device
-
-```sh
-cargo build                                       # no_std, no alloc — the default
 cargo build --target thumbv7em-none-eabihf        # Cortex-M4F
-cargo build --target riscv32imac-unknown-none-elf
+cargo build --target riscv32imac-unknown-none-elf # RISC-V
 ```
 
-## Next
-
-- [Matter in ten minutes](@/docs/matter-in-ten-minutes.md) if the vocabulary above was new.
-- [Messaging](@/docs/messaging.md) for how a datagram finds its session and exchange.
-- [The data model](@/docs/data-model.md) for what `serve` actually enforces.
-- [Testing](@/docs/testing.md) for the simulated network.
+Implement `platform::{Udp, Timer, Rng, KvStore}` for your chip. The Thread, Wi-Fi or Ethernet driver
+comes from your platform.

@@ -32,6 +32,8 @@ pub struct Checkpoint {
 pub struct TlvWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
+    /// Octets at the end of `buf` that nothing may use yet.
+    reserved: usize,
     stack: [ContainerKind; MAX_DEPTH],
     depth: usize,
     top_level_done: bool,
@@ -47,6 +49,7 @@ impl<'a> TlvWriter<'a> {
         Self {
             buf,
             pos: 0,
+            reserved: 0,
             stack: [ContainerKind::Structure; MAX_DEPTH],
             depth: 0,
             top_level_done: false,
@@ -82,6 +85,7 @@ impl<'a> TlvWriter<'a> {
         Self {
             buf,
             pos: 0,
+            reserved: 0,
             stack: [container; MAX_DEPTH],
             depth: 1,
             top_level_done: false,
@@ -162,13 +166,24 @@ impl<'a> TlvWriter<'a> {
         self.top_level_done = checkpoint.top_level_done;
     }
 
+    /// Keeps the last `octets` of the buffer free until this is called again with fewer.
+    ///
+    /// Packing blocks until one does not fit leaves whatever the last one left, which may be
+    /// nothing. What closes the message has to be written all the same.
+    pub(crate) const fn reserve(&mut self, octets: usize) {
+        self.reserved = octets;
+    }
+
     /// How many octets are still free.
     ///
     /// A lower bound on what will fit: every element also costs a control octet and a tag,
     /// so this answers "is it even worth trying?" rather than "will this value fit?".
     #[must_use]
     pub const fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
+        self.buf
+            .len()
+            .saturating_sub(self.reserved)
+            .saturating_sub(self.pos)
     }
 
     /// Checks the encoding is complete — one top-level element, every container closed —
@@ -198,6 +213,9 @@ impl<'a> TlvWriter<'a> {
             .pos
             .checked_add(n)
             .ok_or(Error::new(ErrorCode::BufferTooSmall))?;
+        if end > self.buf.len().saturating_sub(self.reserved) {
+            bail!(BufferTooSmall)
+        }
         let Some(slice) = self.buf.get_mut(self.pos..end) else {
             bail!(BufferTooSmall)
         };

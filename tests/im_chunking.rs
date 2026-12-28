@@ -74,6 +74,16 @@ const CL: &[ClusterDescriptor<'static>] = &[ClusterDescriptor {
 }];
 const ENDPOINTS: &[Endpoint<'static>] = &[Endpoint::new(1, CL)];
 
+/// Every cluster at version 7.
+#[derive(Debug)]
+struct Seven;
+impl matter_kit::dm::DataVersionSource for Seven {
+    fn version(&self, _endpoint: u16, _cluster: u32) -> u32 {
+        7
+    }
+    fn touch(&self, _endpoint: u16, _cluster: u32) {}
+}
+
 struct Big;
 impl matter_kit::im::ClusterHandler for Big {
     fn read(
@@ -84,9 +94,6 @@ impl matter_kit::im::ClusterHandler for Big {
         tag: Tag,
     ) -> Result<(), Status> {
         w.octets(tag, &[0xAB; 64]).map_err(|_| Status::Failure)
-    }
-    fn data_version(&self, _r: &Resolved<'_>) -> Option<u32> {
-        Some(7)
     }
 }
 
@@ -108,9 +115,6 @@ impl matter_kit::im::ClusterHandler for BigList {
         }
         w.end_container().map_err(|_| Status::Failure)
     }
-    fn data_version(&self, _r: &Resolved<'_>) -> Option<u32> {
-        Some(7)
-    }
 }
 
 /// A value that is neither small enough nor a list: unsplittable.
@@ -124,9 +128,6 @@ impl matter_kit::im::ClusterHandler for Unsplittable {
         tag: Tag,
     ) -> Result<(), Status> {
         w.octets(tag, &[0xCD; 900]).map_err(|_| Status::Failure)
-    }
-    fn data_version(&self, _r: &Resolved<'_>) -> Option<u32> {
-        Some(7)
     }
 }
 
@@ -145,7 +146,7 @@ fn drive<H: matter_kit::im::ClusterHandler>(
 ) -> (Vec<(AttributePath, Option<Status>)>, usize) {
     let mut scratch = [0u8; 2048];
     let node = Node::new(ENDPOINTS);
-    let server = Server::new(node, &All, handler, limit);
+    let server = Server::new(node, &All, handler, limit).with_data_versions(&Seven);
     let mut cursor = ReadCursor::START;
     let mut all = Vec::new();
     let mut messages = 0usize;
@@ -272,6 +273,20 @@ fn a_read_that_fits_is_one_message_with_no_chunk_flag() {
     assert_eq!(reports.len(), 25);
 }
 
+/// Packing stops at the last block that fits, wherever that is: what closes the message still
+/// has to be written after it.
+#[test]
+fn a_message_can_be_closed_whatever_its_last_block_leaves_free() {
+    for mtu in 120..420 {
+        let (reports, _) = drive(&Big, mtu, usize::MAX);
+        assert_eq!(reports.len(), 25, "in messages of {mtu} octets");
+        assert!(
+            reports.iter().all(|(_, status)| status.is_none()),
+            "in messages of {mtu} octets"
+        );
+    }
+}
+
 /// Several request paths in one read chunk across the path boundary without losing any.
 ///
 /// The cursor has to name *which* request path it stopped in as well as where inside that
@@ -281,7 +296,7 @@ fn a_read_that_fits_is_one_message_with_no_chunk_flag() {
 fn chunking_spans_several_request_paths() {
     let mut scratch = [0u8; 2048];
     let node = Node::new(ENDPOINTS);
-    let server = Server::new(node, &All, &Big, usize::MAX);
+    let server = Server::new(node, &All, &Big, usize::MAX).with_data_versions(&Seven);
     // Three concrete paths plus a wildcard: the wildcard alone overflows a message, so the
     // boundary lands inside it and the earlier paths must not be replayed.
     let paths = [
@@ -332,7 +347,7 @@ fn chunking_spans_several_request_paths() {
 fn a_buffer_too_small_for_one_block_fails_instead_of_spinning() {
     let mut scratch = [0u8; 2048];
     let node = Node::new(ENDPOINTS);
-    let server = Server::new(node, &All, &Big, usize::MAX);
+    let server = Server::new(node, &All, &Big, usize::MAX).with_data_versions(&Seven);
     let mut cursor = ReadCursor::START;
     let mut buf = [0u8; 24]; // room for the report envelope, not for any block
     let mut messages = 0usize;
@@ -377,7 +392,7 @@ fn what_the_server_chunks_the_client_reassembles_exactly() {
     use matter_kit::im::ReportAssembler;
 
     let node = Node::new(ENDPOINTS);
-    let server = Server::new(node, &All, &Big, usize::MAX);
+    let server = Server::new(node, &All, &Big, usize::MAX).with_data_versions(&Seven);
     let paths = [AttributePath::wildcard()];
     let mut scratch = [0u8; 2048];
 
@@ -433,7 +448,7 @@ fn what_the_server_chunks_the_client_reassembles_exactly() {
     assert_eq!(assembler.chunks(), messages);
 
     let got: Vec<(AttributePath, Option<Status>)> = assembler
-        .reports()
+        .attributes()
         .map(|item| match item.expect("decode") {
             AttributeReport::Status(s) => (s.path, Some(s.status.status)),
             AttributeReport::Data(d) => (d.path, None),

@@ -45,13 +45,18 @@
 mod followups;
 mod interactions;
 mod outbox;
+mod root;
 mod serve;
+mod turns;
 
 mod driver;
 
 pub use driver::Mdns;
+pub use root::{Events, MAX_ROOT_CLUSTERS, Passcode, Root, RootDevice, RootHandler, Tables};
+pub use turns::SAMPLE_EVERY;
 
 use core::cell::RefCell;
+use core::task::Waker;
 
 use heapless::{Deque, Vec};
 
@@ -62,20 +67,24 @@ use crate::clusters::group_key_management::GroupTable;
 use crate::clusters::operational_credentials::{OperationalCredentials, max_nocs_len};
 use crate::config::{Config, DefaultConfig, MAX_UDP_MESSAGE, MAX_UDP_PAYLOAD};
 use crate::crypto::{KeyStore, Spake2pVerifierData, SymmetricKey};
+use crate::dm::Reading;
 use crate::dm::events::{EventSource, EventStore, NewEvent, RecordError};
 use crate::dm::{DataVersionSource, DataVersions, Node};
-use crate::error::{Error, Result};
-use crate::exchange::{ExchangeKey, Role};
+use crate::error::{Error, ErrorCode, Result};
+use crate::exchange::{Exchange, ExchangeKey, MrpParams, Role};
 use crate::fabric::CompressedFabricId;
 use crate::group::{GroupKeySet, GroupKeys, PeerTable};
 use crate::im::{
-    ClusterHandler, ClusterId, Dispatcher, EndpointId, InteractionContext, Status,
-    SubscriptionTable,
+    ClusterHandler, ClusterId, DeviceLoad, Dispatcher, EndpointId, InteractionContext, Status,
+    StatusResponse, SubscriptionTable,
 };
 use crate::messaging::{Due, Evicted, Messaging, Received};
 use crate::msg::{FabricIndex, GroupId, NodeId, ProtocolId, SessionId};
 use crate::platform::{Duration, Instant, Peer, PeerAddr, Rng};
-use crate::sc::{Channel, ChannelBuffers, ChannelContext, PbkdfParameters};
+use crate::sc::{
+    Channel, ChannelBuffers, ChannelContext, PbkdfParameters, SecureChannelCode, SessionParams,
+    StatusReport, opcode as sc_opcode,
+};
 use crate::session::SessionKind;
 
 use interactions::Interactions;
@@ -115,9 +124,6 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Receives one audit event: which event, the fabric it belongs to, and its encoded data.
-pub type AuditSink<'s> = dyn FnMut(crate::im::EventId, FabricIndex, Result<&[u8]>) + 's;
-
 /// The Access Control cluster, as the runtime reaches it.
 ///
 /// Implemented for [`AccessControl`](crate::clusters::access_control::AccessControl) and
@@ -136,9 +142,6 @@ pub trait AccessList: sealed::Sealed {
         subject: NodeId,
         ctx: &InteractionContext<'_>,
     ) -> Result<()>;
-    /// Every change since the last call: the event (`AccessControlEntryChanged`, §9.10.9.1, or
-    /// `AuxiliaryAccessUpdated`, §9.10.9.4), the fabric it belongs to, and its encoded data.
-    fn drain_changes(&self, each: &mut AuditSink<'_>);
 }
 
 impl<C: Config, const N: usize, const S: usize, const T: usize> sealed::Sealed
@@ -170,29 +173,6 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> AccessList
     ) -> Result<()> {
         self.add_admin_for_fabric(fabric, subject, ctx)
     }
-
-    fn drain_changes(&self, each: &mut AuditSink<'_>) {
-        self.take_auxiliary_updates(&mut |fabric, encoded| {
-            each(
-                crate::clusters::access_control::AUXILIARY_ACCESS_UPDATED,
-                fabric,
-                encoded,
-            );
-        });
-        for change in self.take_changes() {
-            let mut buf = [0u8; crate::dm::events::EVENT_DATA_MAX];
-            let mut w =
-                crate::tlv::TlvWriter::new_in(&mut buf, crate::tlv::ContainerKind::Structure);
-            let encoded = change
-                .encode(&mut w, crate::tlv::Tag::Context(7))
-                .and_then(|()| w.finish());
-            each(
-                crate::clusters::access_control::ACCESS_CONTROL_ENTRY_CHANGED,
-                change.fabric_index,
-                encoded,
-            );
-        }
-    }
 }
 
 /// The group key store, as the runtime reaches it: `RefCell<GroupKeys<…>>`.
@@ -203,19 +183,18 @@ pub trait GroupKeyStore: sealed::Sealed {
         fabric: FabricIndex,
         ipk: SymmetricKey,
     ) -> core::result::Result<(), Status>;
+    /// The fabric's Identity Protection Keys, which CASE finds it by.
+    fn ipks(&self, fabric: FabricIndex, compressed: CompressedFabricId) -> crate::sc::case::Ipks;
     /// §4.16.3's receive path: find the key, check the counter, decrypt.
-    fn open<'b>(
+    fn open<'b, Cfg: Config, const P: usize>(
         &self,
         buf: &'b mut [u8],
         from: PeerAddr,
-        peers: &mut GroupPeers,
+        peers: &mut PeerTable<Cfg, P>,
         compressed: &dyn Fn(FabricIndex) -> Option<CompressedFabricId>,
         scratch: &mut [u8],
     ) -> Result<crate::group::wire::Received<'b>>;
 }
-
-/// §4.16.1's group peer table as the runtime sizes it.
-pub type GroupPeers = PeerTable<4, 2>;
 
 impl<C: Config, const K: usize, const M: usize> sealed::Sealed for RefCell<GroupKeys<C, K, M>> {}
 
@@ -235,11 +214,15 @@ impl<C: Config, const K: usize, const M: usize> GroupKeyStore for RefCell<GroupK
         self.borrow_mut().write_key_set(set)
     }
 
-    fn open<'b>(
+    fn ipks(&self, fabric: FabricIndex, compressed: CompressedFabricId) -> crate::sc::case::Ipks {
+        self.borrow().ipks(fabric, compressed)
+    }
+
+    fn open<'b, Cfg: Config, const P: usize>(
         &self,
         buf: &'b mut [u8],
         from: PeerAddr,
-        peers: &mut GroupPeers,
+        peers: &mut PeerTable<Cfg, P>,
         compressed: &dyn Fn(FabricIndex) -> Option<CompressedFabricId>,
         scratch: &mut [u8],
     ) -> Result<crate::group::wire::Received<'b>> {
@@ -253,6 +236,8 @@ pub trait EventLog: sealed::Sealed {
     fn record(&self, event: &NewEvent<'_>) -> core::result::Result<u64, RecordError>;
     /// The store as reads and reports see it.
     fn source(&self) -> &dyn EventSource;
+    /// Has the next event recorded wake `waker`, however it is recorded.
+    fn wake_on_record(&self, waker: &Waker);
 }
 
 impl<const A: usize, const B: usize, const D: usize> sealed::Sealed
@@ -268,12 +253,31 @@ impl<const A: usize, const B: usize, const D: usize> EventLog for RefCell<EventS
     fn source(&self) -> &dyn EventSource {
         self
     }
+
+    fn wake_on_record(&self, waker: &Waker) {
+        self.borrow_mut().wake_on_record(waker);
+    }
 }
 
 /// §7.10.3's data versions, as the runtime reaches them: [`DataVersions`].
 pub trait ChangeLog: DataVersionSource + sealed::Sealed {
     /// Every cluster instance whose data changed since the last call.
     fn drain(&self, each: &mut dyn FnMut(EndpointId, ClusterId));
+    /// Whether [`drain`](Self::drain) has something to hand over.
+    fn has_changes(&self) -> bool;
+    /// Has the next change wake `waker`.
+    fn wake_on_change(&self, waker: &Waker);
+    /// How many cluster instances there is room for.
+    fn capacity(&self) -> usize;
+    /// Compares a cluster instance's readings with the last ones reported.
+    fn observe(
+        &self,
+        endpoint: EndpointId,
+        cluster: ClusterId,
+        reading: Reading,
+        quiet_for: Duration,
+        now: Instant,
+    );
 }
 
 impl<const N: usize> sealed::Sealed for DataVersions<N> {}
@@ -284,13 +288,36 @@ impl<const N: usize> ChangeLog for DataVersions<N> {
             each(endpoint, cluster);
         }
     }
+
+    fn has_changes(&self) -> bool {
+        self.has_changes()
+    }
+
+    fn wake_on_change(&self, waker: &Waker) {
+        self.wake_on_change(waker);
+    }
+
+    fn capacity(&self) -> usize {
+        N
+    }
+
+    fn observe(
+        &self,
+        endpoint: EndpointId,
+        cluster: ClusterId,
+        reading: Reading,
+        quiet_for: Duration,
+        now: Instant,
+    ) {
+        self.observe(endpoint, cluster, reading, quiet_for, now);
+    }
 }
 
 /// What the application hands the runtime: its node and the parts the specification makes the
 /// node's to drive.
 ///
-/// Built once with a struct literal; every type parameter is inferred, so an application never
-/// spells one. The clusters named here must also be in `handler` — the runtime reaches them
+/// [`Root::device`] builds one. A device whose root endpoint is put together some other way uses
+/// a struct literal; every type parameter is inferred. The clusters named here must also be in `handler` — the runtime reaches them
 /// directly only for the follow-ups a cluster cannot perform itself: a cluster reports, the
 /// node acts.
 pub struct Device<'a, C, K, G, H, Ac, Gk, Ev, V, const F: usize>
@@ -424,12 +451,43 @@ pub enum Notice {
     ChannelReleased,
     /// A groupcast was acted on (and, as §8.7.2.3 requires, not answered).
     Groupcast(GroupId),
-    /// An access-control change could not be recorded as an event.
+    /// An event could not be recorded.
     EventLost(Option<RecordError>),
+    /// A subscription ended because its subscriber refused a report or stopped answering.
+    SubscriptionEnded {
+        /// Its id.
+        id: u32,
+    },
+    /// The node has more cluster instances than its [`DataVersions`] has room for. The rest
+    /// share one version, and readings that change by themselves are not reported for them.
+    TooFewVersions,
+    /// A socket failed to receive.
+    Socket(Error),
     /// The outbox was full and a datagram was dropped; MRP will retransmit a reliable one.
     OutboxFull,
     /// MRP gave up on an exchange.
     Abandoned(ExchangeKey),
+}
+
+/// A report on its way to a subscriber, from its first message until the subscriber has
+/// acknowledged its last (§8.5.1, §8.6).
+///
+/// The one that primes a subscription and every one after it, because they are the same thing: a
+/// series of messages, each waiting for the last to be answered (§10.2.3). A subscription with
+/// one of these does not start another.
+#[derive(Debug, Clone, Copy)]
+struct Flight {
+    id: u32,
+    exchange: ExchangeKey,
+    /// When it was begun, which is what the subscription's intervals run from.
+    begun: Instant,
+    /// Whether there is another message to send once this one is answered.
+    more: bool,
+    /// Whether the subscriber owes a `StatusResponse`. An empty report suppresses it, and is
+    /// delivered once it is acknowledged.
+    answered: bool,
+    /// For a priming report, the maximum interval to grant when it has arrived.
+    grant: Option<u16>,
 }
 
 /// The interaction-model state the runtime keeps across messages.
@@ -438,11 +496,41 @@ struct Im<C: Config, const I: usize> {
     dispatcher: Dispatcher<4>,
     interactions: Interactions<I>,
     subscriptions: Subscriptions<C>,
-    /// One outstanding report per subscription: the exchange it went out on.
-    reporting: Vec<(u32, ExchangeKey), SUBSCRIPTIONS>,
+    /// The reports on their way, at most one per subscription.
+    flights: Vec<Flight, SUBSCRIPTIONS>,
+    /// One past the highest event number the subscriptions have been told of.
+    events_from: u64,
     /// Subscriptions whose last report could not be built, and when to try again — so a report
     /// that cannot be built does not spin the loop.
     backoff: Vec<(u32, Instant), SUBSCRIPTIONS>,
+    /// Subscriptions granted since start-up.
+    established: u32,
+    /// Messages sent since start-up, retransmissions not counted.
+    sent: u32,
+    /// Messages received since start-up, duplicates not counted.
+    received: u32,
+}
+
+impl<C: Config, const I: usize> Im<C, I> {
+    /// §11.12.5.7's figures, as `fabric` is to see them.
+    fn load(&self, fabric: Option<FabricIndex>) -> DeviceLoad {
+        let clamp = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+        // One still being primed has not been granted, so it is not yet a subscription.
+        let granted = |id| !self.flights.iter().any(|f| f.id == id && f.grant.is_some());
+        let count = |of: Option<FabricIndex>| {
+            let counted = self.subscriptions.iter().filter(|s| {
+                granted(s.id) && of.is_none_or(|fabric| s.fabric_index == Some(fabric))
+            });
+            clamp(counted.count())
+        };
+        DeviceLoad {
+            current_subscriptions: count(None),
+            current_subscriptions_for_fabric: fabric.map_or(0, |fabric| count(Some(fabric))),
+            total_subscriptions_established: self.established,
+            total_im_messages_sent: self.sent,
+            total_im_messages_received: self.received,
+        }
+    }
 }
 
 /// The work space the runtime builds messages in.
@@ -471,7 +559,8 @@ struct PaseProgress {
 ///
 /// `S` sessions and `X` exchanges size the messaging stack ([`Messaging`]'s own defaults); `I`
 /// interactions in progress; `R` datagrams kept for retransmission; `Q` datagrams queued for
-/// sending; `B` octets of attribute scratch ([`SCRATCH`]). The defaults fit [`DefaultConfig`]
+/// sending; `B` octets of attribute scratch ([`SCRATCH`]); `P` senders of group messages
+/// ([`PeerTable`]). The defaults fit [`DefaultConfig`]
 /// and satisfy every specification minimum for five fabrics; a device with less RAM lowers
 /// `I`, `R` and `Q` first.
 ///
@@ -486,16 +575,23 @@ pub struct Runtime<
     const R: usize = 4,
     const Q: usize = 4,
     const B: usize = SCRATCH,
+    const P: usize = 60,
 > {
     stack: Messaging<C, S, X>,
     channel: Channel,
     im: Im<C, I>,
     outbox: Outbox<Q>,
     resend: Resend<R>,
-    group_peers: GroupPeers,
+    group_peers: PeerTable<C, P>,
     notices: Deque<Notice, 16>,
+    session_params: SessionParams,
+    /// The time, and when it was that.
+    utc: Option<(u32, Instant)>,
     window_was_open: bool,
+    /// Whether the version table has been compared with the node.
+    versions_checked: bool,
     pase: PaseProgress,
+    sampling: turns::Sampling,
     buf: Buffers<B>,
 }
 
@@ -507,7 +603,8 @@ impl<
     const R: usize,
     const Q: usize,
     const B: usize,
-> Runtime<C, S, X, I, R, Q, B>
+    const P: usize,
+> Runtime<C, S, X, I, R, Q, B, P>
 {
     /// A runtime with no sessions, its ids and counters drawn from `rng`.
     ///
@@ -532,15 +629,26 @@ impl<
                 dispatcher: Dispatcher::new(1),
                 interactions: Interactions::new(),
                 subscriptions: SubscriptionTable::new(),
-                reporting: Vec::new(),
+                flights: Vec::new(),
+                events_from: 0,
                 backoff: Vec::new(),
+                established: 0,
+                sent: 0,
+                received: 0,
             },
             outbox: Outbox::new(),
             resend: Resend::new(),
             group_peers: PeerTable::new(),
             notices: Deque::new(),
+            session_params: SessionParams::default(),
+            utc: None,
             window_was_open: false,
+            versions_checked: false,
             pase: PaseProgress::default(),
+            sampling: turns::Sampling {
+                every: SAMPLE_EVERY,
+                next: None,
+            },
             buf: Buffers {
                 payload: [0; MAX_UDP_PAYLOAD],
                 scratch: [0; B],
@@ -555,7 +663,49 @@ impl<
     #[must_use]
     pub fn with_max_paths_per_invoke(mut self, max: u16) -> Self {
         self.im.dispatcher = Dispatcher::new(max);
+        self.session_params = self.session_params.with_max_paths_per_invoke(max);
         self
+    }
+
+    /// Sets the retransmission timings peers are told to use with this node (§4.13.1).
+    ///
+    /// [`Runtime::run`] publishes the same ones over DNS-SD. A node that sleeps and does not say
+    /// so is retransmitted to as if it were awake.
+    #[must_use]
+    pub fn with_mrp(mut self, mrp: &MrpParams) -> Self {
+        self.session_params = SessionParams::announce(mrp)
+            .with_max_paths_per_invoke(self.session_params.max_paths_per_invoke);
+        self
+    }
+
+    /// Sets how often hook-provided readings are compared ([`SAMPLE_EVERY`] by default).
+    ///
+    /// A battery device that wakes for nothing else wants this long; the author can still call
+    /// [`DataVersionSource::touch`] the moment something changes.
+    #[must_use]
+    pub const fn with_sampling(mut self, every: Duration) -> Self {
+        self.sampling.every = every;
+        self
+    }
+
+    /// Tells the node what time it is, as a Matter `epoch-s` (seconds since 2000-01-01 UTC).
+    ///
+    /// Only for a time that can be trusted: from here on a peer whose certificates have expired,
+    /// or are not valid yet, gets no session (§3.5.6). A node that is never told does not look at
+    /// certificate dates, as §6.4.5.1 allows one that lacks accurate time. Tariffs, prices and grid
+    /// conditions follow the same clock.
+    ///
+    /// A node that learns the time later drops the future of [`Self::run`], calls this and runs
+    /// again: everything the node knows is in the runtime and not in the future.
+    pub const fn set_utc(&mut self, epoch_s: u32, now: Instant) {
+        self.utc = Some((epoch_s, now));
+    }
+
+    /// The time, if the node was told.
+    fn utc(&self, now: Instant) -> Option<u32> {
+        let (epoch_s, since) = self.utc?;
+        let passed = now.saturating_duration_since(since).as_secs();
+        Some(epoch_s.saturating_add(u32::try_from(passed).unwrap_or(u32::MAX)))
     }
 
     /// The messaging stack.
@@ -648,12 +798,7 @@ impl<
             // is left is everything above that layer which was keyed on it.
             Received::SessionClosed { session } => self.session_gone(session),
             Received::Acknowledged { exchange } => {
-                // A report this node sent has been acknowledged: the slot is free for the next.
-                // Unless the acknowledgement was for an older message — a duplicate's, arriving
-                // late — in which case the exchange still owes delivery and stays as it is.
-                if !self.stack.is_awaiting_ack(exchange) {
-                    self.im.reporting.retain(|(_, on)| *on != exchange);
-                }
+                self.empty_report_delivered(exchange);
                 self.close_if_idle(exchange);
             }
             Received::Message {
@@ -670,7 +815,7 @@ impl<
                 now,
             ),
         }
-        self.drain_changes(device);
+        self.turn(device, now);
     }
 
     /// Everything time-driven.
@@ -696,10 +841,20 @@ impl<
         // "If the PASE session is not established within the expected time window the
         // Commissionee SHALL terminate the current session establishment".
         if self.channel.deadline().is_some_and(|d| d <= now) {
-            self.channel.poll(now, device.commissioning.window);
+            let timed_out = self
+                .channel
+                .poll(&mut self.stack, now, device.commissioning.window);
+            // "... using the INVALID_PARAMETER status code" (§5.5).
+            if let Some(exchange) = timed_out
+                && let Ok(len) = StatusReport::secure_channel(SecureChannelCode::InvalidParameter)
+                    .encode(&mut self.buf.payload)
+            {
+                self.send(device, exchange, sc_opcode::STATUS_REPORT, len, now);
+            }
         }
         self.expire_fail_safe(device, now);
-        self.drain_changes(device);
+        self.retry_commands(device, now);
+        self.turn(device, now);
         self.reports(device, now);
         loop {
             let randomness = random(device);
@@ -727,15 +882,13 @@ impl<
                     }
                 }
                 Due::Abandoned { exchange } => {
-                    // The exchange is closed and its report will never be acknowledged; free the
-                    // slot or the subscription never reports again.
-                    self.im.reporting.retain(|(_, on)| *on != exchange);
                     self.im.interactions.forget(exchange);
                     self.resend.forget(exchange);
                     self.notify(Notice::Abandoned(exchange));
                 }
             }
         }
+        self.lost_reports();
     }
 
     /// The earliest instant [`Self::poll`] has work, if any.
@@ -760,10 +913,7 @@ impl<
             .im
             .subscriptions
             .iter()
-            .filter(|s| {
-                !self.im.interactions.priming(s.id)
-                    && !self.im.reporting.iter().any(|(id, _)| *id == s.id)
-            })
+            .filter(|s| !self.im.flights.iter().any(|f| f.id == s.id))
             .map(|s| {
                 let at = s.next_deadline();
                 match self.im.backoff.iter().find(|(id, _)| *id == s.id) {
@@ -784,6 +934,9 @@ impl<
             device.commissioning.fail_safe.borrow().next_deadline(),
             device.commissioning.window.borrow().deadline(),
             pase_release,
+            device.handler.next_turn(),
+            self.sampling.next,
+            self.im.interactions.next_retry().map(|(at, _)| at),
         ]
         .into_iter()
         .flatten()
@@ -816,13 +969,64 @@ impl<
         if protocol != ProtocolId::INTERACTION_MODEL {
             return;
         }
-        // §10.7.3.2: a subscriber answers a report with a `StatusResponse`, and a peer may carry
-        // the acknowledgement on it rather than send a bare one — the CHIP SDK does. Either way
-        // the report has been delivered once the exchange is no longer awaiting it, and the
-        // in-flight slot is free; otherwise the subscription never reports again.
-        if !self.stack.is_awaiting_ack(exchange) {
-            self.im.reporting.retain(|(_, on)| *on != exchange);
+        self.im.received = self.im.received.saturating_add(1);
+        self.serve(device, exchange, opcode, body, now);
+    }
+
+    /// Serves the commands that had no answer yet and may have one now.
+    fn retry_commands<K, G, H, Ac, Gk, Ev, V, const F: usize>(
+        &mut self,
+        device: &Device<'_, C, K, G, H, Ac, Gk, Ev, V, F>,
+        now: Instant,
+    ) where
+        K: KeyStore,
+        G: Rng,
+        H: ClusterHandler,
+        Ac: AccessList,
+        Gk: GroupKeyStore,
+        Ev: EventLog,
+        V: ChangeLog,
+    {
+        while let Some((at, exchange)) = self.im.interactions.next_retry() {
+            if at > now {
+                return;
+            }
+            let request = self.im.interactions.find(exchange);
+            let Some(request) = request.map(|i| i.pending_read.clone()) else {
+                return;
+            };
+            // The session or the exchange may have gone in the meantime.
+            if self.stack.exchanges().find(exchange).is_none() {
+                self.im.interactions.forget(exchange);
+                continue;
+            }
+            self.serve(
+                device,
+                exchange,
+                crate::im::opcode::INVOKE_REQUEST,
+                &request,
+                now,
+            );
         }
+    }
+
+    /// Serves one interaction-model message and does what follows from it.
+    fn serve<K, G, H, Ac, Gk, Ev, V, const F: usize>(
+        &mut self,
+        device: &Device<'_, C, K, G, H, Ac, Gk, Ev, V, F>,
+        exchange: ExchangeKey,
+        opcode: u8,
+        body: &[u8],
+        now: Instant,
+    ) where
+        K: KeyStore,
+        G: Rng,
+        H: ClusterHandler,
+        Ac: AccessList,
+        Gk: GroupKeyStore,
+        Ev: EventLog,
+        V: ChangeLog,
+    {
         let reply = self.interaction(device, exchange, opcode, body, now);
         // §11.10.7.2.2, §11.18.6.8, §11.18.6.12: what the command left for the node, applied
         // before the reply so the reply reflects it — and the parts that would strand the
@@ -834,14 +1038,58 @@ impl<
             // layer" has decided the exchange is over. The close cannot wait for a bare
             // acknowledgement: a peer may piggyback it on its next message instead, and the CHIP
             // SDK does — a read would leave an exchange open that nothing ever closes.
-            Ok(None) => self.close_if_idle(exchange),
+            Ok(None) => self.finish(exchange, now),
             Err(e) => {
                 self.notify(Notice::Refused(e));
                 self.im.interactions.forget(exchange);
-                self.close_if_idle(exchange);
+                self.refuse(device, exchange, opcode, e, now);
             }
         }
         self.apply(deferred);
+    }
+
+    /// Answers a request this node could not serve at all.
+    ///
+    /// §8.2.5.3: "a Status Response action with an INVALID_ACTION Status Code SHALL be
+    /// generated". Without one the peer waits out its timeout and learns nothing.
+    fn refuse<K, G, H, Ac, Gk, Ev, V, const F: usize>(
+        &mut self,
+        device: &Device<'_, C, K, G, H, Ac, Gk, Ev, V, F>,
+        exchange: ExchangeKey,
+        opcode: u8,
+        why: Error,
+        now: Instant,
+    ) where
+        K: KeyStore,
+        G: Rng,
+        H: ClusterHandler,
+        Ac: AccessList,
+        Gk: GroupKeyStore,
+        Ev: EventLog,
+        V: ChangeLog,
+    {
+        use crate::im::opcode as im;
+        let status = match why.code() {
+            ErrorCode::NoSpace | ErrorCode::BufferTooSmall => Status::ResourceExhausted,
+            _ => Status::InvalidAction,
+        };
+        let is_request = matches!(
+            opcode,
+            im::READ_REQUEST
+                | im::SUBSCRIBE_REQUEST
+                | im::WRITE_REQUEST
+                | im::INVOKE_REQUEST
+                | im::TIMED_REQUEST
+        );
+        let len = StatusResponse::new(status)
+            .encode(&mut self.buf.payload)
+            .map(<[u8]>::len);
+        match len {
+            Ok(len) if is_request => {
+                self.send(device, exchange, im::STATUS_RESPONSE, len, now);
+            }
+            _ => self.finish(exchange, now),
+        }
     }
 
     fn secure_channel<K, G, H, Ac, Gk, Ev, V, const F: usize>(
@@ -862,13 +1110,17 @@ impl<
     {
         let answered = {
             let rng = device.credentials.rng.borrow();
+            let ipks = |f: &crate::fabric::Fabric| device.group_keys.ipks(f.index, f.compressed);
             let ctx = ChannelContext {
                 fabrics: device.credentials.fabrics,
+                ipks: &ipks,
+                utc: self.utc(now),
                 keys: device.credentials.keys,
                 rng: &*rng,
                 window: device.commissioning.window,
                 verifier: device.verifier,
                 parameters: device.parameters,
+                session_params: self.session_params,
                 now,
             };
             let mut buffers = ChannelBuffers {
@@ -877,15 +1129,19 @@ impl<
                 evict: &mut self.buf.evict,
             };
             self.channel
-                .on_message(&mut self.stack, opcode, body, &ctx, &mut buffers)
+                .on_message(&mut self.stack, exchange, opcode, body, &ctx, &mut buffers)
         };
         let answered = match answered {
             Ok(answered) => answered,
             Err(e) => {
                 self.notify(Notice::Refused(e));
+                self.finish(exchange, now);
                 return;
             }
         };
+        if let Some(why) = answered.refused {
+            self.notify(Notice::Refused(why));
+        }
         if let Some(established) = &answered.established {
             if established.kind == SessionKind::Pase {
                 self.pase = PaseProgress {
@@ -901,12 +1157,37 @@ impl<
         }
         // A message for a handshake that is not running gets no answer: saying nothing is the
         // answer, not an error.
-        if let Some((opcode, len)) = answered.reply {
-            self.send(device, exchange, opcode, len, now);
+        match answered.reply {
+            Some((opcode, len)) => {
+                let sent = self.frame(
+                    exchange,
+                    opcode,
+                    len,
+                    answered.reliable,
+                    random(device),
+                    now,
+                );
+                if let Err(e) = sent {
+                    self.notify(Notice::Refused(e));
+                }
+                if !answered.reliable {
+                    self.close_if_idle(exchange);
+                }
+            }
+            None => self.finish(exchange, now),
         }
         if let Some(evicted) = answered.evicted {
             self.evicted(evicted);
         }
+    }
+
+    /// Closes an exchange this node has nothing to say on, acknowledging first what is owed.
+    ///
+    /// Anybody can open one with a single datagram, so leaving it to the idle timeout would let
+    /// a stranger hold table entries at no cost.
+    fn finish(&mut self, exchange: ExchangeKey, now: Instant) {
+        self.acknowledge(exchange, now);
+        self.close_if_idle(exchange);
     }
 
     // --- Sending ---------------------------------------------------------------------------
@@ -928,7 +1209,7 @@ impl<
         Ev: EventLog,
         V: ChangeLog,
     {
-        if let Err(e) = self.frame(exchange, opcode, len, random(device), now) {
+        if let Err(e) = self.frame(exchange, opcode, len, true, random(device), now) {
             self.notify(Notice::Refused(e));
         }
     }
@@ -938,6 +1219,7 @@ impl<
         exchange: ExchangeKey,
         opcode: u8,
         len: usize,
+        reliable: bool,
         randomness: u32,
         now: Instant,
     ) -> Result<()> {
@@ -949,7 +1231,7 @@ impl<
         let (n, counter) = self.stack.send(
             exchange,
             opcode,
-            true,
+            reliable,
             payload,
             now,
             randomness,
@@ -966,7 +1248,18 @@ impl<
             .get(..n)
             .ok_or(Error::new(crate::ErrorCode::BufferTooSmall))?;
         let queued = self.outbox.push(peer, bytes);
-        self.resend.record(exchange, counter, peer, bytes);
+        let interaction = |e: &Exchange| e.protocol == ProtocolId::INTERACTION_MODEL;
+        if self
+            .stack
+            .exchanges()
+            .find(exchange)
+            .is_some_and(interaction)
+        {
+            self.im.sent = self.im.sent.saturating_add(1);
+        }
+        if reliable {
+            self.resend.record(exchange, counter, peer, bytes);
+        }
         if !queued {
             self.notify(Notice::OutboxFull);
         }
@@ -999,10 +1292,11 @@ impl<
     /// have freed it. A chunked read and a priming report are the two series that keep an
     /// exchange alive past one message.
     fn close_if_idle(&mut self, exchange: ExchangeKey) {
-        if !self.im.interactions.idle(exchange) {
+        // A handshake's exchange lasts until the handshake does, however slow the peer's arithmetic.
+        if !self.im.interactions.idle(exchange) || self.channel.is_running_on(exchange) {
             return;
         }
-        if self.im.reporting.iter().any(|(_, on)| *on == exchange) {
+        if self.im.flights.iter().any(|f| f.exchange == exchange) {
             return;
         }
         // Our own last message is still in flight: closing would drop its retransmission. The
@@ -1023,7 +1317,7 @@ impl<
     /// released by the PASE session on it going away.
     fn session_gone(&mut self, session: SessionId) {
         let dropped = self.im.subscriptions.remove_for_session(Some(session));
-        self.im.reporting.retain(|(_, on)| on.session != session);
+        self.im.flights.retain(|f| f.exchange.session != session);
         self.im.interactions.forget_session(session);
         self.resend.forget_session(session);
         self.channel.closed(session);
@@ -1067,13 +1361,14 @@ impl<
     /// `PBKDFParamRequest` comes back `Busy`. Not while an established PASE session holds the
     /// channel, though: that is a commissioning in progress.
     ///
-    /// An established channel is *released* to an open window only when the commissioning it
-    /// was for is over and nothing else is: no fail-safe armed, and either one was armed and has
-    /// since resolved (a commit or rollback, which also closes the session), or none ever was and
-    /// the session has sat for [`PASE_ABANDON_GRACE`]. Releasing on "window open and fail-safe
-    /// disarmed" alone would release the channel the instant PASE completes, before its
-    /// commissioner has sent `ArmFailSafe` — admitting a second commissioner into the first one's
-    /// commissioning, which is the takeover §5.5 rule 1 exists to prevent.
+    /// An established channel is *released*, and the session holding it closed, when the
+    /// commissioning it was for is over: no fail-safe armed, and either one was armed and has
+    /// since resolved (a commit or rollback), or none ever was and the session has sat for
+    /// [`PASE_ABANDON_GRACE`]. A commissioner is under no obligation to end it politely — the
+    /// CHIP controller evicts its own session, says nothing, and opens a fresh PASE seconds
+    /// later. Releasing on "fail-safe disarmed" alone would release the channel the instant PASE
+    /// completes, before its commissioner has sent `ArmFailSafe`, and admit a second one into
+    /// the first one's commissioning, which is the takeover §5.5 rule 1 exists to prevent.
     fn watch_window<K, G, H, Ac, Gk, Ev, V, const F: usize>(
         &mut self,
         device: &Device<'_, C, K, G, H, Ac, Gk, Ev, V, F>,
@@ -1096,7 +1391,14 @@ impl<
             self.pase = PaseProgress::default();
             self.notify(Notice::WindowOpened);
         }
+        if open != self.window_was_open {
+            touch_root(device, &[crate::clusters::administrator_commissioning::ID]);
+        }
         self.window_was_open = open;
+        if !open {
+            // One that has run out still has a deadline, and it is in the past.
+            device.commissioning.window.borrow_mut().close();
+        }
         if !self.channel.is_established() {
             return;
         }
@@ -1109,10 +1411,13 @@ impl<
             .pase
             .established_at
             .is_some_and(|at| now.saturating_duration_since(at) >= PASE_ABANDON_GRACE);
-        if open && (self.pase.armed_seen || abandoned) {
-            self.channel.release();
-            self.pase = PaseProgress::default();
+        if (self.pase.armed_seen || abandoned)
+            && let Some(session) = self.channel.pase_session()
+        {
             self.notify(Notice::ChannelReleased);
+            // The session may have gone without the channel hearing of it.
+            self.stack.close_session(session);
+            self.session_gone(session);
         }
     }
 
@@ -1134,6 +1439,30 @@ impl<
         device.versions.drain(&mut |endpoint, cluster| {
             subscriptions.note_cluster_change(endpoint, cluster);
         });
+    }
+}
+
+/// Records that the node itself changed something these root-endpoint clusters show.
+fn touch_root<C, K, G, H, Ac, Gk, Ev, V, const F: usize>(
+    device: &Device<'_, C, K, G, H, Ac, Gk, Ev, V, F>,
+    clusters: &[ClusterId],
+) where
+    C: Config,
+    K: KeyStore,
+    G: Rng,
+    H: ClusterHandler,
+    Ac: AccessList,
+    Gk: GroupKeyStore,
+    Ev: EventLog,
+    V: ChangeLog,
+{
+    let Some(root) = device.node.endpoint(0) else {
+        return;
+    };
+    for cluster in clusters {
+        if root.cluster(*cluster).is_some() {
+            device.versions.touch(0, *cluster);
+        }
     }
 }
 

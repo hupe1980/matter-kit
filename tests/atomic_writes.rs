@@ -59,12 +59,31 @@ const CL: &[ClusterDescriptor<'static>] = &[ClusterDescriptor {
 const ENDPOINTS: &[Endpoint<'static>] = &[Endpoint::new(1, CL)];
 
 /// Records what actually reached the cluster.
-#[derive(Default)]
 struct Thermostat {
+    claims: AtomicWrites<DefaultConfig, 4, 4>,
     applied: RefCell<Vec<(u32, u64)>>,
 }
 
+impl Thermostat {
+    fn holding(claims: AtomicWrites<DefaultConfig, 4, 4>) -> Self {
+        Self {
+            claims,
+            applied: RefCell::default(),
+        }
+    }
+}
+
+impl Default for Thermostat {
+    fn default() -> Self {
+        Self::holding(AtomicWrites::new())
+    }
+}
+
 impl matter_kit::im::ClusterHandler for Thermostat {
+    fn holds_claim(&self, resolved: &Resolved<'_>, ctx: &InteractionContext<'_>) -> bool {
+        self.claims.covers(resolved, ctx)
+    }
+
     fn read(
         &self,
         _r: &Resolved<'_>,
@@ -113,7 +132,13 @@ fn write(device: &Thermostat, ctx: &InteractionContext<'_>, attribute: u32, v: u
     let server = Server::new(Node::new(ENDPOINTS), &access, device, 64);
     let mut buf = [0u8; 1024];
     let (bytes, _) = server
-        .serve_write([Ok(block)], ctx, false, &mut buf)
+        .serve_write(
+            [Ok(block)],
+            ctx,
+            false,
+            &mut matter_kit::im::WriteAction::new(),
+            &mut buf,
+        )
         .expect("serve_write");
     WriteResponse::decode(bytes)
         .expect("decode")
@@ -172,18 +197,25 @@ fn a_claim_admits_exactly_the_attributes_it_covers() {
             at(0),
         )
         .expect("begin");
-    let claim = claims.find(1, THERMOSTAT, alice()).expect("held").as_ref();
 
-    let device = Thermostat::default();
+    let device = Thermostat::holding(claims);
     let ctx = InteractionContext::new()
         .with_fabric(FabricIndex(1))
-        .from_peer(alice().node)
-        .under_claim(claim);
+        .from_peer(alice().node);
 
     assert_eq!(write(&device, &ctx, HEAT, 21), vec![Status::Success]);
     // The claim covers HEAT and not COOL, and the difference is enforced per attribute.
     assert_eq!(write(&device, &ctx, COOL, 25), vec![Status::InvalidInState]);
     assert_eq!(device.applied.borrow().as_slice(), &[(HEAT, 21)]);
+
+    // It is one client's claim: another administrator of the same fabric cannot write under it.
+    let other = InteractionContext::new()
+        .with_fabric(FabricIndex(1))
+        .from_peer(NodeId(0x2222));
+    assert_eq!(
+        write(&device, &other, HEAT, 30),
+        vec![Status::InvalidInState]
+    );
 }
 
 /// A lapsed claim stops admitting writes at the moment it lapses.
@@ -207,7 +239,7 @@ fn a_claim_that_has_timed_out_no_longer_admits_anything() {
     assert_eq!(claims.reap(at(1_001)), 1, "the deadline passed");
     assert!(claims.find(1, THERMOSTAT, alice()).is_none());
 
-    let device = Thermostat::default();
+    let device = Thermostat::holding(claims);
     let ctx = InteractionContext::new()
         .with_fabric(FabricIndex(1))
         .from_peer(alice().node);
@@ -237,7 +269,13 @@ fn a_wildcard_write_discards_an_atomic_attribute_it_has_no_claim_for() {
     let server = Server::new(Node::new(ENDPOINTS), &access, &device, 64);
     let mut buf = [0u8; 1024];
     let (bytes, _) = server
-        .serve_write([Ok(block)], &ctx, false, &mut buf)
+        .serve_write(
+            [Ok(block)],
+            &ctx,
+            false,
+            &mut matter_kit::im::WriteAction::new(),
+            &mut buf,
+        )
         .expect("serve_write");
     let statuses: Vec<Status> = WriteResponse::decode(bytes)
         .expect("decode")

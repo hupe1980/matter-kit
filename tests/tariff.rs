@@ -16,6 +16,8 @@
     clippy::cast_sign_loss
 )]
 
+mod common;
+
 use matter_kit::clusters::commodity_tariff::{
     self as tariff, Active, BlockModeEnum, CalendarPeriod, CommodityTariff, CurrencyStruct, Day,
     DayEntryStruct, DayPattern, DayPatternDayOfWeekBitmap as Dow, DayTypeEnum, List, Rule, Tariff,
@@ -25,6 +27,7 @@ use matter_kit::clusters::commodity_tariff::{
 use matter_kit::dm::spec::Optional;
 use matter_kit::dm::{Endpoint, Node};
 use matter_kit::im::{ClusterHandler, InteractionContext, Status};
+use matter_kit::platform::Instant;
 use matter_kit::tlv::{ContainerKind, Nullable, Tag, TlvReader, TlvWriter, Value};
 
 const CET: i32 = 3600;
@@ -564,6 +567,45 @@ fn ticks_derive_the_current_and_next_attributes() {
     assert!(served.cluster.tick(cet(2025, 3, 3, 18, 1), CET));
 }
 
+#[test]
+fn a_tariff_follows_the_node_once_it_knows_its_offset() {
+    let served = served();
+    let cluster = &served.cluster;
+    let t: &'static Tariff<'static> = Box::leak(Box::new(tou()));
+    cluster.load(t).unwrap();
+    let boot = Instant::from_micros(1_000_000);
+    let four = cet(2025, 3, 3, 16, 0);
+    assert!(
+        common::turn_at(cluster, 1, boot, Some(four))
+            .changed
+            .is_empty()
+    );
+    assert!(cluster.current().is_none(), "local time is not known yet");
+
+    cluster.set_utc_offset(CET);
+    assert_eq!(cluster.next_turn(), Some(Instant::ZERO));
+    assert!(
+        !common::turn_at(cluster, 1, boot, Some(four))
+            .changed
+            .is_empty()
+    );
+    let six = boot.saturating_add(matter_kit::platform::Duration::from_secs(2 * 3600));
+    assert_eq!(cluster.next_turn(), Some(six), "the next day entry");
+    let entry = |c: &CommodityTariff<'_>| c.current().unwrap().entry.day_entry_id;
+    let before = entry(cluster);
+    assert!(
+        !common::turn_at(cluster, 1, six, Some(four + 2 * 3600))
+            .changed
+            .is_empty()
+    );
+    assert_ne!(entry(cluster), before);
+
+    // Withdrawn, it settles after one turn.
+    cluster.unload();
+    let _ = common::turn_at(cluster, 1, six, Some(four + 2 * 3600));
+    assert_eq!(cluster.next_turn(), None);
+}
+
 fn invoke(served: &Served, command: u32, id: u32) -> Result<Vec<u8>, Status> {
     let resolved = served.node.resolve_command(1, tariff::ID, command).unwrap();
     let mut fields = [0u8; 32];
@@ -669,7 +711,6 @@ mod price {
         self as cp, CommodityPrice, CommodityPriceComponentStruct, PricePeriod, PriceRule,
     };
     use matter_kit::clusters::schedule::ScheduleRule;
-    use matter_kit::dm::events::Timestamp;
 
     const T0: u32 = 800_000_000;
 
@@ -718,18 +759,18 @@ mod price {
         assert!(price.tick(T0 + 10));
         assert_eq!(price.current().unwrap().price, Some(3000));
         assert_eq!(price.forecast().count(), 2);
-        let mut buf = [0u8; 64];
         assert!(
-            price.take_event(1, Timestamp::Epoch(0), &mut buf).is_none(),
+            super::common::events(&price, Instant::ZERO).is_empty(),
             "no change yet"
         );
         assert_eq!(price.wake_at(), Some(T0 + 900));
 
         assert!(price.tick(T0 + 900));
-        let event = price.take_event(1, Timestamp::Epoch(0), &mut buf).unwrap();
-        assert_eq!(event.event, cp::PRICE_CHANGE);
+        let events = super::common::events(&price, Instant::ZERO);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, cp::PRICE_CHANGE);
         assert!(
-            price.take_event(1, Timestamp::Epoch(0), &mut buf).is_none(),
+            super::common::events(&price, Instant::ZERO).is_empty(),
             "once per change"
         );
 
@@ -737,6 +778,31 @@ mod price {
         assert!(price.tick(T0 + 1800));
         assert_eq!(price.forecast().count(), 0);
         assert_eq!(price.wake_at(), None);
+    }
+
+    #[test]
+    fn a_node_that_knows_the_time_moves_the_price_by_itself() {
+        let price = server();
+        let boot = Instant::from_micros(5_000_000);
+        // Without the time the schedule stands still, and nothing asks to be woken.
+        assert!(super::common::turn(&price, 1, boot).changed.is_empty());
+        assert_eq!(price.next_turn(), None);
+
+        let first = super::common::turn_at(&price, 1, boot, Some(T0 + 10));
+        assert_eq!(first.changed, [(1, cp::ID)]);
+        assert_eq!(price.current().unwrap().price, Some(3000));
+        let boundary = boot.saturating_add(matter_kit::platform::Duration::from_secs(890));
+        assert_eq!(price.next_turn(), Some(boundary));
+
+        let next = super::common::turn_at(&price, 1, boundary, Some(T0 + 900));
+        assert_eq!(next.events.len(), 1);
+        assert_eq!(next.events[0].event, cp::PRICE_CHANGE);
+
+        // A schedule loaded later does not wait for the old one's boundary.
+        price.load(schedule()).unwrap();
+        assert_eq!(price.next_turn(), Some(Instant::ZERO));
+        let _ = super::common::turn_at(&price, 1, boundary, Some(T0 + 900));
+        assert_ne!(price.next_turn(), Some(Instant::ZERO), "asked for once");
     }
 
     #[test]
@@ -771,7 +837,7 @@ mod grid {
     use matter_kit::clusters::electrical_grid_conditions::{
         ElectricalGridConditions, ElectricalGridConditionsStruct, ThreeLevelEnum,
     };
-    use matter_kit::dm::events::Timestamp;
+    use matter_kit::platform::Instant;
     use matter_kit::tlv::Nullable;
 
     const T0: u32 = 800_000_000;
@@ -813,13 +879,8 @@ mod grid {
         assert_eq!(current.local_carbon_level, ThreeLevelEnum::High);
         assert_eq!(conditions.forecast().count(), 1);
 
-        let mut buf = [0u8; 64];
         assert!(conditions.tick(T0 + 3600));
-        assert!(
-            conditions
-                .take_event(1, Timestamp::Epoch(0), &mut buf)
-                .is_some()
-        );
+        assert_eq!(super::common::events(&conditions, Instant::ZERO).len(), 1);
     }
 }
 

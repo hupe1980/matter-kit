@@ -265,6 +265,67 @@ impl<'a> FromTlv<'a> for ReverseOpenCommissioningWindowFields<'a> {
     }
 }
 
+/// The data of `CommissioningRequestResult` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CommissioningRequestResultEvent {
+    /// `RequestID`, field 0.
+    pub request_id: u64,
+    /// `ClientNodeID`, field 1.
+    pub client_node_id: crate::msg::NodeId,
+    /// `StatusCode`, field 2.
+    pub status_code: u8,
+}
+
+impl ToTlv for CommissioningRequestResultEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.request_id.to_tlv(w, Tag::Context(0))?;
+        self.client_node_id.to_tlv(w, Tag::Context(1))?;
+        self.status_code.to_tlv(w, Tag::Context(2))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for CommissioningRequestResultEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut request_id = None;
+        let mut client_node_id = None;
+        let mut status_code = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => request_id = Some(<u64>::from_tlv(reader, &field)?),
+                Some(1) => client_node_id = Some(<crate::msg::NodeId>::from_tlv(reader, &field)?),
+                Some(2) => status_code = Some(<u8>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            request_id: request_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            client_node_id: client_node_id
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            status_code: status_code.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for CommissioningRequestResultEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[Attribute {
     id: 0x0000,

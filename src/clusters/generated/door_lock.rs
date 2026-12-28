@@ -3153,6 +3153,398 @@ impl<'a> FromTlv<'a> for SetAliroReaderConfigFields<'a> {
     }
 }
 
+/// The data of `DoorLockAlarm` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DoorLockAlarmEvent {
+    /// `AlarmCode`, field 0.
+    pub alarm_code: AlarmCodeEnum,
+}
+
+impl ToTlv for DoorLockAlarmEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.alarm_code.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for DoorLockAlarmEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut alarm_code = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => alarm_code = Some(<AlarmCodeEnum>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            alarm_code: alarm_code.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for DoorLockAlarmEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `DoorStateChange` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DoorStateChangeEvent {
+    /// `DoorState`, field 0.
+    pub door_state: DoorStateEnum,
+}
+
+impl ToTlv for DoorStateChangeEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.door_state.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for DoorStateChangeEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut door_state = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => door_state = Some(<DoorStateEnum>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            door_state: door_state.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for DoorStateChangeEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `LockOperation` (event `0x02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LockOperationEvent<'a> {
+    /// `LockOperationType`, field 0.
+    pub lock_operation_type: LockOperationTypeEnum,
+    /// `OperationSource`, field 1.
+    pub operation_source: OperationSourceEnum,
+    /// `UserIndex`, field 2.
+    pub user_index: Nullable<u16>,
+    /// `FabricIndex`, field 3.
+    pub fabric_index: Nullable<crate::msg::FabricIndex>,
+    /// `SourceNode`, field 4.
+    pub source_node: Nullable<crate::msg::NodeId>,
+    /// `Credentials`, field 5.
+    pub credentials: Option<Nullable<TlvList<'a, CredentialStruct>>>,
+}
+
+impl<'a> ToTlv for LockOperationEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.lock_operation_type.to_tlv(w, Tag::Context(0))?;
+        self.operation_source.to_tlv(w, Tag::Context(1))?;
+        self.user_index.to_tlv(w, Tag::Context(2))?;
+        self.fabric_index.to_tlv(w, Tag::Context(3))?;
+        self.source_node.to_tlv(w, Tag::Context(4))?;
+        if let Some(value) = &self.credentials {
+            value.to_tlv(w, Tag::Context(5))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for LockOperationEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut lock_operation_type = None;
+        let mut operation_source = None;
+        let mut user_index = None;
+        let mut fabric_index = None;
+        let mut source_node = None;
+        let mut credentials = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    lock_operation_type = Some(<LockOperationTypeEnum>::from_tlv(reader, &field)?)
+                }
+                Some(1) => {
+                    operation_source = Some(<OperationSourceEnum>::from_tlv(reader, &field)?)
+                }
+                Some(2) => user_index = Some(<Nullable<u16>>::from_tlv(reader, &field)?),
+                Some(3) => {
+                    fabric_index = Some(<Nullable<crate::msg::FabricIndex>>::from_tlv(
+                        reader, &field,
+                    )?)
+                }
+                Some(4) => {
+                    source_node = Some(<Nullable<crate::msg::NodeId>>::from_tlv(reader, &field)?)
+                }
+                Some(5) => {
+                    credentials = Some(<Nullable<TlvList<'a, CredentialStruct>>>::from_tlv(
+                        reader, &field,
+                    )?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            lock_operation_type: lock_operation_type
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            operation_source: operation_source
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            user_index: user_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            source_node: source_node.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            credentials,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for LockOperationEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x02;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `LockOperationError` (event `0x03`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LockOperationErrorEvent<'a> {
+    /// `LockOperationType`, field 0.
+    pub lock_operation_type: LockOperationTypeEnum,
+    /// `OperationSource`, field 1.
+    pub operation_source: OperationSourceEnum,
+    /// `OperationError`, field 2.
+    pub operation_error: OperationErrorEnum,
+    /// `UserIndex`, field 3.
+    pub user_index: Nullable<u16>,
+    /// `FabricIndex`, field 4.
+    pub fabric_index: Nullable<crate::msg::FabricIndex>,
+    /// `SourceNode`, field 5.
+    pub source_node: Nullable<crate::msg::NodeId>,
+    /// `Credentials`, field 6.
+    pub credentials: Option<Nullable<TlvList<'a, CredentialStruct>>>,
+}
+
+impl<'a> ToTlv for LockOperationErrorEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.lock_operation_type.to_tlv(w, Tag::Context(0))?;
+        self.operation_source.to_tlv(w, Tag::Context(1))?;
+        self.operation_error.to_tlv(w, Tag::Context(2))?;
+        self.user_index.to_tlv(w, Tag::Context(3))?;
+        self.fabric_index.to_tlv(w, Tag::Context(4))?;
+        self.source_node.to_tlv(w, Tag::Context(5))?;
+        if let Some(value) = &self.credentials {
+            value.to_tlv(w, Tag::Context(6))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for LockOperationErrorEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut lock_operation_type = None;
+        let mut operation_source = None;
+        let mut operation_error = None;
+        let mut user_index = None;
+        let mut fabric_index = None;
+        let mut source_node = None;
+        let mut credentials = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    lock_operation_type = Some(<LockOperationTypeEnum>::from_tlv(reader, &field)?)
+                }
+                Some(1) => {
+                    operation_source = Some(<OperationSourceEnum>::from_tlv(reader, &field)?)
+                }
+                Some(2) => operation_error = Some(<OperationErrorEnum>::from_tlv(reader, &field)?),
+                Some(3) => user_index = Some(<Nullable<u16>>::from_tlv(reader, &field)?),
+                Some(4) => {
+                    fabric_index = Some(<Nullable<crate::msg::FabricIndex>>::from_tlv(
+                        reader, &field,
+                    )?)
+                }
+                Some(5) => {
+                    source_node = Some(<Nullable<crate::msg::NodeId>>::from_tlv(reader, &field)?)
+                }
+                Some(6) => {
+                    credentials = Some(<Nullable<TlvList<'a, CredentialStruct>>>::from_tlv(
+                        reader, &field,
+                    )?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            lock_operation_type: lock_operation_type
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            operation_source: operation_source
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            operation_error: operation_error
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            user_index: user_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            source_node: source_node.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            credentials,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for LockOperationErrorEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x03;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `LockUserChange` (event `0x04`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LockUserChangeEvent {
+    /// `LockDataType`, field 0.
+    pub lock_data_type: LockDataTypeEnum,
+    /// `DataOperationType`, field 1.
+    pub data_operation_type: DataOperationTypeEnum,
+    /// `OperationSource`, field 2.
+    pub operation_source: OperationSourceEnum,
+    /// `UserIndex`, field 3.
+    pub user_index: Nullable<u16>,
+    /// `FabricIndex`, field 4.
+    pub fabric_index: Nullable<crate::msg::FabricIndex>,
+    /// `SourceNode`, field 5.
+    pub source_node: Nullable<crate::msg::NodeId>,
+    /// `DataIndex`, field 6.
+    pub data_index: Nullable<u16>,
+}
+
+impl ToTlv for LockUserChangeEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.lock_data_type.to_tlv(w, Tag::Context(0))?;
+        self.data_operation_type.to_tlv(w, Tag::Context(1))?;
+        self.operation_source.to_tlv(w, Tag::Context(2))?;
+        self.user_index.to_tlv(w, Tag::Context(3))?;
+        self.fabric_index.to_tlv(w, Tag::Context(4))?;
+        self.source_node.to_tlv(w, Tag::Context(5))?;
+        self.data_index.to_tlv(w, Tag::Context(6))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for LockUserChangeEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut lock_data_type = None;
+        let mut data_operation_type = None;
+        let mut operation_source = None;
+        let mut user_index = None;
+        let mut fabric_index = None;
+        let mut source_node = None;
+        let mut data_index = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => lock_data_type = Some(<LockDataTypeEnum>::from_tlv(reader, &field)?),
+                Some(1) => {
+                    data_operation_type = Some(<DataOperationTypeEnum>::from_tlv(reader, &field)?)
+                }
+                Some(2) => {
+                    operation_source = Some(<OperationSourceEnum>::from_tlv(reader, &field)?)
+                }
+                Some(3) => user_index = Some(<Nullable<u16>>::from_tlv(reader, &field)?),
+                Some(4) => {
+                    fabric_index = Some(<Nullable<crate::msg::FabricIndex>>::from_tlv(
+                        reader, &field,
+                    )?)
+                }
+                Some(5) => {
+                    source_node = Some(<Nullable<crate::msg::NodeId>>::from_tlv(reader, &field)?)
+                }
+                Some(6) => data_index = Some(<Nullable<u16>>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            lock_data_type: lock_data_type
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            data_operation_type: data_operation_type
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            operation_source: operation_source
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            user_index: user_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            source_node: source_node.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            data_index: data_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for LockUserChangeEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x04;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

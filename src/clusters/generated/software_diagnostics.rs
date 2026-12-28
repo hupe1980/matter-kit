@@ -156,6 +156,70 @@ impl<'a> FromTlv<'a> for ThreadMetricsStruct<'a> {
     }
 }
 
+/// The data of `SoftwareFault` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SoftwareFaultEvent<'a> {
+    /// `ID`, field 0.
+    pub id: u64,
+    /// `Name`, field 1.
+    pub name: Option<&'a str>,
+    /// `FaultRecording`, field 2.
+    pub fault_recording: Option<&'a [u8]>,
+}
+
+impl<'a> ToTlv for SoftwareFaultEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.id.to_tlv(w, Tag::Context(0))?;
+        if let Some(value) = &self.name {
+            value.to_tlv(w, Tag::Context(1))?;
+        }
+        if let Some(value) = &self.fault_recording {
+            value.to_tlv(w, Tag::Context(2))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for SoftwareFaultEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut id = None;
+        let mut name = None;
+        let mut fault_recording = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => id = Some(<u64>::from_tlv(reader, &field)?),
+                Some(1) => name = Some(<&'a str>::from_tlv(reader, &field)?),
+                Some(2) => fault_recording = Some(<&'a [u8]>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            id: id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            name,
+            fault_recording,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for SoftwareFaultEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

@@ -43,7 +43,7 @@ const SWITCH: NodeId = NodeId(0x0000_0000_0000_AAAA);
 const FROM: PeerAddr = PeerAddr::new([0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAA]);
 
 type Keys = GroupKeys<DefaultConfig>;
-type Peers = PeerTable<4, 2>;
+type Peers = PeerTable<DefaultConfig>;
 
 fn compressed(_: FabricIndex) -> Option<CompressedFabricId> {
     Some(COMPRESSED)
@@ -408,38 +408,28 @@ fn a_full_peer_table_drops_rather_than_recycles() {
     // §4.16.1: "Any message from a source that cannot be tracked SHALL be dropped." Evicting an
     // entry would let an attacker exhaust the table and then replay the evicted peer's traffic.
     let keys = table(EPOCH, GroupKeySecurityPolicy::TrustFirst);
-    let mut peers = PeerTable::<1, 1>::new();
+    let mut peers = Peers::new();
     let mut scratch = [0u8; 1280];
-
-    let mut first = Sender::restore(NodeId(1), 10, 10);
-    let mut datagram = send(&mut first, &keys, b"a", false);
-    assert!(matches!(
-        wire::receive(
+    let mut tracked = [false; 11];
+    for (sender, tracked) in (1u64..).zip(&mut tracked) {
+        let mut sender = Sender::restore(NodeId(sender), 10, 10);
+        let mut datagram = send(&mut sender, &keys, b"a", false);
+        let received = wire::receive(
             &mut datagram,
             FROM,
             &keys,
             &mut peers,
             compressed,
-            &mut scratch
+            &mut scratch,
         )
-        .unwrap(),
-        Received::Message(_)
-    ));
-
-    let mut second = Sender::restore(NodeId(2), 10, 10);
-    let mut datagram = send(&mut second, &keys, b"b", false);
-    assert!(matches!(
-        wire::receive(
-            &mut datagram,
-            FROM,
-            &keys,
-            &mut peers,
-            compressed,
-            &mut scratch
-        )
-        .unwrap(),
-        Received::Untracked(_)
-    ));
+        .unwrap();
+        *tracked = matches!(received, Received::Message(_));
+        assert!(*tracked || matches!(received, Received::Untracked(_)));
+    }
+    // §4.18.2: "at least 10 entries per supported fabric".
+    let (first_ten, eleventh) = tracked.split_at(10);
+    assert!(first_ten.iter().all(|t| *t));
+    assert_eq!(eleventh, [false]);
 }
 
 // --- §4.16.2: the message on the wire -----------------------------------------------------

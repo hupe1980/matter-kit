@@ -24,6 +24,8 @@
     clippy::cast_sign_loss
 )]
 
+mod common;
+
 use core::cell::{Cell, RefCell};
 
 use matter_kit::clusters::commissioner_control::{
@@ -31,6 +33,7 @@ use matter_kit::clusters::commissioner_control::{
     SupportedDeviceCategoryBitmap, VERIFIER_LEN, Window,
 };
 use matter_kit::clusters::generated;
+use matter_kit::clusters::generated::commissioner_control::CommissioningRequestResultEvent;
 use matter_kit::dm::spec::Optional;
 use matter_kit::dm::{ClusterDescriptor, Endpoint, Node};
 use matter_kit::im::{
@@ -38,6 +41,7 @@ use matter_kit::im::{
     Server, Status,
 };
 use matter_kit::msg::{FabricIndex, NodeId, SessionId, VendorId};
+use matter_kit::platform::Instant;
 use matter_kit::tlv::{ContainerKind, Tag, TlvReader, TlvWriter, Value};
 
 const CLIENT: NodeId = NodeId(0x1111_2222_3333_4444);
@@ -85,6 +89,17 @@ impl CommissionerControlHooks for Aggregator {
 struct Device<'a> {
     node: Node<'a>,
     cluster: CommissionerControl<'a, Aggregator, 4>,
+}
+
+/// The decisions `device` has to report, as the client reads them.
+fn results(device: &Device<'_>) -> Vec<CommissioningRequestResultEvent> {
+    common::events(&device.cluster, Instant::ZERO)
+        .iter()
+        .map(|event| {
+            assert_eq!(event.fabric_index, Some(FABRIC));
+            event.get()
+        })
+        .collect()
 }
 
 fn device(aggregator: &Aggregator) -> Device<'_> {
@@ -218,7 +233,7 @@ fn the_whole_flow_runs_approval_event_then_reverse_window() {
     assert_eq!(aggregator.seen.borrow().len(), 1);
     assert_eq!(aggregator.seen.borrow()[0].vendor_id, VendorId(0xFFF1));
     assert!(
-        device.cluster.take_events().is_empty(),
+        results(&device).is_empty(),
         "the decision was reported before anybody made it"
     );
 
@@ -240,11 +255,11 @@ fn the_whole_flow_runs_approval_event_then_reverse_window() {
             .cluster
             .decide(REQUEST_ID, CLIENT, Decision::Approved)
     );
-    let events = device.cluster.take_events();
+    let events = results(&device);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].request_id, REQUEST_ID);
     assert_eq!(events[0].client_node_id, CLIENT);
-    assert_eq!(events[0].decision, Decision::Approved);
+    assert_eq!(events[0].status_code, Status::Success.value());
 
     // ...and now the roles reverse: the server answers with a command for the *client* to run.
     assert_eq!(
@@ -329,7 +344,7 @@ fn a_commission_node_from_the_wrong_node_or_fabric_is_refused() {
     device
         .cluster
         .decide(REQUEST_ID, CLIENT, Decision::Approved);
-    device.cluster.take_events();
+    results(&device);
 
     // A different node on the same fabric.
     assert_eq!(
@@ -444,9 +459,8 @@ fn a_refused_or_timed_out_request_carries_its_reason() {
             &ctx,
         );
         device.cluster.decide(id, CLIENT, decision);
-        let events = device.cluster.take_events();
-        assert_eq!(events[0].decision, decision);
-        assert_eq!(events[0].decision.status(), status);
+        let events = results(&device);
+        assert_eq!(events[0].status_code, status.value());
 
         // And a request that was not approved cannot be acted on.
         assert_eq!(
@@ -473,7 +487,7 @@ fn a_window_that_breaks_the_open_commissioning_constraints_is_refused() {
     device
         .cluster
         .decide(REQUEST_ID, CLIENT, Decision::Approved);
-    device.cluster.take_events();
+    results(&device);
 
     // A server that will not offer a window at all.
     aggregator.offer_window.set(false);

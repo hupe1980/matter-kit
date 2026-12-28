@@ -978,3 +978,34 @@ fn a_send_accept_that_widens_the_block_size_is_refused() {
         "a responder may narrow the block size and never widen it"
     );
 }
+
+#[test]
+fn a_skip_counts_towards_the_agreed_length() {
+    // §11.22.6.3 moves the cursor "within the underlying data": what was passed over is not sent
+    // later, so a transfer of 1000 octets that skips 950 ends after 50.
+    let (mut sender, mut receiver) = pair(false, 100, Some(1000));
+    let asked = receiver.query_with_skip(950).unwrap();
+    assert_eq!(sender.on_query_with_skip(asked, 950), Ok(950));
+    assert_eq!(sender.room(), 50);
+    let block = sender.block(50, true).unwrap();
+    receiver.on_block(block, 50, true).unwrap();
+    assert_eq!(receiver.received(), 50);
+
+    // Past the end: the next message is "a BlockEOF with empty contents", and no error.
+    let (mut sender, mut receiver) = pair(false, 100, Some(1000));
+    let asked = receiver.query_with_skip(5000).unwrap();
+    sender.on_query_with_skip(asked, 5000).unwrap();
+    assert_eq!(sender.room(), 0);
+    let block = sender.block(0, true).unwrap();
+    receiver.on_block(block, 0, true).unwrap();
+}
+
+#[test]
+fn a_driving_sender_waits_for_each_acknowledgement() {
+    let (mut sender, _) = pair(true, 100, None);
+    let first = sender.block(100, false).unwrap();
+    assert!(!sender.may_send());
+    assert_eq!(sender.block(100, false), Err(StatusCode::UnexpectedMessage));
+    sender.on_ack(first, false).unwrap();
+    assert!(sender.may_send());
+}
