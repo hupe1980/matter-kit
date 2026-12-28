@@ -15,6 +15,8 @@
 
 #![no_main]
 
+use std::cell::{Cell, OnceCell};
+
 use libfuzzer_sys::fuzz_target;
 use matter_kit::clusters::commodity_price::{self as cp, CommodityPrice, PricePeriod};
 use matter_kit::clusters::commodity_tariff::{
@@ -27,6 +29,53 @@ use matter_kit::dm::spec::Optional;
 use matter_kit::dm::{Endpoint, Node};
 use matter_kit::im::{ClusterHandler, InteractionContext};
 use matter_kit::tlv::{Nullable, Tag, TlvReader, TlvWriter};
+
+/// Slices that live as long as the pool, and are freed with it: a tariff borrows its lists, and the
+/// leak sanitizer counts a leaked one as a defect.
+struct Pool<T> {
+    slots: [OnceCell<Box<[T]>>; 32],
+    used: Cell<usize>,
+}
+
+impl<T> Pool<T> {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| OnceCell::new()),
+            used: Cell::new(0),
+        }
+    }
+    fn keep(&self, items: Vec<T>) -> &[T] {
+        let slot = &self.slots[self.used.replace(self.used.get() + 1)];
+        slot.get_or_init(|| items.into_boxed_slice())
+    }
+}
+
+/// Everything a tariff borrows, except the id lists that these borrow in turn.
+struct Lists<'a> {
+    entries: Pool<DayEntryStruct>,
+    patterns: Pool<DayPattern<'a>>,
+    calendar: Pool<CalendarPeriod<'a>>,
+    days: Pool<Day<'a>>,
+    components: Pool<TariffComponentStruct<'a>>,
+    periods: Pool<TariffPeriod<'a>>,
+    tariffs: Pool<Tariff<'a>>,
+    prices: Pool<PricePeriod<'a>>,
+}
+
+impl Lists<'_> {
+    fn new() -> Self {
+        Self {
+            entries: Pool::new(),
+            patterns: Pool::new(),
+            calendar: Pool::new(),
+            days: Pool::new(),
+            components: Pool::new(),
+            periods: Pool::new(),
+            tariffs: Pool::new(),
+            prices: Pool::new(),
+        }
+    }
+}
 
 struct Bytes<'a>(&'a [u8]);
 
@@ -42,14 +91,14 @@ impl<'a> Bytes<'a> {
     fn u32(&mut self) -> u32 {
         u32::from_le_bytes([self.u8(), self.u8(), self.u8(), self.u8()])
     }
-    fn ids(&mut self, max: u8) -> &'static [u32] {
+    fn ids<'p>(&mut self, pool: &'p Pool<u32>, max: u8) -> &'p [u32] {
         let n = usize::from(self.u8() % 5);
         let ids: Vec<u32> = (0..n).map(|_| u32::from(self.u8() % max)).collect();
-        Box::leak(ids.into_boxed_slice())
+        pool.keep(ids)
     }
 }
 
-fn tariff(b: &mut Bytes<'_>) -> &'static Tariff<'static> {
+fn tariff<'a>(b: &mut Bytes<'_>, ids: &'a Pool<u32>, lists: &'a Lists<'a>) -> &'a Tariff<'a> {
     let entries: Vec<DayEntryStruct> = (0..b.u8() % 9)
         .map(|_| DayEntryStruct {
             day_entry_id: u32::from(b.u8() % 8),
@@ -59,28 +108,28 @@ fn tariff(b: &mut Bytes<'_>) -> &'static Tariff<'static> {
             randomization_type: None,
         })
         .collect();
-    let patterns: Vec<DayPattern<'static>> = (0..b.u8() % 5)
+    let patterns: Vec<DayPattern<'a>> = (0..b.u8() % 5)
         .map(|_| DayPattern {
             id: u32::from(b.u8() % 4),
             days: DayPatternDayOfWeekBitmap::from_bits_truncate(b.u8()),
-            entries: b.ids(8),
+            entries: b.ids(ids, 8),
         })
         .collect();
     let base = b.u32() % 1_000_000_000;
-    let calendar: Vec<CalendarPeriod<'static>> = (0..b.u8() % 3)
+    let calendar: Vec<CalendarPeriod<'a>> = (0..b.u8() % 3)
         .map(|_| CalendarPeriod {
             start: (b.u8() & 1 == 1).then(|| base.saturating_add(b.u32() % 10_000_000)),
-            patterns: b.ids(4),
+            patterns: b.ids(ids, 4),
         })
         .collect();
-    let days: Vec<Day<'static>> = (0..b.u8() % 3)
+    let days: Vec<Day<'a>> = (0..b.u8() % 3)
         .map(|_| Day {
             date: base.saturating_add(b.u32() % 10_000_000),
             kind: [DayTypeEnum::Standard, DayTypeEnum::Event][usize::from(b.u8() & 1)],
-            entries: b.ids(8),
+            entries: b.ids(ids, 8),
         })
         .collect();
-    let components: Vec<TariffComponentStruct<'static>> = (0..b.u8() % 5)
+    let components: Vec<TariffComponentStruct<'a>> = (0..b.u8() % 5)
         .map(|_| TariffComponentStruct {
             tariff_component_id: u32::from(b.u8() % 6),
             price: Some(Nullable::some(TariffPriceStruct {
@@ -97,15 +146,15 @@ fn tariff(b: &mut Bytes<'_>) -> &'static Tariff<'static> {
             predicted: None,
         })
         .collect();
-    let periods: Vec<TariffPeriod<'static>> = (0..b.u8() % 5)
+    let periods: Vec<TariffPeriod<'a>> = (0..b.u8() % 5)
         .map(|_| TariffPeriod {
             label: None,
-            entries: b.ids(8),
-            components: b.ids(6),
+            entries: b.ids(ids, 8),
+            components: b.ids(ids, 6),
         })
         .collect();
     let start_date = (b.u8() & 1 == 1).then_some(base);
-    Box::leak(Box::new(Tariff {
+    let tariff = Tariff {
         info: TariffInformationStruct {
             tariff_label: Nullable(None),
             provider_name: Nullable(None),
@@ -114,14 +163,15 @@ fn tariff(b: &mut Bytes<'_>) -> &'static Tariff<'static> {
         },
         unit: TariffUnitEnum::KWh,
         start_date,
-        day_entries: Box::leak(entries.into_boxed_slice()),
-        day_patterns: Box::leak(patterns.into_boxed_slice()),
-        calendar_periods: Box::leak(calendar.into_boxed_slice()),
-        individual_days: Box::leak(days.into_boxed_slice()),
-        components: Box::leak(components.into_boxed_slice()),
-        periods: Box::leak(periods.into_boxed_slice()),
+        day_entries: lists.entries.keep(entries),
+        day_patterns: lists.patterns.keep(patterns),
+        calendar_periods: lists.calendar.keep(calendar),
+        individual_days: lists.days.keep(days),
+        components: lists.components.keep(components),
+        periods: lists.periods.keep(periods),
         randomization: None,
-    }))
+    };
+    &lists.tariffs.keep(vec![tariff])[0]
 }
 
 fn read_all<H: ClusterHandler>(node: &Node<'_>, cluster: u32, handler: &H, attributes: u32) {
@@ -172,8 +222,10 @@ fn invoke_all<H: ClusterHandler>(node: &Node<'_>, cluster: u32, handler: &H, fie
 }
 
 fuzz_target!(|data: &[u8]| {
+    let ids = Pool::new();
+    let lists = Lists::new();
     let mut b = Bytes(data);
-    let t = tariff(&mut b);
+    let t = tariff(&mut b, &ids, &lists);
     let now = b.u32();
     let offset = i32::from_le_bytes([b.u8(), b.u8(), b.u8(), b.u8()]) % 60_000;
 
@@ -192,10 +244,9 @@ fuzz_target!(|data: &[u8]| {
 
     // Property 3: a refused tariff is never served.
     let server = CommodityTariff::new(ct::feature::PRICING);
-    let first: &'static Tariff<'static> = Box::leak(Box::new(*t));
-    let _ = server.load(first);
+    let _ = server.load(&lists.tariffs.keep(vec![*t])[0]);
     let before = server.tariff().map(|x| x as *const _);
-    let second = tariff(&mut b);
+    let second = tariff(&mut b, &ids, &lists);
     if server.load(second).is_err() {
         assert_eq!(server.tariff().map(|x| x as *const _), before);
     }
@@ -228,7 +279,7 @@ fuzz_target!(|data: &[u8]| {
     invoke_all(&node, ct::ID, &server, fields);
 
     let price = CommodityPrice::new(TariffUnitEnum::KWh, None);
-    let periods: Vec<PricePeriod<'static>> = t
+    let periods: Vec<PricePeriod<'_>> = t
         .day_entries
         .iter()
         .map(|e| {
@@ -239,7 +290,7 @@ fuzz_target!(|data: &[u8]| {
             )
         })
         .collect();
-    let _ = price.load(Box::leak(periods.into_boxed_slice()));
+    let _ = price.load(lists.prices.keep(periods));
     price.tick(now % 2000);
     read_all(&node, cp::ID, &price, 4);
     invoke_all(&node, cp::ID, &price, fields);
