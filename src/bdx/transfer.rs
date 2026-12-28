@@ -287,9 +287,8 @@ fn check_block_size(proposed: u16, accepted: u16) -> Rejected<u16> {
 #[derive(Debug)]
 pub struct Sender {
     params: Parameters,
-    /// Where in the file the next block is read from. Moves with the data sent *and* with a
-    /// `BlockQueryWithSkip`, which is the only reason it is not `start_offset + sent`.
-    cursor: u64,
+    /// How many octets the Receiver's queries have skipped.
+    skipped: u64,
     sent: u64,
     /// The counter of the last block sent, once one has been.
     counter: Option<u32>,
@@ -308,7 +307,7 @@ impl Sender {
     #[must_use]
     pub const fn new(params: Parameters) -> Self {
         Self {
-            cursor: params.start_offset,
+            skipped: 0,
             params,
             sent: 0,
             counter: None,
@@ -328,7 +327,7 @@ impl Sender {
     /// The offset in the file the next block should be read from.
     #[must_use]
     pub const fn cursor(&self) -> u64 {
-        self.cursor
+        self.params.start_offset.saturating_add(self.position())
     }
 
     /// How many octets have been put into blocks so far.
@@ -375,7 +374,7 @@ impl Sender {
 
     /// How far into the agreed length the transfer is: what was sent, and what was skipped.
     const fn position(&self) -> u64 {
-        self.cursor.saturating_sub(self.params.start_offset)
+        self.sent.saturating_add(self.skipped)
     }
 
     /// Takes a `BlockQuery` from a driving Receiver (§11.22.6.2).
@@ -403,8 +402,8 @@ impl Sender {
             return Err(StatusCode::BadBlockCounter);
         }
         self.queried = true;
-        self.cursor = self.cursor.saturating_add(bytes_to_skip);
-        Ok(self.cursor)
+        self.skipped = self.skipped.saturating_add(bytes_to_skip);
+        Ok(self.cursor())
     }
 
     /// Registers a block of `len` octets, and returns the Block Counter to put in it.
@@ -430,7 +429,6 @@ impl Sender {
         let counter = self.next_counter();
         self.counter = Some(counter);
         self.sent = total;
-        self.cursor = self.cursor.saturating_add(len64);
         self.queried = false;
         self.unacknowledged = self.params.control.sender_drive;
         self.finished = eof;
