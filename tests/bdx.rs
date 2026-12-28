@@ -1000,6 +1000,24 @@ fn a_skip_counts_towards_the_agreed_length() {
     receiver.on_block(block, 0, true).unwrap();
 }
 
+/// A proposal may name any start offset, and one near the end of the range must not stop the
+/// Sender from counting what it has sent.
+#[test]
+fn a_huge_start_offset_does_not_lift_the_agreed_length() {
+    let params = Parameters {
+        start_offset: u64::MAX,
+        ..*pair(true, 64, Some(100)).0.parameters()
+    };
+    let (mut sender, mut receiver) = (Sender::new(params), Receiver::new(params));
+    let counter = sender.block(64, false).unwrap();
+    receiver.on_block(counter, 64, false).unwrap();
+    sender.on_ack(receiver.ack().unwrap().1, false).unwrap();
+
+    assert_eq!(sender.room(), 36);
+    assert_eq!(sender.block(64, false), Err(StatusCode::LengthMismatch));
+    assert!(sender.block(36, true).is_ok());
+}
+
 #[test]
 fn a_driving_sender_waits_for_each_acknowledgement() {
     let (mut sender, _) = pair(true, 100, None);
