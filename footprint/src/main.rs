@@ -7,9 +7,8 @@
 //!
 //! So this is a firmware image: `cortex-m-rt`'s entry point, a linker script with an
 //! nRF52840's memory, and a light assembled out of the crate the way a product would assemble
-//! it — endpoint 0's commissioning clusters, endpoint 1's On/Off and Identify, the message
-//! layer, both session establishments, the interaction model, subscriptions and the mDNS
-//! responder. `footprint/run.sh` links it and reads the sections out with `llvm-size`.
+//! it: `node::Root` on endpoint 0, an On/Off Light on endpoint 1, `node::Runtime` with its
+//! default sizes behind them, and the mDNS responder. `footprint/run.sh` links it and reads the sections out with `llvm-size`.
 //!
 //! # What the numbers do and do not include
 //!
@@ -18,6 +17,8 @@
 //! rs-matter publishes ~600–650 KB of flash and ~60 KB of `.bss` on this part *with Thread and
 //! BLE*, so the two numbers are not comparable as they stand and this file says so rather than
 //! quietly inviting the comparison.
+//!
+//! Nor do they include the call stack, which the linker cannot see.
 //!
 //! `.bss` here is what the node's tables cost at the `Config` below — every one of them is a
 //! fixed-capacity array, so the figure moves with `FABRICS`, `SESSIONS` and the rest, and is a
@@ -28,55 +29,40 @@
 //!
 //! # Why it calls things
 //!
-//! A linker drops what nothing reaches. Everything below is therefore *driven* — a datagram is
-//! received, a handshake is started, an interaction is dispatched, a report is built — with
-//! `black_box` around the inputs and the results so that nothing can be folded away. The image
-//! does not do anything useful; it contains the same code a device that did would contain.
+//! A linker drops what nothing reaches. So the node is driven through the calls a product
+//! with its own loop makes — `receive`, `poll`, `transmit`, on the runtime and on the mDNS
+//! responder — with `black_box` around what goes in and comes out, so that nothing can be folded
+//! away. Which code is linked is then
+//! decided by the crate and not by a list kept here. The image does nothing useful; it contains
+//! what a light that did would contain.
 
 #![no_std]
 #![no_main]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use core::cell::RefCell;
 use core::hint::black_box;
 
 use cortex_m_rt::entry;
 use matter_kit::Config;
-use matter_kit::acl::Acl;
-use matter_kit::clusters::access_control::AccessControl;
-use matter_kit::clusters::basic_information::{Attributes, CapabilityMinima, Product};
+use matter_kit::clusters::basic_information::{CapabilityMinima, Product};
 use matter_kit::clusters::descriptor::Descriptor;
-use matter_kit::clusters::general_commissioning::{GeneralCommissioning, RegulatoryLocation};
-use matter_kit::clusters::group_key_management::GroupKeyManagement;
+use matter_kit::clusters::general_diagnostics::Diagnostics;
+use matter_kit::clusters::generated::device_types as dt;
 use matter_kit::clusters::groupcast::{self, Groupcast};
-use matter_kit::clusters::groups::Groups;
-use matter_kit::clusters::identify::{Identify, IdentifyHooks};
-use matter_kit::clusters::on_off::{OnOff, OnOffHooks};
-use matter_kit::clusters::operational_credentials::{DeviceAttestation, OperationalCredentials};
-use matter_kit::clusters::scenes::{SceneTable, Scenes};
-use matter_kit::clusters::{At, Endpoints, access_control, descriptor, general_commissioning};
-use matter_kit::clusters::{basic_information, identify, on_off, operational_credentials};
-use matter_kit::commissioning::failsafe::{BasicCommissioningInfo, FailSafe};
-use matter_kit::commissioning::window::CommissioningWindow;
+use matter_kit::clusters::groups::{self, Groups};
+use matter_kit::clusters::identify::{Identify, IdentifyHooks, IdentifyTypeEnum};
+use matter_kit::clusters::on_off::{self, OnOff, OnOffHooks};
+use matter_kit::clusters::operational_credentials::DeviceAttestation;
+use matter_kit::clusters::scenes::{self, SceneTable, Scenes};
+use matter_kit::clusters::{At, Endpoints, descriptor};
+use matter_kit::crypto::{KeyHandle, SoftKeyStore};
+use matter_kit::discovery::advertiser::{Advertiser, Identity};
 use matter_kit::dm::spec::Optional;
-use matter_kit::dm::{ClusterDescriptor, DataVersions, Endpoint, Node};
-use matter_kit::im::{
-    Dispatcher, InteractionContext, ReadCursor, Request, Server, SubscriptionTable,
-};
-use matter_kit::messaging::Messaging;
-use matter_kit::msg::{SessionId, VendorId};
+use matter_kit::dm::{DeviceType, Endpoint, Node};
+use matter_kit::msg::VendorId;
+use matter_kit::node::{Passcode, Root, Runtime, Subscriptions, Tables};
 use matter_kit::platform::{Instant, Peer, PeerAddr};
-use matter_kit::sc::{PaseResponder, PbkdfParameters, ResponderConfig};
 use static_cell::StaticCell;
-
-/// The four buffers a node needs at once: what arrived, what is being built, the scratch one
-/// attribute value is written in, and the datagram going out.
-struct Buffers {
-    datagram: [u8; 1280],
-    scratch: [u8; 1024],
-    payload: [u8; 1024],
-    out: [u8; 1280],
-}
 
 /// A light's sizes: two ecosystems' worth of fabrics and what §2.11 demands of each.
 struct Light;
@@ -87,11 +73,9 @@ impl Config for Light {
     const FABRICS: usize = 5;
 }
 
-/// The session table, named so that `CapabilityMinima` can be derived from it rather than from
-/// a number typed beside it — §11.1.4.4 asks for "the **actual**" figure.
+/// The session table the runtime keeps, named so that `CapabilityMinima` is derived from it
+/// rather than typed beside it — §11.1.4.4 asks for "the **actual**" figure.
 type Sessions = matter_kit::session::SessionTable<Light, 16>;
-/// §8.5's subscriptions: three per fabric and three paths each, the specification's minimum.
-type Subs = SubscriptionTable<Light>;
 
 const PRODUCT: Product<'static> = Product::new(
     "Example Vendor",
@@ -100,7 +84,19 @@ const PRODUCT: Product<'static> = Product::new(
     0x8000,
     "matter-kit-light-0001",
 )
-.with_capability_minima(CapabilityMinima::from_tables::<Light, Sessions, Subs>());
+.with_capability_minima(CapabilityMinima::from_tables::<
+    Light,
+    Sessions,
+    Subscriptions<Light>,
+>());
+
+const ROOT_NODE: &[DeviceType] = &[dt::ROOT_NODE.entry()];
+const ON_OFF_LIGHT: &[DeviceType] = &[dt::ON_OFF_LIGHT.entry()];
+
+type GroupcastCluster<'a> = Groupcast<'a, Light, 10, 1>;
+type Scene = SceneTable<16, 32, { Light::FABRICS }>;
+type GroupsCluster<'a> = Groups<'a, 16, Identify<'a, Lamp>, Scene>;
+type ScenesCluster<'a> = Scenes<'a, Lamp, GroupsCluster<'a>, 16, 32, { Light::FABRICS }>;
 
 /// Randomness is injected everywhere in this crate, and on a part it comes from the radio's
 /// entropy source. A counter is the wrong answer for a product and the right one here: what is
@@ -169,277 +165,146 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     }
 }
 
+/// A part counts its own time; this one has no clock to ask.
+struct Counters;
+
+impl Diagnostics for Counters {}
+
 #[entry]
 fn main() -> ! {
     let now = Instant::ZERO;
-    let peer = Peer::Udp(PeerAddr::new([
-        0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-    ]));
+    let from = PeerAddr::new([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let rng = Counter(core::cell::Cell::new(1));
 
-    // --- The data model -------------------------------------------------------------------
-    let attributes = Attributes::new(&PRODUCT, false, false);
-    let lamp_descriptor = OnOff::<Lamp>::conforming(on_off::feature::LIGHTING, &Optional::NONE)
-        .expect("the Lighting set");
-    let identify_descriptor =
-        Identify::<Lamp>::conforming(&Identify::<Lamp>::WITH_TRIGGER_EFFECT).expect("Identify");
-
-    // Matter 1.6.1: a light's Groups server makes the node a Groupcast listener, so the root
-    // serves Groupcast and Access Control's auxiliary entries.
-    const GROUPCAST: u32 = groupcast::FEATURE_LISTENER;
-    let groupcast_descriptor = Groupcast::<Light, 10, 1>::conforming(GROUPCAST, &Optional::NONE)
-        .expect("the Groupcast set");
-    let root_clusters = [
-        descriptor::cluster(),
-        access_control::cluster_with_auxiliary(),
-        attributes.cluster(),
-        general_commissioning::cluster(),
-        operational_credentials::cluster(),
-        groupcast_descriptor.descriptor(),
-    ];
-    let groups_descriptor = Groups::<8>::conforming(
-        matter_kit::clusters::groups::feature::GROUP_NAMES,
-        &Optional::NONE,
-    )
-    .expect("the Groups set");
-    let lamp_clusters: [ClusterDescriptor<'_>; 4] = [
-        identify_descriptor.descriptor(),
-        groups_descriptor.descriptor(),
-        lamp_descriptor.descriptor(),
-        descriptor::cluster(),
-    ];
-    let endpoints = [
-        Endpoint::new(0, &root_clusters),
-        Endpoint::new(1, &lamp_clusters),
-    ];
-    let node = Node::new(&endpoints);
-
-    // --- The clusters behind it -----------------------------------------------------------
-    //
-    // Endpoint 0 is what makes the light commissionable at all, and it is where the flash goes:
-    // Operational Credentials drags in Matter TLV certificates, X.509 regeneration, the DAC
-    // chain and the fail-safe behind it.
-    let lamp = Lamp;
-    let location = Default::default();
-    let on_off_server = OnOff::new(&lamp, on_off::feature::LIGHTING, None);
-    let identify_server = Identify::new(&lamp, identify::IdentifyTypeEnum::LightOutput);
-    // DL §4.1 makes Groups and Scenes Management mandatory on an On/Off Light, and §1.3.7.4
-    // makes the Scene Table shared between them — so it is a value both borrow.
-    static SCENE_TABLE: StaticCell<SceneTable<8, 32, { Light::FABRICS }>> = StaticCell::new();
-    static GROUP_KEYS: StaticCell<
-        RefCell<matter_kit::group::GroupKeys<Light>>,
-    > = StaticCell::new();
-    let scene_table = SCENE_TABLE.init(SceneTable::new(true));
-    let groups_server = Groups::<8, _, _>::with(4, true, &identify_server, scene_table);
-    let scenes_server = Scenes::new(scene_table, &groups_server, &lamp, true);
-    let group_keys = GROUP_KEYS.init(RefCell::new(matter_kit::group::GroupKeys::new()));
-    let groupcast_server = Groupcast::<Light, 10, 1>::new(group_keys, GROUPCAST);
-    let group_key_server = GroupKeyManagement::new(group_keys, &groupcast_server).with_groupcast();
     // --- The node's tables, where firmware keeps them ---------------------------------------
     //
     // Every one is a fixed-capacity array sized from `Light`, and together they are what the
-    // stack costs in RAM. The buffers below them are the other half: a datagram, the payload a
-    // reply is built in, and the scratch one attribute value is written to.
-    static STACK: StaticCell<Messaging<Light, 16, 24>> = StaticCell::new();
-    static SUBSCRIPTIONS: StaticCell<
-        Subs,
-    > = StaticCell::new();
-    static BUFFERS: StaticCell<Buffers> = StaticCell::new();
+    // stack costs in RAM: the root endpoint's tables, the scene table, the runtime with its
+    // sessions, exchanges, subscriptions and buffers, one datagram in and one mDNS answer out.
+    static TABLES: StaticCell<Tables<SoftKeyStore<8>, Counter, Light>> = StaticCell::new();
+    static SCENES: StaticCell<Scene> = StaticCell::new();
+    static RUNTIME: StaticCell<Runtime<Light>> = StaticCell::new();
+    static DATAGRAM: StaticCell<[u8; 1280]> = StaticCell::new();
+    static ANSWER: StaticCell<[u8; 1280]> = StaticCell::new();
+    static ADVERTISER: StaticCell<Advertiser<{ Light::FABRICS }, { Light::FABRICS + 1 }>> =
+        StaticCell::new();
 
-    let stack = STACK.init(Messaging::new(1, 100, 7));
-    let subscriptions = SUBSCRIPTIONS.init(SubscriptionTable::new());
-    // The Access Control cluster is a *view* onto the node's list, so the list is the node's
-    // and the cluster borrows it. `RefCell` rather than the table directly, for the same
-    // reason a device does it: the cluster edits it while the server reads it.
-    static ACL_CELL: StaticCell<
-        RefCell<
-            Acl<Light>,
-        >,
-    > = StaticCell::new();
-    let acl_cell = ACL_CELL.init(RefCell::new(Acl::new()));
-    let access_control = AccessControl::new(acl_cell).with_auxiliary(&groupcast_server);
-    let buffers = BUFFERS.init(Buffers {
-        datagram: [0; 1280],
-        scratch: [0; 1024],
-        payload: [0; 1024],
-        out: [0; 1280],
-    });
-    // What `AddNOC` and `ArmFailSafe` need behind them.
-    static FAIL_SAFE: StaticCell<RefCell<FailSafe>> = StaticCell::new();
-    static WINDOW: StaticCell<RefCell<CommissioningWindow>> = StaticCell::new();
-    static FABRIC_CELL: StaticCell<
-        RefCell<matter_kit::fabric::FabricTable<Light, { Light::FABRICS }>>,
-    > = StaticCell::new();
-    static KEY_CELL: StaticCell<RefCell<matter_kit::crypto::SoftKeyStore<8>>> = StaticCell::new();
-    static RNG_CELL: StaticCell<RefCell<Counter>> = StaticCell::new();
+    let tables = TABLES
+        .init(Tables::new(SoftKeyStore::new(), Counter(core::cell::Cell::new(2))).expect("rng"));
+    let scene_table = SCENES.init(Scene::new(true));
+    let runtime = RUNTIME.init(Runtime::new(&rng).expect("rng"));
+    let datagram = DATAGRAM.init([0; 1280]);
+    let answer = ANSWER.init([0; 1280]);
 
-    let fail_safe = FAIL_SAFE.init(RefCell::new(FailSafe::new(
-        BasicCommissioningInfo::default(),
-    )));
-    let window = WINDOW.init(RefCell::new(CommissioningWindow::new()));
-    let fabric_cell = FABRIC_CELL.init(RefCell::new(matter_kit::fabric::FabricTable::new()));
-    let key_cell = KEY_CELL.init(RefCell::new(matter_kit::crypto::SoftKeyStore::new()));
-    let rng_cell = RNG_CELL.init(RefCell::new(Counter(core::cell::Cell::new(1))));
+    // --- The light --------------------------------------------------------------------------
+    let lamp = Lamp;
+    let passcode = Passcode::new(black_box(20_202_021), 10_000, &rng).expect("verifier");
+    let groupcast_cluster = GroupcastCluster::new(&tables.group_keys, groupcast::FEATURE_LISTENER);
+    let lamp_cluster = OnOff::new(&lamp, on_off::feature::LIGHTING, None);
+    let identify_cluster = Identify::new(&lamp, IdentifyTypeEnum::LightOutput);
+    let groups_cluster: GroupsCluster<'_> =
+        Groups::with(4, true, &identify_cluster, scene_table).with_keys(&tables.group_keys);
+    let scenes_cluster = Scenes::new(scene_table, &groups_cluster, &lamp, true);
+    let memberships = groups_cluster.on_endpoint(1);
 
-    let general_commissioning = GeneralCommissioning::new(
-        &location,
-        RegulatoryLocation::IndoorOutdoor,
-        fail_safe,
-        window,
-    );
-    let opcreds = OperationalCredentials::new(
-        fabric_cell,
-        key_cell,
-        rng_cell,
-        fail_safe,
+    let root = Root::new(
+        tables,
+        &PRODUCT,
         DeviceAttestation {
             dac: &[],
             pai: &[],
             certification_declaration: &[],
-            dac_key: matter_kit::crypto::KeyHandle(0),
+            dac_key: KeyHandle(0),
             firmware_information: None,
         },
-    );
+        &passcode,
+        &Counters,
+    )
+    .and_then(|root| {
+        root.with_groups(&memberships)
+            .with_groupcast(&groupcast_cluster)
+    })
+    .expect("root endpoint");
 
-    // Endpoint 0 is where the flash goes: Operational Credentials drags in Matter TLV
-    // certificates, X.509 regeneration, the DAC chain and the fail-safe behind them.
+    let groupcast_set = GroupcastCluster::conforming(groupcast::FEATURE_LISTENER, &Optional::NONE)
+        .expect("Groupcast");
+    let identify_set =
+        Identify::<Lamp>::conforming(&Identify::<Lamp>::WITH_TRIGGER_EFFECT).expect("Identify");
+    let groups_set =
+        GroupsCluster::conforming(groups::feature::GROUP_NAMES, &Optional::NONE).expect("Groups");
+    let lamp_set =
+        OnOff::<Lamp>::conforming(on_off::feature::LIGHTING, &Optional::NONE).expect("On/Off");
+    let scenes_set = ScenesCluster::conforming(
+        scenes::feature::SCENE_NAMES,
+        &ScenesCluster::WITH_COPY_SCENE,
+    )
+    .expect("Scenes");
+    let root_clusters = root
+        .clusters(&[groupcast_set.descriptor()])
+        .expect("root clusters");
+    let lamp_clusters = [
+        identify_set.descriptor(),
+        groups_set.descriptor(),
+        lamp_set.descriptor(),
+        descriptor::cluster(),
+        scenes_set.descriptor(),
+    ];
+    let endpoints = [
+        Endpoint::new(0, &root_clusters).with_device_types(ROOT_NODE),
+        Endpoint::new(1, &lamp_clusters).with_device_types(ON_OFF_LIGHT),
+    ];
+    let node = Node::new(&endpoints);
     let handler = Endpoints((
-        At::new(
-            0,
-            (
-                Descriptor::new(node, 0).with_parts(&[1]),
-                &access_control,
-                basic_information::BasicInformation::new(&PRODUCT, &location),
-                &general_commissioning,
-                &opcreds,
-                &group_key_server,
-                &groupcast_server,
-            ),
-        ),
+        At::new(0, root.serving(node, &groupcast_cluster)),
         At::new(
             1,
             (
                 Descriptor::new(node, 1),
-                &identify_server,
-                &groups_server,
-                &on_off_server,
-                &scenes_server,
+                &identify_cluster,
+                &groups_cluster,
+                &lamp_cluster,
+                &scenes_cluster,
             ),
         ),
     ));
-
-    let versions = DataVersions::<8>::new(1);
-    let mut dispatcher: Dispatcher<4> = Dispatcher::new(1);
-    let mut cursor = ReadCursor::START;
-
-    let Buffers {
-        datagram,
-        scratch,
-        payload,
-        out,
-    } = buffers;
-
-    // §4.7.2: a datagram finds its session, its exchange and its protocol.
-    let received = stack.receive(black_box(datagram), peer, now);
-    black_box(&received);
-    drop(received);
-
-    // §4.14.1: PASE, which is how the light is commissioned.
-    let parameters = PbkdfParameters::new(10_000, black_box(&[0x5Au8; 16])).expect("parameters");
-    let verifier = matter_kit::crypto::Spake2pVerifierData::from_passcode(
-        black_box(20_202_021),
-        &parameters.salt,
-        parameters.iterations,
-    )
-    .expect("verifier");
-    let mut pase = PaseResponder::new(
-        ResponderConfig {
-            verifier,
-            parameters,
-            session_params: None,
-        },
-        SessionId(1),
-    );
-    black_box(pase.on_pbkdf_param_request(
-        black_box(&datagram[..8]),
-        black_box(&[0x11; 32]),
-        &mut *out,
-    ))
-    .ok();
-
-    // §4.14.2: CASE, which is every session after that, with the fabric table behind it.
-    if let Ok(sigma1) = matter_kit::sc::Sigma1::decode(black_box(&datagram[..16])) {
-        black_box(matter_kit::sc::case::accept_sigma1(
-            &sigma1,
-            &fabric_cell.borrow(),
-            &mut *key_cell.borrow_mut(),
-            SessionId(2),
-            None,
-            &matter_kit::sc::case::Sigma2Randomness {
-                ephemeral: &[0x22; 32],
-                responder: &[0x33; 32],
-                resumption: &[0x44; 16],
-            },
-            &mut out[..],
-        ))
-        .ok();
-    }
-
-    // §8.4, §8.7, §8.8: the interaction model, through the one entry point that applies
-    // §8.7.2.3's and §8.8.2.3's rules first.
-    let access = matter_kit::im::AllowAll;
-    let server = Server::new(node, &access, &handler, 8).with_data_versions(&versions);
-    let request = Request {
-        opcode: matter_kit::im::opcode::READ_REQUEST,
-        payload: black_box(&datagram[..4]),
-        session: Some(SessionId(1)),
-        exchange: matter_kit::msg::ExchangeId(1),
-        groupcast: false,
-    };
-    let ctx = InteractionContext::new().at(now);
-    black_box(dispatcher.dispatch(
-        &server,
-        request,
-        &ctx,
-        &mut cursor,
-        &mut scratch[..],
-        &mut payload[..],
-    ))
-    .ok();
-
-    // §8.5: subscriptions, and the reporting engine that decides when one is due and builds
-    // what it owes — which is where a subscribed light spends its time.
-    black_box(subscriptions.due(now).count());
-    if let Some(subscription) = subscriptions.iter_mut().next() {
-        black_box(server.report_chunk(
-            subscription,
-            matter_kit::im::ReportReason::Data,
-            &ctx,
-            &mut scratch[..],
-            &mut payload[..],
-        ))
-        .ok();
-    }
-    black_box(acl_cell.borrow().entries().count());
-    black_box(&access_control);
-    black_box(stack.poll(now, 0));
-    black_box(stack.wake_at());
+    let device = root.device(node, &handler).expect("a well-formed node");
 
     // §4.3: the mDNS responder, which is how a commissioner finds the light at all.
-    let txt = matter_kit::discovery::txt::TxtWriter::new();
-    let advertisement = matter_kit::discovery::responder::Advertisement::new(
-        "0011223344556677",
-        matter_kit::discovery::COMMISSIONABLE_SERVICE,
-        "0011223344556677",
-        matter_kit::PORT,
-        txt.finish(),
+    let advertiser = ADVERTISER.init(
+        Advertiser::new(
+            Identity {
+                discriminator: 3840,
+                vendor_id: VendorId(0xFFF1),
+                product_id: 0x8000,
+                port: matter_kit::PORT,
+            },
+            &rng,
+        )
+        .expect("rng"),
     );
-    let advertisements = [advertisement];
-    let responder = matter_kit::discovery::responder::Responder {
-        advertisements: &advertisements,
-    };
-    black_box(responder.respond(black_box(&datagram[..12]), &mut out[..])).ok();
 
     loop {
-        core::hint::spin_loop();
+        // What arrives from the radio, for the node and for the responder.
+        let bytes = black_box(&mut datagram[..]);
+        runtime.receive(&device, bytes, Peer::Udp(black_box(from)), now);
+        runtime.poll(&device, now);
+        while let Some(sent) = runtime.transmit() {
+            black_box(sent);
+        }
+        black_box(runtime.next_deadline(&device));
+        while let Some(notice) = runtime.notice() {
+            black_box(notice);
+        }
+        {
+            let fabrics = tables.fabrics.borrow();
+            let window = fabrics.is_empty().then(|| advertiser.factory_window());
+            let operational = fabrics
+                .iter()
+                .map(|f| (f.instance_name(), f.compressed.subtype()));
+            advertiser.refresh(operational, window, &rng).expect("rng");
+        }
+        black_box(advertiser.receive(black_box(&datagram[..]), &from, now, answer));
+        black_box(advertiser.poll(now, answer));
+        black_box(advertiser.next_deadline());
     }
 }

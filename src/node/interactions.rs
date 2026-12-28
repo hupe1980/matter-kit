@@ -19,20 +19,6 @@ use crate::im::ReadCursor;
 use crate::msg::SessionId;
 use crate::platform::Instant;
 
-/// A subscription whose priming report is going out (§8.5.2).
-///
-/// §8.5.2 makes the grant the *fourth* message of the exchange, not the first: the report goes
-/// out, the subscriber acknowledges it, and only then is the id it will see confirmed. So the id
-/// has to survive between two dispatches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PendingSubscribe {
-    pub(crate) id: u32,
-    pub(crate) max_interval_s: u16,
-    /// Whether the priming report chunked, in which case the acknowledgement asks for the rest
-    /// (§10.2.3) and the response is still owed.
-    pub(crate) more_chunks: bool,
-}
-
 /// One exchange's series state.
 #[derive(Debug)]
 pub(crate) struct Interaction {
@@ -42,8 +28,9 @@ pub(crate) struct Interaction {
     /// bytes. A commissioner's first read is a wildcard over several clusters and never fits in
     /// one datagram, so this is the ordinary path and not an edge case.
     pub(crate) pending_read: Vec<u8, MAX_UDP_PAYLOAD>,
-    /// A subscription whose priming report is still going out.
-    pub(crate) pending_subscribe: Option<PendingSubscribe>,
+    /// Set while `pending_read` is not a read but a command without an answer yet: when to serve
+    /// it again.
+    pub(crate) retry_at: Option<Instant>,
 }
 
 impl Interaction {
@@ -51,13 +38,13 @@ impl Interaction {
         Self {
             read_cursor: ReadCursor::START,
             pending_read: Vec::new(),
-            pending_subscribe: None,
+            retry_at: None,
         }
     }
 
     /// Whether nothing is part-way through, so the exchange may be closed.
     pub(crate) fn idle(&self) -> bool {
-        self.pending_read.is_empty() && self.pending_subscribe.is_none()
+        self.pending_read.is_empty()
     }
 }
 
@@ -95,13 +82,23 @@ impl<const I: usize> Interactions<I> {
         });
         if !self.entries.iter().any(|(k, _, _)| *k == key) {
             if self.entries.is_full() {
-                self.entries.remove(0);
+                // One with nothing part-way through, if there is one.
+                let idle = self.entries.iter().position(|(_, _, i)| i.idle());
+                self.entries.remove(idle.unwrap_or(0));
             }
             self.entries.push((key, now, Interaction::new())).ok()?;
         }
         let entry = self.entries.iter_mut().find(|(k, _, _)| *k == key)?;
         entry.1 = now;
         Some(&mut entry.2)
+    }
+
+    /// The command to serve again first, and when.
+    pub(crate) fn next_retry(&self) -> Option<(Instant, ExchangeKey)> {
+        self.entries
+            .iter()
+            .filter_map(|(key, _, i)| i.retry_at.map(|at| (at, *key)))
+            .min_by_key(|(at, _)| *at)
     }
 
     /// This exchange's state, if it has any.
@@ -115,18 +112,6 @@ impl<const I: usize> Interactions<I> {
     /// Whether this exchange has nothing part-way through. True for one never seen.
     pub(crate) fn idle(&self, key: ExchangeKey) -> bool {
         self.find(key).is_none_or(Interaction::idle)
-    }
-
-    /// Whether this subscription's priming report is still going out, on any exchange.
-    ///
-    /// Asked per subscription rather than "is anything priming", which would stop the whole node
-    /// reporting whenever one controller subscribes.
-    pub(crate) fn priming(&self, subscription: u32) -> bool {
-        self.entries.iter().any(|(_, _, state)| {
-            state
-                .pending_subscribe
-                .is_some_and(|p| p.id == subscription)
-        })
     }
 
     /// Drops an exchange's state, which closing it makes unreachable.
@@ -156,6 +141,7 @@ mod tests {
     fn key(id: u16) -> ExchangeKey {
         ExchangeKey {
             session: SessionId(1),
+            context: 0,
             id: ExchangeId(id),
             role: Role::Responder,
         }
@@ -209,19 +195,5 @@ mod tests {
         table.get(key(8), later);
         assert!(table.find(key(7)).is_none());
         assert!(table.get(key(7), later).unwrap().idle());
-    }
-
-    #[test]
-    fn priming_is_asked_per_subscription() {
-        let mut table = Interactions::<4>::new();
-        table.get(key(1), Instant::ZERO).unwrap().pending_subscribe = Some(PendingSubscribe {
-            id: 9,
-            max_interval_s: 60,
-            more_chunks: true,
-        });
-        assert!(table.priming(9));
-        assert!(!table.priming(10));
-        table.forget_session(SessionId(1));
-        assert!(!table.priming(9));
     }
 }

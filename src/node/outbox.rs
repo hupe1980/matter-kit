@@ -120,6 +120,7 @@ mod tests {
     fn key(id: u16) -> ExchangeKey {
         ExchangeKey {
             session: SessionId(1),
+            context: 0,
             id: ExchangeId(id),
             role: Role::Responder,
         }

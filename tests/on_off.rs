@@ -623,3 +623,39 @@ fn a_light_with_no_timer_needs_no_clock() {
     );
     assert_eq!(device.cluster.wake_at(), Some(at(2).saturating_add(TICK)));
 }
+
+#[test]
+fn a_client_can_write_start_up_on_off() {
+    use matter_kit::im::{ClusterHandler, WriteOp};
+    let lamp = Lamp::default();
+    let device = device(&lamp, on_off::feature::LIGHTING, Some(StartUpOnOffEnum::On));
+    let resolved = device
+        .node
+        .resolve(1, on_off::ID, on_off::START_UP_ON_OFF)
+        .unwrap();
+    let write = |value: Option<u64>| {
+        let mut buf = [0u8; 16];
+        let mut w = TlvWriter::new_in(&mut buf, ContainerKind::Structure);
+        match value {
+            Some(value) => w.unsigned(Tag::Context(2), value).unwrap(),
+            None => w.null(Tag::Context(2)).unwrap(),
+        }
+        let data = w.finish().unwrap();
+        device.cluster.write(
+            &resolved,
+            data,
+            WriteOp::Replace,
+            &InteractionContext::new(),
+        )
+    };
+    assert_eq!(write(Some(0)), Ok(()));
+    assert_eq!(
+        device.cluster.start_up_on_off(),
+        Some(StartUpOnOffEnum::Off)
+    );
+    assert_eq!(write(None), Ok(()));
+    assert_eq!(device.cluster.start_up_on_off(), None);
+    // The enumeration ends at Toggle.
+    assert_eq!(write(Some(3)), Err(Status::ConstraintError));
+    assert_eq!(device.cluster.start_up_on_off(), None);
+}

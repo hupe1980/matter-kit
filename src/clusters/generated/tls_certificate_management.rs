@@ -139,7 +139,9 @@ impl<'a> FromTlv<'a> for TLSCertStruct<'a> {
         Ok(Self {
             caid: caid.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             certificate,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
@@ -210,7 +212,9 @@ impl<'a> FromTlv<'a> for TLSClientCertificateDetailStruct<'a> {
             ccdid: ccdid.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             client_certificate,
             intermediate_certificates,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }

@@ -200,6 +200,72 @@ impl<'a> FromTlv<'a> for ModifyEnabledAlarmsFields {
     }
 }
 
+/// The data of `Notify` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NotifyEvent {
+    /// `Active`, field 0.
+    pub active: AlarmBitmap,
+    /// `Inactive`, field 1.
+    pub inactive: AlarmBitmap,
+    /// `State`, field 2.
+    pub state: AlarmBitmap,
+    /// `Mask`, field 3.
+    pub mask: AlarmBitmap,
+}
+
+impl ToTlv for NotifyEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.active.to_tlv(w, Tag::Context(0))?;
+        self.inactive.to_tlv(w, Tag::Context(1))?;
+        self.state.to_tlv(w, Tag::Context(2))?;
+        self.mask.to_tlv(w, Tag::Context(3))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for NotifyEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut active = None;
+        let mut inactive = None;
+        let mut state = None;
+        let mut mask = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => active = Some(<AlarmBitmap>::from_tlv(reader, &field)?),
+                Some(1) => inactive = Some(<AlarmBitmap>::from_tlv(reader, &field)?),
+                Some(2) => state = Some(<AlarmBitmap>::from_tlv(reader, &field)?),
+                Some(3) => mask = Some(<AlarmBitmap>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            active: active.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            inactive: inactive.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            state: state.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            mask: mask.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for NotifyEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

@@ -631,9 +631,9 @@ pub struct EnableChargingFields {
     /// `ChargingEnabledUntil`, field 0.
     pub charging_enabled_until: Nullable<u32>,
     /// `MinimumChargeCurrent`, field 1.
-    pub minimum_charge_current: i32,
+    pub minimum_charge_current: i64,
     /// `MaximumChargeCurrent`, field 2.
-    pub maximum_charge_current: i32,
+    pub maximum_charge_current: i64,
 }
 
 impl ToTlv for EnableChargingFields {
@@ -665,8 +665,8 @@ impl<'a> FromTlv<'a> for EnableChargingFields {
                 Some(0) => {
                     charging_enabled_until = Some(<Nullable<u32>>::from_tlv(reader, &field)?)
                 }
-                Some(1) => minimum_charge_current = Some(<i32>::from_tlv(reader, &field)?),
-                Some(2) => maximum_charge_current = Some(<i32>::from_tlv(reader, &field)?),
+                Some(1) => minimum_charge_current = Some(<i64>::from_tlv(reader, &field)?),
+                Some(2) => maximum_charge_current = Some(<i64>::from_tlv(reader, &field)?),
                 // A field this revision does not define. §7.19.2: a receiver
                 // ignores what it does not know rather than refusing the whole
                 // structure, which is what lets a newer peer talk to an older one.
@@ -690,7 +690,7 @@ pub struct EnableDischargingFields {
     /// `DischargingEnabledUntil`, field 0.
     pub discharging_enabled_until: Nullable<u32>,
     /// `MaximumDischargeCurrent`, field 1.
-    pub maximum_discharge_current: i32,
+    pub maximum_discharge_current: i64,
 }
 
 impl ToTlv for EnableDischargingFields {
@@ -720,7 +720,7 @@ impl<'a> FromTlv<'a> for EnableDischargingFields {
                 Some(0) => {
                     discharging_enabled_until = Some(<Nullable<u32>>::from_tlv(reader, &field)?)
                 }
-                Some(1) => maximum_discharge_current = Some(<i32>::from_tlv(reader, &field)?),
+                Some(1) => maximum_discharge_current = Some(<i64>::from_tlv(reader, &field)?),
                 // A field this revision does not define. §7.19.2: a receiver
                 // ignores what it does not know rather than refusing the whole
                 // structure, which is what lets a newer peer talk to an older one.
@@ -781,6 +781,396 @@ impl<'a> FromTlv<'a> for SetTargetsFields<'a> {
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
         })
     }
+}
+
+/// The data of `EVConnected` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EVConnectedEvent {
+    /// `SessionID`, field 0.
+    pub session_id: u32,
+}
+
+impl ToTlv for EVConnectedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.session_id.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for EVConnectedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut session_id = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => session_id = Some(<u32>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            session_id: session_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for EVConnectedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `EVNotDetected` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EVNotDetectedEvent {
+    /// `SessionID`, field 0.
+    pub session_id: u32,
+    /// `State`, field 1.
+    pub state: StateEnum,
+    /// `SessionDuration`, field 2.
+    pub session_duration: u32,
+    /// `SessionEnergyCharged`, field 3.
+    pub session_energy_charged: i64,
+    /// `SessionEnergyDischarged`, field 4.
+    pub session_energy_discharged: Option<i64>,
+}
+
+impl ToTlv for EVNotDetectedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.session_id.to_tlv(w, Tag::Context(0))?;
+        self.state.to_tlv(w, Tag::Context(1))?;
+        self.session_duration.to_tlv(w, Tag::Context(2))?;
+        self.session_energy_charged.to_tlv(w, Tag::Context(3))?;
+        if let Some(value) = &self.session_energy_discharged {
+            value.to_tlv(w, Tag::Context(4))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for EVNotDetectedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut session_id = None;
+        let mut state = None;
+        let mut session_duration = None;
+        let mut session_energy_charged = None;
+        let mut session_energy_discharged = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => session_id = Some(<u32>::from_tlv(reader, &field)?),
+                Some(1) => state = Some(<StateEnum>::from_tlv(reader, &field)?),
+                Some(2) => session_duration = Some(<u32>::from_tlv(reader, &field)?),
+                Some(3) => session_energy_charged = Some(<i64>::from_tlv(reader, &field)?),
+                Some(4) => session_energy_discharged = Some(<i64>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            session_id: session_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            state: state.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            session_duration: session_duration
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            session_energy_charged: session_energy_charged
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            session_energy_discharged,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for EVNotDetectedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `EnergyTransferStarted` (event `0x02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnergyTransferStartedEvent {
+    /// `SessionID`, field 0.
+    pub session_id: u32,
+    /// `State`, field 1.
+    pub state: StateEnum,
+    /// `MaximumCurrent`, field 2.
+    pub maximum_current: i64,
+    /// `MaximumDischargeCurrent`, field 3.
+    pub maximum_discharge_current: Option<i64>,
+}
+
+impl ToTlv for EnergyTransferStartedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.session_id.to_tlv(w, Tag::Context(0))?;
+        self.state.to_tlv(w, Tag::Context(1))?;
+        self.maximum_current.to_tlv(w, Tag::Context(2))?;
+        if let Some(value) = &self.maximum_discharge_current {
+            value.to_tlv(w, Tag::Context(3))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for EnergyTransferStartedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut session_id = None;
+        let mut state = None;
+        let mut maximum_current = None;
+        let mut maximum_discharge_current = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => session_id = Some(<u32>::from_tlv(reader, &field)?),
+                Some(1) => state = Some(<StateEnum>::from_tlv(reader, &field)?),
+                Some(2) => maximum_current = Some(<i64>::from_tlv(reader, &field)?),
+                Some(3) => maximum_discharge_current = Some(<i64>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            session_id: session_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            state: state.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            maximum_current: maximum_current
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            maximum_discharge_current,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for EnergyTransferStartedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x02;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `EnergyTransferStopped` (event `0x03`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnergyTransferStoppedEvent {
+    /// `SessionID`, field 0.
+    pub session_id: u32,
+    /// `State`, field 1.
+    pub state: StateEnum,
+    /// `Reason`, field 2.
+    pub reason: EnergyTransferStoppedReasonEnum,
+    /// `EnergyTransferred`, field 4.
+    pub energy_transferred: i64,
+    /// `EnergyDischarged`, field 5.
+    pub energy_discharged: Option<i64>,
+}
+
+impl ToTlv for EnergyTransferStoppedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.session_id.to_tlv(w, Tag::Context(0))?;
+        self.state.to_tlv(w, Tag::Context(1))?;
+        self.reason.to_tlv(w, Tag::Context(2))?;
+        self.energy_transferred.to_tlv(w, Tag::Context(4))?;
+        if let Some(value) = &self.energy_discharged {
+            value.to_tlv(w, Tag::Context(5))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for EnergyTransferStoppedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut session_id = None;
+        let mut state = None;
+        let mut reason = None;
+        let mut energy_transferred = None;
+        let mut energy_discharged = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => session_id = Some(<u32>::from_tlv(reader, &field)?),
+                Some(1) => state = Some(<StateEnum>::from_tlv(reader, &field)?),
+                Some(2) => {
+                    reason = Some(<EnergyTransferStoppedReasonEnum>::from_tlv(reader, &field)?)
+                }
+                Some(4) => energy_transferred = Some(<i64>::from_tlv(reader, &field)?),
+                Some(5) => energy_discharged = Some(<i64>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            session_id: session_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            state: state.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            reason: reason.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            energy_transferred: energy_transferred
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            energy_discharged,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for EnergyTransferStoppedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x03;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `Fault` (event `0x04`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaultEvent {
+    /// `SessionID`, field 0.
+    pub session_id: Nullable<u32>,
+    /// `State`, field 1.
+    pub state: StateEnum,
+    /// `FaultStatePreviousState`, field 2.
+    pub fault_state_previous_state: FaultStateEnum,
+    /// `FaultStateCurrentState`, field 4.
+    pub fault_state_current_state: FaultStateEnum,
+}
+
+impl ToTlv for FaultEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.session_id.to_tlv(w, Tag::Context(0))?;
+        self.state.to_tlv(w, Tag::Context(1))?;
+        self.fault_state_previous_state.to_tlv(w, Tag::Context(2))?;
+        self.fault_state_current_state.to_tlv(w, Tag::Context(4))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for FaultEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut session_id = None;
+        let mut state = None;
+        let mut fault_state_previous_state = None;
+        let mut fault_state_current_state = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => session_id = Some(<Nullable<u32>>::from_tlv(reader, &field)?),
+                Some(1) => state = Some(<StateEnum>::from_tlv(reader, &field)?),
+                Some(2) => {
+                    fault_state_previous_state = Some(<FaultStateEnum>::from_tlv(reader, &field)?)
+                }
+                Some(4) => {
+                    fault_state_current_state = Some(<FaultStateEnum>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            session_id: session_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            state: state.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            fault_state_previous_state: fault_state_previous_state
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            fault_state_current_state: fault_state_current_state
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for FaultEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x04;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `RFID` (event `0x05`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RFIDEvent<'a> {
+    /// `UID`, field 0.
+    pub uid: &'a [u8],
+}
+
+impl<'a> ToTlv for RFIDEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.uid.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for RFIDEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut uid = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => uid = Some(<&'a [u8]>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            uid: uid.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for RFIDEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x05;
+    const PRIORITY: EventPriority = EventPriority::Info;
 }
 
 /// Every attribute the specification defines, with its conformance.

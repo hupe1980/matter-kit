@@ -1,0 +1,8 @@
+{
+  "name": "matter-kit-interop-js",
+  "description": "Runs matter-kit's energy devices against Home Assistant's matter.js server",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13.0" },
+  "dependencies": { "matter-server": "1.6.2" }
+}

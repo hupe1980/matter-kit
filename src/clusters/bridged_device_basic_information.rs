@@ -120,13 +120,13 @@ pub struct BridgedDeviceBasicInformation<'a> {
     reachable: Cell<bool>,
     node_label: RefCell<heapless::String<NODE_LABEL_MAX>>,
     pending: Cell<Option<PendingActive>>,
-    /// Event records the device turns into §7.14 events, drained by [`Self::take_events`].
+    /// Events the next turn raises.
     events: RefCell<heapless::Vec<Event, 8>>,
 }
 
-/// An event this cluster produced, for the device to record in its own store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
+/// An event waiting for the next turn.
+#[derive(Debug, Clone, Copy)]
+enum Event {
     /// §9.13.7.1 `ReachableChanged`, carrying the new `ReachableNewValue`.
     ReachableChanged(bool),
     /// §9.13.7.2 `ActiveChanged`, carrying `PromisedActiveDuration` in milliseconds.
@@ -273,15 +273,6 @@ impl<'a> BridgedDeviceBasicInformation<'a> {
         }
     }
 
-    /// Takes the event records the cluster has produced.
-    ///
-    /// Draining rather than reading means a record is reported once, and a device that never
-    /// drains cannot accumulate them forever — the buffer is fixed and its oldest records go,
-    /// the same way §7.14.2's event ring drops its oldest.
-    pub fn take_events(&self) -> heapless::Vec<Event, 8> {
-        core::mem::take(&mut self.events.borrow_mut())
-    }
-
     fn push(&self, event: Event) {
         let mut events = self.events.borrow_mut();
         if events.is_full() {
@@ -319,6 +310,32 @@ impl<'a> BridgedDeviceBasicInformation<'a> {
 }
 
 impl ClusterHandler for BridgedDeviceBasicInformation<'_> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        self.poll(turn.now());
+        for event in core::mem::take(&mut *self.events.borrow_mut()) {
+            match event {
+                Event::ReachableChanged(reachable_new_value) => {
+                    turn.changed(ID);
+                    turn.raise(&spec_bridged::ReachableChangedEvent {
+                        reachable_new_value,
+                    });
+                }
+                Event::ActiveChanged(promised_active_duration) => {
+                    turn.raise(&spec_bridged::ActiveChangedEvent {
+                        promised_active_duration,
+                    });
+                }
+            }
+        }
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        if !self.events.borrow().is_empty() {
+            return Some(Instant::ZERO);
+        }
+        self.pending.get().map(|p| p.expires)
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,

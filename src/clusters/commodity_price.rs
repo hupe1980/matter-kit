@@ -27,14 +27,12 @@
 use core::cell::Cell;
 
 use crate::clusters::generated::commodity_price as spec_price;
-use crate::dm::events::{NewEvent, Timestamp};
 use crate::dm::meta::EventPriority;
 use crate::dm::spec::{Conforming, Optional};
 use crate::dm::{Resolved, ResolvedCommand};
-use crate::im::{
-    ClusterHandler, ClusterId, CommandId, EndpointId, InteractionContext, Status, StatusIb,
-};
-use crate::tlv::{ContainerKind, Tag, TlvWriter, ToTlv};
+use crate::im::{ClusterHandler, ClusterId, CommandId, InteractionContext, Status, StatusIb};
+use crate::platform::Instant;
+use crate::tlv::{Tag, TlvWriter, ToTlv};
 
 use super::Cluster;
 use super::schedule::{self, Period, ScheduleRule};
@@ -190,6 +188,9 @@ pub struct CommodityPrice<'a> {
     reported: Cell<Option<Option<PricePeriod<'a>>>>,
     dirty: Cell<bool>,
     event_pending: Cell<bool>,
+    /// Whether a tick changed something no turn has reported.
+    unreported: Cell<bool>,
+    follow: schedule::Follow,
 }
 
 impl<'a> CommodityPrice<'a> {
@@ -204,6 +205,8 @@ impl<'a> CommodityPrice<'a> {
             reported: Cell::new(None),
             dirty: Cell::new(false),
             event_pending: Cell::new(false),
+            unreported: Cell::new(false),
+            follow: schedule::Follow::new(),
         }
     }
 
@@ -253,8 +256,10 @@ impl<'a> CommodityPrice<'a> {
             .flat_map(move |now| schedule::upcoming(periods, now))
     }
 
-    /// Moves the clock to `now` (`epoch-s`, UTC). Returns whether an attribute changed, so the
-    /// device can bump the data version and dirty subscriptions.
+    /// Moves the clock to `now` (`epoch-s`, UTC). Returns whether an attribute changed.
+    ///
+    /// A node that knows the time does this by itself
+    /// ([`Runtime::set_utc`](crate::node::Runtime::set_utc)).
     pub fn tick(&self, now: u32) -> bool {
         self.now.set(Some(now));
         let current = self.current();
@@ -267,45 +272,17 @@ impl<'a> CommodityPrice<'a> {
         }
         // A first tick or a new schedule changes the forecast even when the current period
         // stays the same.
-        changed || self.dirty.replace(false)
+        let changed = self.dirty.replace(false) || changed;
+        if changed {
+            self.unreported.set(true);
+        }
+        changed
     }
 
     /// The next instant `tick` would change something, `epoch-s`.
     #[must_use]
     pub fn wake_at(&self) -> Option<u32> {
         schedule::next_boundary(self.periods.get(), self.now.get()?)
-    }
-
-    /// The `PriceChange` event owed since the last call, encoded into `buf`. One that does not
-    /// fit stays owed.
-    pub fn take_event<'b>(
-        &self,
-        endpoint: EndpointId,
-        timestamp: Timestamp,
-        buf: &'b mut [u8],
-    ) -> Option<NewEvent<'b>> {
-        if !self.event_pending.get() {
-            return None;
-        }
-        let mut w = TlvWriter::new_in(buf, ContainerKind::Structure);
-        let current = self.current();
-        let encoded = (|| {
-            w.start_structure(Tag::Context(7))?;
-            write_nullable_price(&mut w, Tag::Context(0), current.as_ref())?;
-            w.end_container()?;
-            w.finish()
-        })();
-        let data = encoded.ok()?;
-        self.event_pending.set(false);
-        Some(NewEvent {
-            endpoint,
-            cluster: ID,
-            event: PRICE_CHANGE,
-            priority: EventPriority::Info,
-            timestamp,
-            fabric_index: None,
-            data,
-        })
     }
 
     fn details(fields: Option<&[u8]>) -> Result<CommodityPriceDetailBitmap, StatusIb> {
@@ -327,6 +304,31 @@ fn write_nullable_price(
 }
 
 impl ClusterHandler for CommodityPrice<'_> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        self.follow.turn(turn, |utc| {
+            self.tick(utc);
+            self.wake_at()
+        });
+        if self.unreported.replace(false) {
+            turn.changed(ID);
+        }
+        if self.event_pending.replace(false) {
+            let current = self.current();
+            turn.raise_with(ID, PRICE_CHANGE, EventPriority::Info, None, |w| {
+                w.start_structure(Tag::Context(7))?;
+                write_nullable_price(w, Tag::Context(0), current.as_ref())?;
+                w.end_container()
+            });
+        }
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        if self.unreported.get() || self.event_pending.get() {
+            return Some(Instant::ZERO);
+        }
+        self.follow.next(self.dirty.get())
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,

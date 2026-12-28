@@ -72,6 +72,16 @@ const EP1: &[ClusterDescriptor<'static>] =
     &[cluster(ON_OFF, ON_OFF_ATTRS), cluster(LEVEL, LEVEL_ATTRS)];
 const ENDPOINTS: &[Endpoint<'static>] = &[Endpoint::new(0, EP0), Endpoint::new(1, EP1)];
 
+/// Every cluster at version 7.
+#[derive(Debug)]
+struct Seven;
+impl matter_kit::dm::DataVersionSource for Seven {
+    fn version(&self, _endpoint: u16, _cluster: u32) -> u32 {
+        7
+    }
+    fn touch(&self, _endpoint: u16, _cluster: u32) {}
+}
+
 fn node() -> Node<'static> {
     Node::new(ENDPOINTS)
 }
@@ -88,10 +98,6 @@ impl matter_kit::im::ClusterHandler for Fake {
         tag: Tag,
     ) -> Result<(), Status> {
         w.unsigned(tag, 42).map_err(|_| Status::Failure)
-    }
-
-    fn data_version(&self, _resolved: &Resolved<'_>) -> Option<u32> {
-        Some(7)
     }
 }
 
@@ -137,7 +143,7 @@ fn read<A: AccessControl>(
 ) -> (heapless::Vec<u8, 2048>, matter_kit::im::ReadOutcome) {
     let mut scratch = [0u8; 512];
     let mut buf = [0u8; 2048];
-    let server = Server::new(node(), access, &Fake, limit);
+    let server = Server::new(node(), access, &Fake, limit).with_data_versions(&Seven);
     let (bytes, outcome) = server
         .serve(
             paths.iter().copied().map(Ok),
@@ -402,7 +408,7 @@ fn a_one_message_read_refuses_rather_than_promising_more() {
     let mut scratch = [0u8; 512];
     let mut buf = [0u8; 2048];
     let access = Holds(Privilege::Administer);
-    let server = Server::new(node(), &access, &Fake, 3);
+    let server = Server::new(node(), &access, &Fake, 3).with_data_versions(&Seven);
     let err = server
         .serve(
             [AttributePath::wildcard()].iter().copied().map(Ok),
@@ -534,7 +540,7 @@ fn read_filtered(paths: &[AttributePath], encoded: &[u8]) -> Vec<(AttributePath,
     let mut scratch = [0u8; 512];
     let mut buf = [0u8; 2048];
     let access = Holds(Privilege::Administer);
-    let server = Server::new(node(), &access, &Fake, 64);
+    let server = Server::new(node(), &access, &Fake, 64).with_data_versions(&Seven);
     let ctx = matter_kit::im::InteractionContext::default().with_data_version_filters(encoded);
     let (bytes, _) = server
         .serve(

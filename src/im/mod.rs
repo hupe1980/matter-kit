@@ -17,8 +17,11 @@
 //! | [`server`] | §8.4.3.2's read processing, over a [`dm::Node`](crate::dm::Node) |
 //! | [`subscription`] | §8.5's subscriptions and §8.6's reporting engine |
 //! | [`timed`] | §8.7.4's Timed transaction window |
+//! | [`atomic`] | §7.15's claims for atomic writes |
+//! | [`client`] | the other end: chunk reassembly and subscription liveness |
+//! | [`persist`] | §8.5's subscriptions across a restart |
 //!
-//! # Two shapes worth knowing before reading any of it
+//! # Two shapes the module is built on
 //!
 //! **Cluster data is carried, never interpreted.** An attribute's value has a cluster's
 //! type, not the interaction model's, so every payload field here is the encoded TLV element
@@ -31,33 +34,12 @@
 //! keeps the array's bytes and hands out an iterator. Memory is O(1) in what the peer sent,
 //! which is also what lets a server stop and answer `PATHS_EXHAUSTED` rather than having
 //! already committed to paths it cannot serve.
-//!
-//! # What is not here yet
-//!
-//! Chapter 8's behaviour is here as far as Read (§8.4.3.2), Write (§8.7.3.2), Invoke
-//! (§8.8.2.3) and Subscribe (§8.5) with its reporting engine (§8.6) — including §8.2.1.6's
-//! wildcard expansion, the access checks of §7.6 on every path, and §10.2.3's chunking of a
-//! report that does not fit one message ([`server::ReadCursor`]).
-//!
-//! §10.6.4.3.1's list semantics run both ways: a report splits an oversized list, and a write
-//! carries its [`WriteOp`] — replace or append — through to the cluster, which is the only
-//! thing that distinguishes "here is the whole list" from "here is one more item".
-//!
-//! §10.2.3's chunking also runs both ways: [`server::Server::serve_chunk`] packs a report into
-//! a series of messages, and [`client::ReportAssembler`] puts the series back together.
-//!
-//! §7.15's **atomic writes** are in [`atomic`]: the claim, its timeout, and the rule that an
-//! attribute with the Atomic quality is writable only inside one. The pending *values* belong
-//! to the cluster, which is the only thing that can check them against each other.
-//!
-//! What is not: the **Timed transaction window** itself, since
-//! [`server::InteractionContext`] carries whether one is open but nothing here opens or times
-//! one out; and **subscription persistence** across a reboot.
 
 pub mod atomic;
 pub mod client;
 pub mod dispatch;
 pub mod ib;
+mod load;
 pub mod message;
 pub mod path;
 pub mod persist;
@@ -65,6 +47,7 @@ pub mod server;
 pub mod status;
 pub mod subscription;
 pub mod timed;
+mod turn;
 
 pub use atomic::{AtomicWrites, Claim, RequestType, Writer};
 pub use client::{ReportAssembler, Reports};
@@ -74,6 +57,7 @@ pub use ib::{
     DataVersionFilter, EventData, EventFilter, EventReport, EventStatus, EventTimestamp,
     InvokeResponse, StatusIb,
 };
+pub use load::DeviceLoad;
 pub use message::{
     ArrayIter, INTERACTION_MODEL_REVISION, InvokeRequest, InvokeResponseMessage, REVISION_TAG,
     ReadRequest, ReportData, StatusResponse, SubscribeRequest, SubscribeResponse, TimedRequest,
@@ -95,3 +79,4 @@ pub use subscription::{
     SubscriptionTable,
 };
 pub use timed::TimedWindows;
+pub use turn::{Raised, Turn, TurnSink};

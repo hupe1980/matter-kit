@@ -1,93 +1,63 @@
 +++
 title = "Groups"
-description = "Matter Groupcast: one multicast message to twenty lights, the keys that secure it, the replay protection that replaces a session, and the auxiliary ACL."
+description = "Matter Groupcast in Rust: control many lights with one multicast message, manage group keys, protect against replay and give groups access."
 weight = 12
+
+[extra]
+seo_title = "Matter Groupcast: group messages, keys and replay protection"
 +++
 
-A wall switch that controls twenty lights cannot send twenty messages. Core §4.16 is the
-alternative: one IPv6 multicast datagram addressed by a 16-bit **Group ID**, encrypted under a
-symmetric key every member holds.
+A group message is one IPv6 multicast datagram that reaches every member at once: a switch turns off
+twenty lights with one message. It is encrypted with a key the members share. Nobody answers it, so
+the sender does not learn who received it.
 
-That sentence is also the whole of the difficulty. A group message has no session, no exchange,
-no acknowledgement and no reply — so everything a unicast session gives for free has to be
-rebuilt.
+## How do I make a device a group member?
 
-## Which key?
-
-§4.17.2 derives the key a message is actually encrypted under from an **epoch key** an
-administrator installed, salted with the fabric's compressed identifier. The same epoch key
-therefore gives different keys on different fabrics, and revoking a member is simply not sending
-it the next one.
-
-§4.17.3.6 then derives a 16-bit **Group Session ID** from that key and puts it in the message
-header — but only as a hint:
-
-> It SHALL NOT be used as the sole means to locate the associated Operational Group Key, since
-> it MAY collide within the fabric.
-
-So a receiver tries every installed key whose session id matches, until one authenticates.
-`tests/groupcast.rs` constructs a collision on purpose and checks the right key still wins: a
-receiver that stopped at the first candidate would drop one group's traffic entirely, and which
-group would depend on the order the administrator installed the keys in.
-
-```rust
-use matter_kit::group::{self, keys::GroupKeys, peers::PeerTable, wire};
-
-let key = keys.sending_key(fabric, compressed, group, now)?;
-let n = sender.send(&key, group, &header, payload, false, &mut scratch, &mut out)?;
-// …to group::multicast_address(fabric, group), or FF05::FA, on port 5540.
+```rust,ignore
+let groupcast = Groupcast::new(&tables.group_keys, FEATURE_LISTENER);
+let root = root.with_groups(&memberships).with_groupcast(&groupcast)?;
 ```
 
-## Is it fresh?
+The runtime then joins the multicast addresses and passes group commands to the member endpoints. An
+administrator adds the device to a group with one of two clusters:
 
-There is no handshake to agree a starting counter, so §4.18 keeps one per sender in a
-[`PeerTable`]. Which counter is trusted depends on the key's policy:
+| Cluster | How |
+|---|---|
+| Groupcast (§11.27) | `JoinGroup` carries group, endpoints and key in one command |
+| Groups, with Group Key Management (§11.2) | Keys, key map and membership are set separately |
 
-* **Trust-first** takes the first counter it sees. Low latency, and — the specification's own
-  warning — "susceptible to accepting a replayed message after a Node has been rebooted".
-* **Cache-and-sync** holds the message, runs MCSP's request/response over unicast, and only then
-  processes it. Replay protection across a reboot, at the cost of a round trip.
+Since Matter 1.6.1 a node with Groups must also serve Groupcast. `clusters::validate_node` checks it.
 
-One rule about that table is easy to miss and load-bearing (§4.16.1):
+**Save the `GroupKeys` table whenever it changes.** It also holds each fabric's identity protection
+key. Without that key no administrator can connect any more.
 
-> that record SHALL NOT be deleted or recycled until the node reboots … Any message from a
-> source that cannot be tracked SHALL be dropped.
+## How do I send to a group?
 
-A full table refuses new senders. That *is* the protection: an attacker who could push a real
-peer out could then replay that peer's traffic.
+```rust,ignore
+let key = keys.sending_key(fabric, compressed_fabric, group, utc)?;
+let n = sender.send(&key, group, &header, payload, false, &mut scratch, &mut out)?;
+```
 
-## Who sent it?
+Send the result to `FF05::FA` on port 5540, or to `group::multicast_address(fabric, group)` for a
+group with an address of its own. The command acts only where the group has access; see
+[Access control](@/docs/access-control.md#how-do-groups-get-access).
 
-§4.16.1's Groupcast Session Context — fabric, group, source node — is what the layer above is
-given in place of a session, and it is built fresh on every message. A group is not something
-that is established; it is a membership that happens to still hold.
+## How does a receiver find the key?
 
-## Configuring it
+The message has a 16-bit hint, and two keys can have the same one. The receiver tries every key that
+matches until one authenticates (§4.17.3.6). A key only opens messages for the groups it is mapped to.
 
-Two clusters, and a third that replaces both.
+## How are replays stopped?
 
-**Group Key Management** (§11.2) is where an administrator installs key sets and maps groups to
-them. The rule that matters is what comes back out: §11.2.7.2 replaces every epoch key with null
-in a `KeySetRead`. An administrator can write a key and learn that one exists; it cannot read it
-back.
+A receiver keeps the last counter of each sender. How it treats a sender it does not know depends on
+the key's policy:
 
-**Groupcast** (§11.27) replaces the pair. `JoinGroup` takes the group, the endpoints, the key set
-and the key in one command, and the node is immediately part of the group at the message layer.
-Four of its rules are worth knowing:
+| Policy | First message after a restart |
+|---|---|
+| Trust-first | Accepted. Fast, but could be a replay. |
+| Cache-and-sync | Held until the sender has confirmed its counter |
 
-* A **sender** joins with an empty endpoint list and a **listener** with at least one. §11.27.4.2:
-  "Being a sender does not imply the ability to listen." Accepting either shape from either kind
-  of device makes a group that looks configured and never works.
-* Every group may share the IANA-assigned `FF05::FA`, so three groups cost one multicast
-  subscription rather than three. `PerGroup` addresses stay available for listeners whose radio
-  should do the filtering. Give the cluster to `node::Device::groupcast` and the driver joins
-  them.
-* A membership with `HasAuxiliaryACL` lets its group operate its endpoints without an ACL entry
-  (§11.27.10). Build Access Control `with_auxiliary` and serve `cluster_with_auxiliary()`.
-* Since Matter 1.6.1 a node whose endpoints serve Groups must serve Groupcast as a listener, and
-  one that serves Binding as a sender. `clusters::validate_node` says which endpoint demanded it.
+The table never forgets a sender while the node runs. When it is full, messages from new senders are
+dropped (§4.16.1).
 
-## Read next
-
-* [Clusters](@/docs/clusters.md) — how a cluster handler is written.
-* [Messaging](@/docs/messaging.md) — what the layers underneath do for unicast.
+An administrator can write a group key but never read one back.

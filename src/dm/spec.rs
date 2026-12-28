@@ -124,10 +124,7 @@ pub struct Cluster {
 
 /// Something a device's configuration got wrong.
 ///
-/// `#[non_exhaustive]` because the list has grown twice — `ResponseAccepted` and then
-/// `Provisional`, each because a rule turned out not to be checked anywhere — and a `match` in
-/// an integrator's build should not break the next time the specification gives this crate a
-/// reason to notice something new.
+/// `#[non_exhaustive]`, because a check for another rule adds a variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Defect {

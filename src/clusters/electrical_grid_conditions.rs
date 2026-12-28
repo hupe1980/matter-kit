@@ -18,10 +18,10 @@ use core::cell::Cell;
 
 use crate::clusters::generated::electrical_grid_conditions as spec_egc;
 use crate::dm::Resolved;
-use crate::dm::events::{NewEvent, Timestamp};
 use crate::dm::meta::EventPriority;
 use crate::dm::spec::{Conforming, Optional};
-use crate::im::{ClusterHandler, ClusterId, EndpointId, InteractionContext, Status, WriteOp};
+use crate::im::{ClusterHandler, ClusterId, InteractionContext, Status, WriteOp};
+use crate::platform::Instant;
 use crate::tlv::{ContainerKind, Tag, TlvReader, TlvWriter, ToTlv};
 
 use super::Cluster;
@@ -51,6 +51,9 @@ pub struct ElectricalGridConditions<'a> {
     reported: Cell<Option<Option<ElectricalGridConditionsStruct>>>,
     dirty: Cell<bool>,
     event_pending: Cell<bool>,
+    /// Whether a tick changed something no turn has reported.
+    unreported: Cell<bool>,
+    follow: schedule::Follow,
 }
 
 impl Default for ElectricalGridConditions<'_> {
@@ -70,6 +73,8 @@ impl<'a> ElectricalGridConditions<'a> {
             reported: Cell::new(None),
             dirty: Cell::new(false),
             event_pending: Cell::new(false),
+            unreported: Cell::new(false),
+            follow: schedule::Follow::new(),
         }
     }
 
@@ -146,6 +151,9 @@ impl<'a> ElectricalGridConditions<'a> {
     }
 
     /// Moves the clock to `now` (`epoch-s`, UTC). Returns whether an attribute changed.
+    ///
+    /// A node that knows the time does this by itself
+    /// ([`Runtime::set_utc`](crate::node::Runtime::set_utc)).
     pub fn tick(&self, now: u32) -> bool {
         self.now.set(Some(now));
         let current = self.current();
@@ -156,7 +164,11 @@ impl<'a> ElectricalGridConditions<'a> {
             }
             self.reported.set(Some(current));
         }
-        changed || self.dirty.replace(false)
+        let changed = self.dirty.replace(false) || changed;
+        if changed {
+            self.unreported.set(true);
+        }
+        changed
     }
 
     /// The next instant `tick` would change something, `epoch-s`.
@@ -164,44 +176,43 @@ impl<'a> ElectricalGridConditions<'a> {
     pub fn wake_at(&self) -> Option<u32> {
         schedule::next_boundary(self.periods.get(), self.now.get()?)
     }
-
-    /// The `CurrentConditionsChanged` event owed since the last call, encoded into `buf`. One
-    /// that does not fit stays owed.
-    pub fn take_event<'b>(
-        &self,
-        endpoint: EndpointId,
-        timestamp: Timestamp,
-        buf: &'b mut [u8],
-    ) -> Option<NewEvent<'b>> {
-        if !self.event_pending.get() {
-            return None;
-        }
-        let current = self.current();
-        let mut w = TlvWriter::new_in(buf, ContainerKind::Structure);
-        let encoded = (|| {
-            w.start_structure(Tag::Context(7))?;
-            match &current {
-                Some(conditions) => conditions.to_tlv(&mut w, Tag::Context(0))?,
-                None => w.null(Tag::Context(0))?,
-            }
-            w.end_container()?;
-            w.finish()
-        })();
-        let data = encoded.ok()?;
-        self.event_pending.set(false);
-        Some(NewEvent {
-            endpoint,
-            cluster: ID,
-            event: CURRENT_CONDITIONS_CHANGED,
-            priority: EventPriority::Info,
-            timestamp,
-            fabric_index: None,
-            data,
-        })
-    }
 }
 
 impl ClusterHandler for ElectricalGridConditions<'_> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        self.follow.turn(turn, |utc| {
+            self.tick(utc);
+            self.wake_at()
+        });
+        if self.unreported.replace(false) {
+            turn.changed(ID);
+        }
+        if self.event_pending.replace(false) {
+            let current = self.current();
+            turn.raise_with(
+                ID,
+                CURRENT_CONDITIONS_CHANGED,
+                EventPriority::Info,
+                None,
+                |w| {
+                    w.start_structure(Tag::Context(7))?;
+                    match &current {
+                        Some(conditions) => conditions.to_tlv(w, Tag::Context(0))?,
+                        None => w.null(Tag::Context(0))?,
+                    }
+                    w.end_container()
+                },
+            );
+        }
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        if self.unreported.get() || self.event_pending.get() {
+            return Some(Instant::ZERO);
+        }
+        self.follow.next(self.dirty.get())
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,

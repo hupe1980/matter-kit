@@ -10,6 +10,9 @@
 //! | [`meta`] | §7.10–7.12's descriptors: what a cluster is |
 //! | [`global`] | §7.13's five self-description attributes, synthesised |
 //! | [`node`] | the tree, and §8.2.1.6's wildcard expansion |
+//! | [`conformance`], [`spec`] | §7.3's conformance, and descriptors derived from it |
+//! | [`events`] | §7.14's event store |
+//! | [`version`] | §7.10.3's data versions |
 //!
 //! # The shape lives in flash
 //!
@@ -21,12 +24,6 @@
 //!
 //! [`events`] is the exception to "metadata only": §7.14's event store holds *records*, since
 //! an event has no attribute to live in and exists only as something that happened.
-//!
-//! # What is not here yet
-//!
-//! Cluster *state* and the handlers that serve it — reading an attribute's value, running a
-//! command — along with conformance validation (§7.3) and atomic writes (§7.15). This module
-//! says what exists; making it answer is the next layer.
 
 pub mod access;
 pub mod conformance;
@@ -49,7 +46,7 @@ pub use node::{
     Endpoint, Expand, ExpandCommands, ExpandCursor, Malformed, Missing, MissingCommand, Node,
     Resolved, ResolvedCommand, ResolvedEvent,
 };
-pub use version::{DataVersionSource, DataVersions};
+pub use version::{DataVersionSource, DataVersions, Reading};
 
 #[cfg(test)]
 mod tests {

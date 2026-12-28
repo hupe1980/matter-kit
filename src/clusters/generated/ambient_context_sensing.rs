@@ -432,6 +432,133 @@ impl<'a> FromTlv<'a> for PredictedActivityStruct<'a> {
     }
 }
 
+/// The data of `AmbientContextDetectStarted` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmbientContextDetectStartedEvent<'a> {
+    /// `AmbientContextDetected`, field 0.
+    pub ambient_context_detected: Option<AmbientContextTypeStruct<'a>>,
+    /// `ObjectCountThresholdReached`, field 1.
+    pub object_count_threshold_reached: Option<bool>,
+    /// `ObjectCount`, field 2.
+    pub object_count: Option<u16>,
+}
+
+impl<'a> ToTlv for AmbientContextDetectStartedEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        if let Some(value) = &self.ambient_context_detected {
+            value.to_tlv(w, Tag::Context(0))?;
+        }
+        if let Some(value) = &self.object_count_threshold_reached {
+            value.to_tlv(w, Tag::Context(1))?;
+        }
+        if let Some(value) = &self.object_count {
+            value.to_tlv(w, Tag::Context(2))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for AmbientContextDetectStartedEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut ambient_context_detected = None;
+        let mut object_count_threshold_reached = None;
+        let mut object_count = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    ambient_context_detected =
+                        Some(<AmbientContextTypeStruct<'a>>::from_tlv(reader, &field)?)
+                }
+                Some(1) => object_count_threshold_reached = Some(<bool>::from_tlv(reader, &field)?),
+                Some(2) => object_count = Some(<u16>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            ambient_context_detected,
+            object_count_threshold_reached,
+            object_count,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for AmbientContextDetectStartedEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `AmbientContextDetectEnded` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmbientContextDetectEndedEvent {
+    /// `EventStartTimePos`, field 0.
+    pub event_start_time_pos: Option<u64>,
+    /// `EventStartTimeSys`, field 1.
+    pub event_start_time_sys: Option<u64>,
+}
+
+impl ToTlv for AmbientContextDetectEndedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        if let Some(value) = &self.event_start_time_pos {
+            value.to_tlv(w, Tag::Context(0))?;
+        }
+        if let Some(value) = &self.event_start_time_sys {
+            value.to_tlv(w, Tag::Context(1))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for AmbientContextDetectEndedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut event_start_time_pos = None;
+        let mut event_start_time_sys = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => event_start_time_pos = Some(<u64>::from_tlv(reader, &field)?),
+                Some(1) => event_start_time_sys = Some(<u64>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            event_start_time_pos,
+            event_start_time_sys,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for AmbientContextDetectEndedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

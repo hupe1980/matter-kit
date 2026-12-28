@@ -42,8 +42,11 @@ use core::cell::{Cell, RefCell};
 use crate::clusters::generated::energy_evse as spec_evse;
 use crate::dm::spec::{Conforming, Optional};
 use crate::dm::{Resolved, ResolvedCommand};
-use crate::im::{ClusterHandler, ClusterId, CommandId, InteractionContext, Status, StatusIb};
-use crate::tlv::{Tag, TlvWriter, ToTlv};
+use crate::im::{
+    ClusterHandler, ClusterId, CommandId, InteractionContext, Status, StatusIb, Turn, WriteOp,
+};
+use crate::platform::Instant;
+use crate::tlv::{ContainerKind, Nullable, Tag, TlvReader, TlvWriter, ToTlv};
 
 use super::Cluster;
 
@@ -74,6 +77,9 @@ pub const SCHEDULES_MAX: usize = 7;
 /// twenty-four hours, because 1440 is midnight the *next* day.
 pub const MINUTES_MAX: u16 = 1439;
 
+/// §9.3.8.11's limit on `RandomizationDelayWindow`: a day.
+pub const RANDOMIZATION_MAX: u32 = 86_400;
+
 /// The days of the week, in `TargetDayOfWeekBitmap`'s bit order (§9.3.7.1).
 const DAYS: [TargetDayOfWeekBitmap; 7] = [
     TargetDayOfWeekBitmap::SUNDAY,
@@ -99,30 +105,20 @@ pub trait EvseHooks {
         FaultStateEnum::NoError
     }
 
-    /// The current time as `epoch-s` in UTC, or `None` if the clock has never been set.
+    /// The current time as `epoch-s` in UTC, or `None` while the clock has not been set.
     ///
-    /// Every enable window is a UTC timestamp (§9.3.8.4), and a monotonic clock cannot say
-    /// whether one has passed. An EVSE with no clock never expires a window here, which is the
-    /// cautious half of the choice: the alternative is guessing, and a wrong guess either cuts
-    /// a charge short or runs one past the hour the user was quoted.
-    fn utc(&self) -> Option<u32> {
-        None
-    }
+    /// Every enable window ends at a UTC time (§9.3.8.4). With no clock a window cannot be seen
+    /// to end, so it stays open until a client closes it: an EVSE with no time source at all
+    /// has to say so here, knowingly.
+    fn utc(&self) -> Option<u32>;
 
     /// `CircuitCapacity` (§9.3.8.6), in mA — what the supply circuit can carry.
     fn circuit_capacity(&self) -> i64;
 
-    /// `UserMaximumChargeCurrent` (§9.3.8.10), in mA.
-    fn user_maximum_charge_current(&self) -> i64 {
-        0
-    }
-
-    /// `RandomizationDelayWindow` (§9.3.8.11), in seconds.
-    ///
-    /// A fleet of EVSEs that all started on the stroke of a cheap-rate boundary would be a
-    /// step change on the local transformer; this is the window each spreads itself over.
-    fn randomization_delay_window(&self) -> u32 {
-        0
+    /// `CableAssemblyCurrentLimit` (§9.3.8.8), in mA — what the cable that is plugged in can
+    /// carry, when the EVSE can tell.
+    fn cable_limit(&self) -> Option<i64> {
+        None
     }
 
     /// `SessionID` (§9.3.8.20.1) — increments once per plug-in.
@@ -165,25 +161,13 @@ pub trait EvseHooks {
         NextCharge::default()
     }
 
-    /// `ApproximateEVEfficiency` (§9.3.8.16), in tenths of a mile per kWh.
-    fn approximate_ev_efficiency(&self) -> Option<u16> {
-        None
-    }
-
-    /// §9.3.9.1: stop any power flow. `false` becomes `FAILURE`.
-    fn disable(&self) -> bool {
-        true
-    }
-
-    /// §9.3.9.2: pass up to `maximum_ma`, down to `minimum_ma` in trickle. `false` is
-    /// `FAILURE`.
-    fn enable_charging(&self, minimum_ma: i64, maximum_ma: i64) -> bool;
-
-    /// §9.3.9.3: accept up to `maximum_ma` back from the vehicle. `false` is `FAILURE`.
-    fn enable_discharging(&self, maximum_ma: i64) -> bool {
-        let _ = maximum_ma;
-        false
-    }
+    /// Makes the equipment do what `supply` says, and nothing more.
+    ///
+    /// Called whenever the answer changes: a command, a window that ran out, a limit that moved,
+    /// a fault, a restart. The currents already respect every limit §9.3.8.8 lists, so they can
+    /// go straight to the pilot signal. `false` refuses, which a client sees as `FAILURE`; a
+    /// refusal of something no client asked for is tried again.
+    fn apply(&self, supply: &Supply) -> bool;
 
     /// §9.3.9.4: run self-diagnostics. `false` is `FAILURE`.
     ///
@@ -195,12 +179,12 @@ pub trait EvseHooks {
         false
     }
 
-    /// The user's charging targets changed (§9.3.9.5.2).
+    /// Something [`EnergyEvse::saved`] returns changed: store it, and plan the next charge again
+    /// if the targets are part of the plan.
     ///
-    /// The schedule is stored by this cluster; acting on it is the EVSE's, and §9.3.9.5.2 is
-    /// explicit that it may not do the arithmetic itself: "the EVSE may not be able to compute
-    /// the schedules by itself, or may rely upon an EMS or other optimizer to do this."
-    fn targets_changed(&self) {}
+    /// §9.3.9.5.2 leaves the planning to the product: "the EVSE may not be able to compute the
+    /// schedules by itself, or may rely upon an EMS or other optimizer to do this."
+    fn settings_changed(&self) {}
 }
 
 /// The four `CHARGING_PREFERENCES` attributes the EVSE computes (§9.3.8.12–§9.3.8.15).
@@ -216,23 +200,92 @@ pub struct NextCharge {
     pub target_soc: Option<u8>,
 }
 
-/// An event this cluster produced, for the device to record in its own store (§7.14).
+/// What the equipment is allowed to do right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    /// §9.3.10.1 — a vehicle was plugged in, carrying the new `SessionID`.
-    EvConnected(u32),
-    /// §9.3.10.2 — the vehicle is gone.
-    EvNotDetected,
-    /// §9.3.10.3 — current started flowing.
-    EnergyTransferStarted,
-    /// §9.3.10.4 — current stopped, and why.
-    EnergyTransferStopped(EnergyTransferStoppedReasonEnum),
-    /// §9.3.10.5 — the fault state changed.
-    Fault(FaultStateEnum),
+pub struct Supply {
+    /// `SupplyState` (§9.3.8.2).
+    pub state: SupplyStateEnum,
+    /// The currents to offer the vehicle, or `None` when it may not charge.
+    pub charge: Option<ChargeLimits>,
+    /// The most to accept from the vehicle, in mA, or `None` when it may not discharge.
+    pub discharge: Option<i64>,
+}
+
+/// The currents an EVSE offers a vehicle, in mA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChargeLimits {
+    /// `MinimumChargeCurrent` (§9.3.8.7), the trickle current.
+    pub minimum: i64,
+    /// `MaximumChargeCurrent` (§9.3.8.8), after every limit.
+    pub maximum: i64,
+}
+
+/// Everything §9.3 requires to survive a restart. [`EnergyEvse::saved`] returns it and
+/// [`EnergyEvse::restore`] takes it back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Saved<const T: usize> {
+    /// `ChargingEnabledUntil` (§9.3.8.4): `None` is "always", `Some(0)` is "not".
+    pub charging_enabled_until: Option<u32>,
+    /// `DischargingEnabledUntil` (§9.3.8.5).
+    pub discharging_enabled_until: Option<u32>,
+    /// `MinimumChargeCurrent`, in mA.
+    pub minimum_charge_current: i64,
+    /// The last `EnableCharging`'s `MaximumChargeCurrent`, in mA, before any other limit.
+    pub maximum_charge_current: i64,
+    /// The last `EnableDischarging`'s `MaximumDischargeCurrent`, in mA.
+    pub maximum_discharge_current: i64,
+    /// `UserMaximumChargeCurrent` (§9.3.8.10), in mA. `None` until somebody sets it, and then the
+    /// attribute reads as `CircuitCapacity`.
+    pub user_maximum_charge_current: Option<i64>,
+    /// `RandomizationDelayWindow` (§9.3.8.11), in seconds.
+    ///
+    /// A fleet of EVSEs that all started on the stroke of a cheap-rate boundary would be a step
+    /// change on the local transformer; this is the window each spreads itself over.
+    pub randomization_delay_window: u32,
+    /// `ApproximateEVEfficiency` (§9.3.8.16), in km per kWh times 1000.
+    pub approximate_ev_efficiency: Option<u16>,
+    /// The charging targets, Sunday first (§9.3.9.5).
+    pub targets: [DayTargets<T>; 7],
+}
+
+impl<const T: usize> Default for Saved<T> {
+    /// A new EVSE: nothing enabled, no targets, the specification's 600 s randomisation.
+    fn default() -> Self {
+        Self {
+            charging_enabled_until: Some(0),
+            discharging_enabled_until: Some(0),
+            minimum_charge_current: 0,
+            maximum_charge_current: 0,
+            maximum_discharge_current: 0,
+            user_maximum_charge_current: None,
+            randomization_delay_window: 600,
+            approximate_ev_efficiency: None,
+            targets: core::array::from_fn(|_| heapless::Vec::new()),
+        }
+    }
+}
+
+/// What the last turn saw of the equipment, to tell a change from a state.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    state: Option<StateEnum>,
+    fault: FaultStateEnum,
+    session: Session,
+    /// The session's energies when the running transfer began.
+    from: (i64, i64),
+}
+
+/// The session attributes at one moment (§9.3.8.20).
+#[derive(Debug, Clone, Copy)]
+struct Session {
+    id: Option<u32>,
+    duration: u32,
+    charged: i64,
+    discharged: i64,
 }
 
 /// One day's charging targets.
-type DayTargets<const T: usize> = heapless::Vec<ChargingTargetStruct, T>;
+pub type DayTargets<const T: usize> = heapless::Vec<ChargingTargetStruct, T>;
 
 /// Energy EVSE over one piece of supply equipment.
 ///
@@ -243,15 +296,13 @@ type DayTargets<const T: usize> = heapless::Vec<ChargingTargetStruct, T>;
 pub struct EnergyEvse<'a, H: EvseHooks, const T: usize = 10> {
     hooks: &'a H,
     feature_map: u32,
-    supply: Cell<SupplyStateEnum>,
-    charging_until: Cell<Option<u32>>,
-    discharging_until: Cell<Option<u32>>,
-    minimum_charge_current: Cell<i64>,
-    maximum_charge_current: Cell<i64>,
-    maximum_discharge_current: Cell<i64>,
-    /// One entry per day, in [`DAYS`] order.
-    targets: RefCell<[DayTargets<T>; 7]>,
-    events: RefCell<heapless::Vec<Event, 8>>,
+    saved: RefCell<Saved<T>>,
+    diagnosing: Cell<bool>,
+    /// What the equipment was last told, or `None` if it has to be told again.
+    applied: Cell<Option<Supply>>,
+    seen: Cell<Option<Seen>>,
+    /// An RFID card read and not yet reported.
+    card: RefCell<heapless::Vec<u8, 10>>,
 }
 
 impl<'a, H: EvseHooks, const T: usize> EnergyEvse<'a, H, T> {
@@ -264,14 +315,11 @@ impl<'a, H: EvseHooks, const T: usize> EnergyEvse<'a, H, T> {
         Self {
             hooks,
             feature_map,
-            supply: Cell::new(SupplyStateEnum::Disabled),
-            charging_until: Cell::new(Some(0)),
-            discharging_until: Cell::new(Some(0)),
-            minimum_charge_current: Cell::new(0),
-            maximum_charge_current: Cell::new(0),
-            maximum_discharge_current: Cell::new(0),
-            targets: RefCell::new(core::array::from_fn(|_| heapless::Vec::new())),
-            events: RefCell::new(heapless::Vec::new()),
+            saved: RefCell::new(Saved::default()),
+            diagnosing: Cell::new(false),
+            applied: Cell::new(None),
+            seen: Cell::new(None),
+            card: RefCell::new(heapless::Vec::new()),
         }
     }
 
@@ -285,69 +333,129 @@ impl<'a, H: EvseHooks, const T: usize> EnergyEvse<'a, H, T> {
 
     /// Everything §9.3 leaves to the product.
     pub const WITH_ALL_OPTIONAL: Optional<'static> = Optional {
-        attributes: &[USER_MAXIMUM_CHARGE_CURRENT, RANDOMIZATION_DELAY_WINDOW],
+        attributes: &[
+            USER_MAXIMUM_CHARGE_CURRENT,
+            RANDOMIZATION_DELAY_WINDOW,
+            APPROXIMATE_EV_EFFICIENCY,
+        ],
         commands: &[START_DIAGNOSTICS],
         events: &[],
     };
 
-    /// Restores the enable windows a reboot interrupted (§9.3.8.4).
+    /// Puts back what a restart interrupted, and tells the equipment.
     ///
-    /// > This attribute SHALL be persisted, for example a temporary power failure should not
-    /// > stop the vehicle from being charged.
-    ///
-    /// So the device hands back what it stored, and this cluster puts `SupplyState` where the
-    /// two windows say it belongs rather than assuming `Disabled`.
-    pub fn start(&self, charging_until: Option<u32>, discharging_until: Option<u32>) {
-        self.charging_until.set(charging_until);
-        self.discharging_until.set(discharging_until);
-        self.resupply();
+    /// §9.3.8.4: "This attribute SHALL be persisted, for example a temporary power failure should
+    /// not stop the vehicle from being charged."
+    pub fn restore(&self, saved: Saved<T>) {
+        *self.saved.borrow_mut() = saved;
+        self.settle();
+    }
+
+    /// What the product must store to survive a restart.
+    #[must_use]
+    pub fn saved(&self) -> Saved<T> {
+        self.saved.borrow().clone()
+    }
+
+    /// What the equipment may do right now, from the windows, the limits and its own condition.
+    #[must_use]
+    pub fn supply(&self) -> Supply {
+        let off = |state| Supply {
+            state,
+            charge: None,
+            discharge: None,
+        };
+        // §9.3.8.3: a fault outranks everything a client asked for.
+        if self.hooks.fault() != FaultStateEnum::NoError {
+            return off(SupplyStateEnum::DisabledError);
+        }
+        if self.diagnosing.get() {
+            return off(SupplyStateEnum::DisabledDiagnostics);
+        }
+        let saved = self.saved.borrow();
+        let charge = self
+            .window_open(saved.charging_enabled_until)
+            .then(|| self.charge_limits(&saved));
+        let discharge = (self.has(feature::V2_X)
+            && self.window_open(saved.discharging_enabled_until))
+        .then(|| self.limited(saved.maximum_discharge_current));
+        Supply {
+            state: match (charge.is_some(), discharge.is_some()) {
+                (true, true) => SupplyStateEnum::Enabled,
+                (true, false) => SupplyStateEnum::ChargingEnabled,
+                (false, true) => SupplyStateEnum::DischargingEnabled,
+                (false, false) => SupplyStateEnum::Disabled,
+            },
+            charge,
+            discharge,
+        }
     }
 
     /// `SupplyState` (§9.3.8.2).
     #[must_use]
     pub fn supply_state(&self) -> SupplyStateEnum {
-        // §9.3.8.3: a fault outranks everything the client asked for.
-        if self.hooks.fault() != FaultStateEnum::NoError {
-            return SupplyStateEnum::DisabledError;
+        self.supply().state
+    }
+
+    /// The least of the installer's limit, the cable's, and `current`.
+    fn limited(&self, current: i64) -> i64 {
+        let circuit = self.hooks.circuit_capacity().min(current);
+        self.hooks.cable_limit().map_or(circuit, |c| c.min(circuit))
+    }
+
+    /// §9.3.8.8: "This attribute value SHALL be the minimum of" four limits.
+    fn charge_limits(&self, saved: &Saved<T>) -> ChargeLimits {
+        let maximum = self.limited(saved.maximum_charge_current);
+        let maximum = saved
+            .user_maximum_charge_current
+            .map_or(maximum, |user| user.min(maximum));
+        ChargeLimits {
+            minimum: saved.minimum_charge_current.min(maximum),
+            maximum,
         }
-        self.supply.get()
     }
 
-    /// `ChargingEnabledUntil` (§9.3.8.4) — `None` is null, "always enabled".
-    #[must_use]
-    pub fn charging_enabled_until(&self) -> Option<u32> {
-        self.charging_until.get()
+    /// `UserMaximumChargeCurrent`, whose "default value SHOULD be initialized to the same as the
+    /// CircuitCapacity attribute" (§9.3.8.10).
+    fn user_maximum(&self) -> i64 {
+        self.saved
+            .borrow()
+            .user_maximum_charge_current
+            .unwrap_or_else(|| self.hooks.circuit_capacity())
     }
 
-    /// `DischargingEnabledUntil` (§9.3.8.5).
-    #[must_use]
-    pub fn discharging_enabled_until(&self) -> Option<u32> {
-        self.discharging_until.get()
-    }
-
-    /// `MaximumChargeCurrent` (§9.3.8.8), in mA.
-    ///
-    /// §9.3.9.2.3: the command's value is the ceiling, and `UserMaximumChargeCurrent` may only
-    /// lower it — "if the UserMaximumChargeCurrent attribute is adjusted below then this
-    /// value, and then later adjusted above this value, the resulting MaximumChargeCurrent
-    /// attribute will be limited to this value". The user cannot raise the limit an installer
-    /// or a client set.
-    #[must_use]
-    pub fn maximum_charge_current(&self) -> i64 {
-        let user = self.hooks.user_maximum_charge_current();
-        let commanded = self.maximum_charge_current.get();
-        if user > 0 {
-            user.min(commanded)
-        } else {
-            commanded
+    /// Tells the equipment what it may do, if that changed. Whether it agreed.
+    fn settle(&self) -> bool {
+        let supply = self.supply();
+        if self.applied.get() == Some(supply) {
+            return true;
         }
+        let agreed = self.hooks.apply(&supply);
+        self.applied.set(agreed.then_some(supply));
+        agreed
+    }
+
+    /// Changes the stored settings and applies them, or puts everything back and fails.
+    fn change(&self, edit: impl FnOnce(&mut Saved<T>)) -> Result<(), Status> {
+        let before = self.saved();
+        edit(&mut self.saved.borrow_mut());
+        if !self.settle() {
+            *self.saved.borrow_mut() = before;
+            return Err(Status::Failure);
+        }
+        self.hooks.settings_changed();
+        Ok(())
     }
 
     /// Whether current is flowing either way right now.
     #[must_use]
     pub fn transferring(&self) -> bool {
+        Self::flowing(self.hooks.state())
+    }
+
+    const fn flowing(state: Option<StateEnum>) -> bool {
         matches!(
-            self.hooks.state(),
+            state,
             Some(StateEnum::PluggedInCharging | StateEnum::PluggedInDischarging)
         )
     }
@@ -359,7 +467,7 @@ impl<'a, H: EvseHooks, const T: usize> EnergyEvse<'a, H, T> {
         day: TargetDayOfWeekBitmap,
     ) -> heapless::Vec<ChargingTargetStruct, T> {
         let index = DAYS.iter().position(|d| *d == day);
-        match index.and_then(|index| self.targets.borrow().get(index).cloned()) {
+        match index.and_then(|index| self.saved.borrow().targets.get(index).cloned()) {
             Some(targets) => targets,
             None => heapless::Vec::new(),
         }
@@ -370,46 +478,110 @@ impl<'a, H: EvseHooks, const T: usize> EnergyEvse<'a, H, T> {
     /// > Upon completion of the diagnostics, the EVSE SHALL restore SupplyState to the Disabled
     /// > state.
     pub fn diagnostics_complete(&self) {
-        if self.supply.get() == SupplyStateEnum::DisabledDiagnostics {
-            self.supply.set(SupplyStateEnum::Disabled);
+        if self.diagnosing.replace(false) {
+            self.settle();
         }
     }
 
-    /// Expires whichever enable windows have passed (§9.3.9.2.4, §9.3.9.3.3).
-    ///
-    /// > If the ChargingEnabledUntil time is not null, then when this time expires then the
-    /// > EVSE SHALL stop charging ... and SHALL update the SupplyState attribute to Disabled
-    /// > (if DischargingEnabledUntil is also in the past) or DischargingEnabled.
-    pub fn poll(&self) {
-        let before = self.supply.get();
-        self.resupply();
-        // The window ran out while current was flowing, so §9.3.9.1.1's rule applies just as
-        // it does to an explicit Disable: the transfer stopped, and a client watching the
-        // event log must be able to see that it was the EVSE's decision.
-        if before != self.supply.get() && self.transferring() {
-            self.record(Event::EnergyTransferStopped(
-                EnergyTransferStoppedReasonEnum::EVSEStopped,
-            ));
+    /// An RFID card was presented (§9.3.10.6). A second one before the first was reported
+    /// replaces it; one longer than ten octets is not an ISO 14443A UID and is ignored.
+    pub fn card_read(&self, uid: &[u8]) {
+        if let Ok(uid) = heapless::Vec::from_slice(uid) {
+            *self.card.borrow_mut() = uid;
         }
     }
 
-    /// Recomputes `SupplyState` from the two windows.
-    fn resupply(&self) {
-        // Diagnostics and a fault are not the windows' to override.
-        if matches!(
-            self.supply.get(),
-            SupplyStateEnum::DisabledDiagnostics | SupplyStateEnum::DisabledError
-        ) {
+    fn session(&self) -> Session {
+        Session {
+            id: self.hooks.session_id(),
+            duration: self.hooks.session_duration().unwrap_or(0),
+            charged: self.hooks.session_energy_charged().unwrap_or(0),
+            discharged: self.hooks.session_energy_discharged().unwrap_or(0),
+        }
+    }
+
+    /// Raises §9.3.10's events for what changed since the last turn. The first turn only learns
+    /// the state: a car that was charging when the EVSE restarted did not just start.
+    fn observe(&self, turn: &mut Turn<'_>) {
+        let now = Seen {
+            state: self.hooks.state(),
+            fault: self.hooks.fault(),
+            session: self.session(),
+            from: (0, 0),
+        };
+        let from = (now.session.charged, now.session.discharged);
+        let Some(was) = self.seen.replace(Some(Seen { from, ..now })) else {
             return;
+        };
+        let v2x = self.has(feature::V2_X);
+        let old = was.session.id.or(now.session.id).unwrap_or(0);
+        let old_state = was.state.unwrap_or(StateEnum::NotPluggedIn);
+        if now.fault != was.fault {
+            turn.raise(&spec_evse::FaultEvent {
+                session_id: Nullable(was.session.id),
+                state: old_state,
+                fault_state_previous_state: was.fault,
+                fault_state_current_state: now.fault,
+            });
         }
-        let charging = self.window_open(self.charging_until.get());
-        let discharging = self.window_open(self.discharging_until.get()) && self.has(feature::V2_X);
-        self.supply.set(match (charging, discharging) {
-            (true, true) => SupplyStateEnum::Enabled,
-            (true, false) => SupplyStateEnum::ChargingEnabled,
-            (false, true) => SupplyStateEnum::DischargingEnabled,
-            (false, false) => SupplyStateEnum::Disabled,
-        });
+        let switched = now.state != was.state;
+        if Self::flowing(was.state) && switched {
+            let supply = self.supply();
+            let closed = match was.state {
+                Some(StateEnum::PluggedInCharging) => supply.charge.is_none(),
+                _ => supply.discharge.is_none(),
+            };
+            // The meter keeps the last session's totals after an unplug, unless a new session
+            // has already begun; then the last reading of the old one is the best there is.
+            let end = if now.session.id == was.session.id {
+                now.session
+            } else {
+                was.session
+            };
+            turn.raise(&spec_evse::EnergyTransferStoppedEvent {
+                session_id: old,
+                state: old_state,
+                reason: if closed {
+                    EnergyTransferStoppedReasonEnum::EVSEStopped
+                } else {
+                    EnergyTransferStoppedReasonEnum::EVStopped
+                },
+                energy_transferred: end.charged.saturating_sub(was.from.0).max(0),
+                energy_discharged: v2x.then(|| end.discharged.saturating_sub(was.from.1).max(0)),
+            });
+        }
+        let plugged = |state| !matches!(state, None | Some(StateEnum::NotPluggedIn));
+        if plugged(was.state) && now.state == Some(StateEnum::NotPluggedIn) {
+            turn.raise(&spec_evse::EVNotDetectedEvent {
+                session_id: old,
+                state: old_state,
+                session_duration: now.session.duration.max(was.session.duration),
+                session_energy_charged: now.session.charged.max(was.session.charged),
+                session_energy_discharged: v2x
+                    .then(|| now.session.discharged.max(was.session.discharged)),
+            });
+        }
+        let session_id = now.session.id.unwrap_or(0);
+        if was.state == Some(StateEnum::NotPluggedIn) && plugged(now.state) {
+            turn.raise(&spec_evse::EVConnectedEvent { session_id });
+        }
+        if Self::flowing(now.state) {
+            if switched {
+                let supply = self.supply();
+                turn.raise(&spec_evse::EnergyTransferStartedEvent {
+                    session_id,
+                    state: now.state.unwrap_or(StateEnum::PluggedInCharging),
+                    maximum_current: supply.charge.map_or(0, |c| c.maximum),
+                    maximum_discharge_current: v2x.then(|| supply.discharge.unwrap_or(0)),
+                });
+            } else {
+                // Still the same transfer, so still counted from its start.
+                self.seen.set(Some(Seen {
+                    from: was.from,
+                    ..now
+                }));
+            }
+        }
     }
 
     /// Whether an `epoch-s` window is still open.
@@ -432,27 +604,9 @@ impl<'a, H: EvseHooks, const T: usize> EnergyEvse<'a, H, T> {
         self.feature_map & bit != 0
     }
 
-    /// Records an event for the device's own store.
-    ///
-    /// Public because most of §9.3.10's events are the *hardware's* to notice — a vehicle
-    /// plugged in, a fault detected — and only `EnergyTransferStopped` is ever this cluster's.
-    pub fn record(&self, event: Event) {
-        let mut events = self.events.borrow_mut();
-        if events.is_full() {
-            events.remove(0);
-        }
-        let _ = events.push(event);
-    }
-
-    /// Takes the event records the cluster has collected.
-    pub fn take_events(&self) -> heapless::Vec<Event, 8> {
-        core::mem::take(&mut self.events.borrow_mut())
-    }
-
     /// §9.3.9.2.4 and §9.3.9.3.3's shared precondition.
     fn refuses_commands(&self) -> bool {
-        self.hooks.fault() != FaultStateEnum::NoError
-            || self.supply.get() == SupplyStateEnum::DisabledDiagnostics
+        self.hooks.fault() != FaultStateEnum::NoError || self.diagnosing.get()
     }
 
     /// §9.3.9.5.2's validation and store.
@@ -493,6 +647,14 @@ impl<'a, H: EvseHooks, const T: usize> EnergyEvse<'a, H, T> {
                 {
                     return Status::ConstraintError;
                 }
+                // §9.3.7.6: at least one of the two, and §9.3.7.6.2: "if the EVSE does not
+                // support the SOC feature then the TargetSoC field may only take the values null
+                // or 100%". Accepting 80 would promise a level the EVSE cannot see.
+                let soc_unseen = !self.has(feature::SO_C_REPORTING)
+                    && target.target_so_c.is_some_and(|soc| soc != 100);
+                if soc_unseen || (target.target_so_c.is_none() && target.added_energy.is_none()) {
+                    return Status::ConstraintError;
+                }
                 if targets.push(target).is_err() {
                     // §9.3.9.5.2: "When a command is received that requires a total number of
                     // charging targets greater than the device supports, the status of the
@@ -510,19 +672,35 @@ impl<'a, H: EvseHooks, const T: usize> EnergyEvse<'a, H, T> {
         }
         // Staged first, applied second: a schedule that fails validation half way through must
         // not leave the user with three days of the new plan and four of the old.
-        let mut stored = self.targets.borrow_mut();
+        let mut saved = self.saved.borrow_mut();
         for (index, staged) in staged.into_iter().enumerate() {
-            if let (Some(staged), Some(slot)) = (staged, stored.get_mut(index)) {
+            if let (Some(staged), Some(slot)) = (staged, saved.targets.get_mut(index)) {
                 *slot = staged;
             }
         }
-        drop(stored);
-        self.hooks.targets_changed();
+        drop(saved);
+        self.hooks.settings_changed();
         Status::Success
     }
 }
 
 impl<H: EvseHooks, const T: usize> ClusterHandler for EnergyEvse<'_, H, T> {
+    /// Closes the windows that ran out, follows the limits that moved, and reports what the
+    /// vehicle did. The equipment is watched, so nothing here needs the product to call.
+    fn turn(&self, turn: &mut Turn<'_>) {
+        self.settle();
+        self.observe(turn);
+        let card = core::mem::take(&mut *self.card.borrow_mut());
+        if !card.is_empty() && self.has(feature::RFID) {
+            turn.raise(&spec_evse::RFIDEvent { uid: &card });
+        }
+        turn.sample(ID);
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        (!self.card.borrow().is_empty()).then_some(Instant::ZERO)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn read(
         &self,
@@ -541,6 +719,7 @@ impl<H: EvseHooks, const T: usize> ClusterHandler for EnergyEvse<'_, H, T> {
             None => full(w.null(tag)),
         };
         let next = self.hooks.next_charge();
+        let saved = self.saved.borrow();
         match resolved.attribute {
             STATE => match self.hooks.state() {
                 Some(state) => full(w.unsigned(tag, u64::from(state.value()))),
@@ -548,17 +727,17 @@ impl<H: EvseHooks, const T: usize> ClusterHandler for EnergyEvse<'_, H, T> {
             },
             SUPPLY_STATE => full(w.unsigned(tag, u64::from(self.supply_state().value()))),
             FAULT_STATE => full(w.unsigned(tag, u64::from(self.hooks.fault().value()))),
-            CHARGING_ENABLED_UNTIL => epoch(w, self.charging_until.get()),
-            DISCHARGING_ENABLED_UNTIL => epoch(w, self.discharging_until.get()),
+            CHARGING_ENABLED_UNTIL => epoch(w, saved.charging_enabled_until),
+            DISCHARGING_ENABLED_UNTIL => epoch(w, saved.discharging_enabled_until),
             CIRCUIT_CAPACITY => full(w.signed(tag, self.hooks.circuit_capacity())),
-            MINIMUM_CHARGE_CURRENT => full(w.signed(tag, self.minimum_charge_current.get())),
-            MAXIMUM_CHARGE_CURRENT => full(w.signed(tag, self.maximum_charge_current())),
-            MAXIMUM_DISCHARGE_CURRENT => full(w.signed(tag, self.maximum_discharge_current.get())),
-            USER_MAXIMUM_CHARGE_CURRENT => {
-                full(w.signed(tag, self.hooks.user_maximum_charge_current()))
+            MINIMUM_CHARGE_CURRENT => full(w.signed(tag, saved.minimum_charge_current)),
+            MAXIMUM_CHARGE_CURRENT => full(w.signed(tag, self.charge_limits(&saved).maximum)),
+            MAXIMUM_DISCHARGE_CURRENT => {
+                full(w.signed(tag, self.limited(saved.maximum_discharge_current)))
             }
+            USER_MAXIMUM_CHARGE_CURRENT => full(w.signed(tag, self.user_maximum())),
             RANDOMIZATION_DELAY_WINDOW => {
-                full(w.unsigned(tag, u64::from(self.hooks.randomization_delay_window())))
+                full(w.unsigned(tag, u64::from(saved.randomization_delay_window)))
             }
             NEXT_CHARGE_START_TIME => epoch(w, next.start_time),
             NEXT_CHARGE_TARGET_TIME => epoch(w, next.target_time),
@@ -567,7 +746,7 @@ impl<H: EvseHooks, const T: usize> ClusterHandler for EnergyEvse<'_, H, T> {
                 Some(soc) => full(w.unsigned(tag, u64::from(soc))),
                 None => full(w.null(tag)),
             },
-            APPROXIMATE_EV_EFFICIENCY => match self.hooks.approximate_ev_efficiency() {
+            APPROXIMATE_EV_EFFICIENCY => match saved.approximate_ev_efficiency {
                 Some(value) => full(w.unsigned(tag, u64::from(value))),
                 None => full(w.null(tag)),
             },
@@ -588,6 +767,47 @@ impl<H: EvseHooks, const T: usize> ClusterHandler for EnergyEvse<'_, H, T> {
         }
     }
 
+    fn write(
+        &self,
+        resolved: &Resolved<'_>,
+        data: &[u8],
+        _op: WriteOp,
+        _ctx: &InteractionContext<'_>,
+    ) -> Result<(), Status> {
+        let mut reader = TlvReader::new_in(data, ContainerKind::Structure);
+        let element = reader
+            .next_element()
+            .map_err(|_| Status::InvalidAction)?
+            .ok_or(Status::InvalidAction)?;
+        match resolved.attribute {
+            USER_MAXIMUM_CHARGE_CURRENT => {
+                let value = element.signed().map_err(|_| Status::ConstraintError)?;
+                if !(0..=self.hooks.circuit_capacity()).contains(&value) {
+                    return Err(Status::ConstraintError);
+                }
+                self.change(|saved| saved.user_maximum_charge_current = Some(value))
+            }
+            RANDOMIZATION_DELAY_WINDOW => {
+                let value = element.unsigned().map_err(|_| Status::ConstraintError)?;
+                let value = u32::try_from(value)
+                    .ok()
+                    .filter(|v| *v <= RANDOMIZATION_MAX)
+                    .ok_or(Status::ConstraintError)?;
+                self.change(|saved| saved.randomization_delay_window = value)
+            }
+            APPROXIMATE_EV_EFFICIENCY => {
+                let value = if element.value.is_null() {
+                    None
+                } else {
+                    let value = element.unsigned().map_err(|_| Status::ConstraintError)?;
+                    Some(u16::try_from(value).map_err(|_| Status::ConstraintError)?)
+                };
+                self.change(|saved| saved.approximate_ev_efficiency = value)
+            }
+            _ => Err(Status::UnsupportedWrite),
+        }
+    }
+
     fn invoke(
         &self,
         resolved: &ResolvedCommand<'_>,
@@ -602,22 +822,12 @@ impl<H: EvseHooks, const T: usize> ClusterHandler for EnergyEvse<'_, H, T> {
                 // §9.3.9.1.1: "If the SupplyState attribute is already Disabled, a response
                 // with status of SUCCESS SHALL be returned." Not an error — the client asked
                 // for a state it is already in.
-                let transferring = self.transferring();
-                if !self.hooks.disable() {
-                    return Err(Status::Failure.into());
-                }
-                // "the ChargingEnabledUntil and DischargingEnabledUntil attributes SHALL be
-                // set to 0x0" — zero, not null, because null means *always* enabled.
-                self.charging_until.set(Some(0));
-                self.discharging_until.set(Some(0));
-                if self.supply.get() != SupplyStateEnum::DisabledDiagnostics {
-                    self.supply.set(SupplyStateEnum::Disabled);
-                }
-                if transferring {
-                    self.record(Event::EnergyTransferStopped(
-                        EnergyTransferStoppedReasonEnum::EVSEStopped,
-                    ));
-                }
+                // "the ChargingEnabledUntil and DischargingEnabledUntil attributes SHALL be set to
+                // 0x0" — zero, not null, because null means *always* enabled.
+                self.change(|saved| {
+                    saved.charging_enabled_until = Some(0);
+                    saved.discharging_enabled_until = Some(0);
+                })?;
                 Ok(None)
             }
             ENABLE_CHARGING => {
@@ -634,15 +844,12 @@ impl<H: EvseHooks, const T: usize> ClusterHandler for EnergyEvse<'_, H, T> {
                 {
                     return Err(Status::ConstraintError.into());
                 }
-                let minimum = i64::from(decoded.minimum_charge_current);
-                let maximum = i64::from(decoded.maximum_charge_current);
-                if !self.hooks.enable_charging(minimum, maximum) {
-                    return Err(Status::Failure.into());
-                }
-                self.minimum_charge_current.set(minimum);
-                self.maximum_charge_current.set(maximum);
-                self.charging_until.set(decoded.charging_enabled_until.0);
-                self.resupply();
+                // §9.3.9.2.1: "A value in the past in this field SHALL disable the EVSE charging".
+                self.change(|saved| {
+                    saved.minimum_charge_current = decoded.minimum_charge_current;
+                    saved.maximum_charge_current = decoded.maximum_charge_current;
+                    saved.charging_enabled_until = decoded.charging_enabled_until.0;
+                })?;
                 Ok(None)
             }
             ENABLE_DISCHARGING => {
@@ -653,14 +860,10 @@ impl<H: EvseHooks, const T: usize> ClusterHandler for EnergyEvse<'_, H, T> {
                 if decoded.maximum_discharge_current < 0 {
                     return Err(Status::ConstraintError.into());
                 }
-                let maximum = i64::from(decoded.maximum_discharge_current);
-                if !self.hooks.enable_discharging(maximum) {
-                    return Err(Status::Failure.into());
-                }
-                self.maximum_discharge_current.set(maximum);
-                self.discharging_until
-                    .set(decoded.discharging_enabled_until.0);
-                self.resupply();
+                self.change(|saved| {
+                    saved.maximum_discharge_current = decoded.maximum_discharge_current;
+                    saved.discharging_enabled_until = decoded.discharging_enabled_until.0;
+                })?;
                 Ok(None)
             }
             START_DIAGNOSTICS => {
@@ -672,7 +875,8 @@ impl<H: EvseHooks, const T: usize> ClusterHandler for EnergyEvse<'_, H, T> {
                 {
                     return Err(Status::Failure.into());
                 }
-                self.supply.set(SupplyStateEnum::DisabledDiagnostics);
+                self.diagnosing.set(true);
+                self.settle();
                 Ok(None)
             }
             SET_TARGETS => {
@@ -688,11 +892,11 @@ impl<H: EvseHooks, const T: usize> ClusterHandler for EnergyEvse<'_, H, T> {
                 // day, so echoing one back would read as an instruction.
                 let full =
                     |r: crate::error::Result<()>| r.map_err(|_| StatusIb::from(Status::Failure));
-                let targets = self.targets.borrow();
+                let saved = self.saved.borrow();
                 full(w.start_structure(tag))?;
                 full(w.start_array(Tag::Context(0)))?;
                 for (index, day) in DAYS.iter().enumerate() {
-                    let Some(day_targets) = targets.get(index) else {
+                    let Some(day_targets) = saved.targets.get(index) else {
                         continue;
                     };
                     if day_targets.is_empty() {
@@ -712,10 +916,10 @@ impl<H: EvseHooks, const T: usize> ClusterHandler for EnergyEvse<'_, H, T> {
                 Ok(Some(GET_TARGETS_RESPONSE))
             }
             CLEAR_TARGETS => {
-                for day in self.targets.borrow_mut().iter_mut() {
+                for day in &mut self.saved.borrow_mut().targets {
                     day.clear();
                 }
-                self.hooks.targets_changed();
+                self.hooks.settings_changed();
                 Ok(None)
             }
             _ => Err(Status::UnsupportedCommand.into()),

@@ -35,7 +35,9 @@
 
 use crate::config::Config;
 use crate::error::{Error, ErrorCode, Result, bail};
-use crate::exchange::{EXCHANGE_IDLE_TIMEOUT, ExchangeKey, ExchangeTable, MrpParams, OnTimeout};
+use crate::exchange::{
+    EXCHANGE_IDLE_TIMEOUT, ExchangeKey, ExchangeTable, Link, MrpParams, OnTimeout,
+};
 use crate::msg::{CounterKind, CounterWindow, MessageCounter, Verdict};
 use crate::msg::{
     Destination, MessageHeader, NonceSource, ProtocolHeader, ProtocolId, SessionId, SessionType,
@@ -204,7 +206,34 @@ struct UnsecuredPeer {
     ephemeral_initiator: crate::msg::NodeId,
     /// Whether *this* node is the initiator, which decides which header field carries it.
     we_initiated: bool,
+    /// The peer's counter, so that no stranger can move it.
+    window: CounterWindow,
+    /// Whether a handshake is running on it.
+    held: bool,
+    last_used: Instant,
 }
+
+impl UnsecuredPeer {
+    const fn new(
+        ephemeral_initiator: crate::msg::NodeId,
+        we_initiated: bool,
+        now: Instant,
+    ) -> Self {
+        Self {
+            ephemeral_initiator,
+            we_initiated,
+            window: CounterWindow::new(CounterKind::Unencrypted),
+            held: false,
+            last_used: now,
+        }
+    }
+}
+
+/// How many peers without a session a node keeps apart (§4.13.2.1).
+///
+/// A PASE and a CASE this node answers, one handshake it started, and one place left for whoever
+/// comes next: a stranger can only ever take the last.
+pub const UNSECURED_CONTEXTS: usize = 4;
 
 /// A session that was evicted to make room for a new one (§4.11.1.1).
 ///
@@ -234,22 +263,8 @@ pub struct Messaging<C: Config, const S: usize = 16, const X: usize = 64> {
     exchanges: ExchangeTable<C, X>,
     /// The counter for messages sent on the unsecured session (§4.6.1.2).
     unsecured_counter: MessageCounter,
-    /// Duplicate detection for the unsecured session.
-    ///
-    /// §4.6.5 applies to unencrypted messages too, and this is the window that makes a PASE
-    /// handshake replay-resistant before any key exists.
-    unsecured_window: CounterWindow,
-    /// §4.13.2.1's Unsecured Session Context: the **Ephemeral Initiator Node ID**, and which
-    /// end of it this node is.
-    ///
-    /// "Randomly selected for each session by the initiator from the Operational Node ID range
-    /// and enclosed by initiator as Source Node ID and responder as Destination Node ID."
-    ///
-    /// One context, not a table. §4.13.2.1 allows several, keyed by ephemeral id, but a device
-    /// answers one session establishment at a time — which
-    /// [`PaseAdmission`](crate::commissioning::PaseAdmission) now enforces — and a controller
-    /// commissions one device at a time.
-    unsecured_peer: Option<UnsecuredPeer>,
+    /// §4.13.2.1's Unsecured Session Contexts, one per peer without a session.
+    unsecured: [Option<UnsecuredPeer>; UNSECURED_CONTEXTS],
     /// Whether to apply §4.9's privacy processing to outgoing secure unicast messages.
     privacy: bool,
     /// §4.10.3.1's registered protocols.
@@ -271,8 +286,7 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
             sessions: SessionTable::new(first_session_id),
             exchanges: ExchangeTable::new(first_exchange_id),
             unsecured_counter: MessageCounter::new(initial_counter),
-            unsecured_window: CounterWindow::new(CounterKind::Rollover),
-            unsecured_peer: None,
+            unsecured: [None; UNSECURED_CONTEXTS],
             privacy: false,
             protocols: Protocols::DEVICE,
         }
@@ -324,11 +338,106 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
         if !ephemeral.is_operational() {
             bail!(InvalidArgument)
         }
-        self.unsecured_peer = Some(UnsecuredPeer {
-            ephemeral_initiator: ephemeral,
-            we_initiated: true,
-        });
+        // One outgoing handshake at a time: the one before is over, or abandoned.
+        self.close_unsecured();
+        let index = self
+            .unsecured_slot()
+            .ok_or(Error::new(ErrorCode::NoSpace))?;
+        self.replace_unsecured(index, UnsecuredPeer::new(ephemeral, true, Instant::ZERO));
         Ok(())
+    }
+
+    /// The context this node opened as the initiator.
+    fn outgoing(&self) -> Option<(u8, &UnsecuredPeer)> {
+        self.contexts().find(|(_, peer)| peer.we_initiated)
+    }
+
+    fn contexts(&self) -> impl Iterator<Item = (u8, &UnsecuredPeer)> {
+        (0u8..)
+            .zip(&self.unsecured)
+            .filter_map(|(i, peer)| peer.as_ref().map(|peer| (i, peer)))
+    }
+
+    /// A free place, or that of the peer heard from longest ago with no handshake running.
+    fn unsecured_slot(&self) -> Option<u8> {
+        (0u8..)
+            .zip(&self.unsecured)
+            .find(|(_, peer)| peer.is_none())
+            .map(|(i, _)| i)
+            .or_else(|| {
+                self.contexts()
+                    .filter(|(_, peer)| !peer.held && !peer.we_initiated)
+                    .min_by_key(|(_, peer)| peer.last_used)
+                    .map(|(i, _)| i)
+            })
+    }
+
+    /// Puts `peer` in a place, with the exchanges of whoever had it closed: an exchange id is
+    /// the initiator's to choose, so the next one's could land on them.
+    fn replace_unsecured(&mut self, index: u8, peer: UnsecuredPeer) {
+        self.exchanges.close_link(Link {
+            session: SessionId::UNSECURED,
+            context: index,
+        });
+        if let Some(slot) = self.unsecured.get_mut(usize::from(index)) {
+            *slot = Some(peer);
+        }
+    }
+
+    /// Keeps the peer and exchange of a handshake from being reclaimed for a stranger, or lets
+    /// them go again.
+    pub fn hold(&mut self, exchange: ExchangeKey, held: bool) {
+        if exchange.session != SessionId::UNSECURED {
+            return;
+        }
+        if let Some(Some(peer)) = self.unsecured.get_mut(usize::from(exchange.context)) {
+            peer.held = held;
+        }
+        if let Some(open) = self.exchanges.find_mut(exchange) {
+            open.held = held;
+        }
+    }
+
+    /// Finds the context an unsecured message belongs to, or makes one (§4.13.2.1).
+    fn unsecured_context(&mut self, header: &MessageHeader, now: Instant) -> Result<u8> {
+        let found = self
+            .contexts()
+            .find(|(_, peer)| match (header.source, header.destination) {
+                (Some(source), _) => !peer.we_initiated && peer.ephemeral_initiator == source,
+                (None, Destination::Node(id)) => {
+                    peer.we_initiated && peer.ephemeral_initiator == id
+                }
+                _ => false,
+            })
+            .map(|(i, _)| i);
+        if let Some(index) = found {
+            return Ok(index);
+        }
+        // Step 1c: a message that matches nothing and names no source belongs to no session.
+        let Some(source) = header.source else {
+            bail!(NoSession)
+        };
+        let index = self
+            .unsecured_slot()
+            .ok_or(Error::new(ErrorCode::NoSpace))?;
+        self.replace_unsecured(index, UnsecuredPeer::new(source, false, now));
+        Ok(index)
+    }
+
+    /// The link an exchange this node opens goes on.
+    ///
+    /// §4.13.2.1 has the initiator enclose its Ephemeral Initiator Node ID as the Source Node ID
+    /// of every unsecured message, and the receiver discard a message with neither a source nor
+    /// a destination. So an unsecured exchange needs the context first;
+    /// [`Messaging::open_unsecured`] makes both.
+    fn outgoing_link(&self, session: SessionId) -> Result<Link> {
+        if session != SessionId::UNSECURED {
+            return Ok(session.into());
+        }
+        let Some((context, _)) = self.outgoing() else {
+            bail!(InvalidState)
+        };
+        Ok(Link { session, context })
     }
 
     /// Opens an unsecured exchange as the initiator, establishing §4.13.2.1's Unsecured Session
@@ -350,25 +459,35 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
     ) -> Result<ExchangeKey> {
         self.open_unsecured_as_initiator(crate::msg::NodeId::ephemeral(randomness))?;
         let params = self.mrp_params(SessionId::UNSECURED);
+        let link = self.outgoing_link(SessionId::UNSECURED)?;
         self.exchanges
-            .open_initiator(SessionId::UNSECURED, protocol, params, None, now)
+            .open_initiator(link, protocol, params, None, now)
     }
 
     /// Forgets the Unsecured Session Context, so the next handshake starts a new one.
     ///
     /// §4.13.2.1 requires a *new* ephemeral id per unsecured session, so a node that runs PASE
     /// and then CASE against the same peer closes the first context before opening the second.
-    pub const fn close_unsecured(&mut self) {
-        self.unsecured_peer = None;
+    pub fn close_unsecured(&mut self) {
+        let Some((context, _)) = self.outgoing() else {
+            return;
+        };
+        self.exchanges.close_link(Link {
+            session: SessionId::UNSECURED,
+            context,
+        });
+        if let Some(slot) = self.unsecured.get_mut(usize::from(context)) {
+            *slot = None;
+        }
     }
 
-    /// The Ephemeral Initiator Node ID of the current Unsecured Session Context, if there is one.
+    /// The Ephemeral Initiator Node ID of the handshake this node started, or else of the peer
+    /// heard from last.
     #[must_use]
-    pub const fn unsecured_ephemeral_id(&self) -> Option<crate::msg::NodeId> {
-        match self.unsecured_peer {
-            Some(peer) => Some(peer.ephemeral_initiator),
-            None => None,
-        }
+    pub fn unsecured_ephemeral_id(&self) -> Option<crate::msg::NodeId> {
+        self.outgoing()
+            .or_else(|| self.contexts().max_by_key(|(_, peer)| peer.last_used))
+            .map(|(_, peer)| peer.ephemeral_initiator)
     }
 
     /// The session table.
@@ -436,18 +555,21 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
         let Some(body) = body.get(..len) else {
             bail!(BufferTooSmall)
         };
-        let exchange = self.open(victim, ProtocolId::SECURE_CHANNEL, now)?;
+        // A full exchange table costs the evicted peer its report, never the new one its session.
         let framed = self
-            .send(
-                exchange,
-                crate::sc::opcode::STATUS_REPORT,
-                false,
-                body,
-                now,
-                randomness,
-                scratch,
-                out,
-            )
+            .open(victim, ProtocolId::SECURE_CHANNEL, now)
+            .and_then(|exchange| {
+                self.send(
+                    exchange,
+                    crate::sc::opcode::STATUS_REPORT,
+                    false,
+                    body,
+                    now,
+                    randomness,
+                    scratch,
+                    out,
+                )
+            })
             .map(|(n, _)| n);
         // §4.13.3.1: "remove all state associated with the session" — the exchanges on it
         // included, and including the one just used to say goodbye.
@@ -509,19 +631,7 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
         protocol: ProtocolId,
         now: Instant,
     ) -> Result<ExchangeKey> {
-        // §4.13.2.1 gives an unsecured initiator one obligation before it sends anything: an
-        // Unsecured Session Context, whose Ephemeral Initiator Node ID it "encloses as Source
-        // Node ID". Without one, [`Messaging::send`] has no id to put in the header and emits a
-        // message carrying neither a Source nor a Destination — which the specification tells
-        // the receiver to discard, and which the CHIP SDK does. The message is built, counted
-        // and dropped, and nothing anywhere says so.
-        //
-        // So an unsecured exchange is opened through [`Messaging::open_unsecured`], which
-        // establishes the context in the same call, and this door is closed rather than left
-        // to be remembered.
-        if session == SessionId::UNSECURED && self.unsecured_peer.is_none() {
-            bail!(InvalidState)
-        }
+        let link = self.outgoing_link(session)?;
         let params = self.mrp_params(session);
         // Where the peer last was, which is the only answer available and the right one: a
         // session exists because that peer authenticated itself from there. Opening with no
@@ -531,7 +641,7 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
         // different address, for a peer just rediscovered at a new one.
         let peer = self.sessions.find(session).and_then(|s| s.peer);
         self.exchanges
-            .open_initiator(session, protocol, params, peer, now)
+            .open_initiator(link, protocol, params, peer, now)
     }
 
     /// Opens an exchange to a peer this node has already found.
@@ -546,15 +656,10 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
         peer: Peer,
         now: Instant,
     ) -> Result<ExchangeKey> {
-        // The same obligation as [`Messaging::open`]: an unsecured initiator has to have
-        // §4.13.2.1's context before it sends, or its message carries no Source Node ID and the
-        // responder is told to discard it. [`Messaging::open_unsecured_to`] does both.
-        if session == SessionId::UNSECURED && self.unsecured_peer.is_none() {
-            bail!(InvalidState)
-        }
+        let link = self.outgoing_link(session)?;
         let params = self.mrp_params(session);
         self.exchanges
-            .open_initiator(session, protocol, params, Some(peer), now)
+            .open_initiator(link, protocol, params, Some(peer), now)
     }
 
     /// [`Messaging::open_unsecured`], to a peer whose address is already known.
@@ -570,8 +675,9 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
     ) -> Result<ExchangeKey> {
         self.open_unsecured_as_initiator(crate::msg::NodeId::ephemeral(randomness))?;
         let params = self.mrp_params(SessionId::UNSECURED);
+        let link = self.outgoing_link(SessionId::UNSECURED)?;
         self.exchanges
-            .open_initiator(SessionId::UNSECURED, protocol, params, Some(peer), now)
+            .open_initiator(link, protocol, params, Some(peer), now)
     }
 
     /// Where an exchange's peer is, once it is known.
@@ -657,8 +763,14 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
         };
 
         // Authenticated. Only now may any counter move.
+        let mut link = Link::from(header.session_id);
         let verdict = if header.is_unsecured() {
-            self.unsecured_window.accept(header.message_counter)
+            link.context = self.unsecured_context(&header, now)?;
+            let Some(Some(peer)) = self.unsecured.get_mut(usize::from(link.context)) else {
+                bail!(NoSession)
+            };
+            peer.last_used = now;
+            peer.window.accept(header.message_counter)
         } else {
             let session = self
                 .sessions
@@ -667,8 +779,14 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
             // Authenticated, so it is the peer and this is where it is. A node that opens an
             // exchange of its own — §8.5.3's subscription reports above all — has no other way
             // to learn the address, and an exchange with no peer sends nothing.
-            session.peer = Some(from);
-            session.accept_counter(header.message_counter, now)
+            //
+            // Only a new message says so. Anyone can send a captured one again from anywhere,
+            // and following that would send this session's reports to them.
+            let verdict = session.accept_counter(header.message_counter, now);
+            if matches!(verdict, Verdict::New) {
+                session.peer = Some(from);
+            }
+            verdict
         };
 
         let Some(payload) = buf.get(range) else {
@@ -676,64 +794,21 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
         };
         let (protocol_header, body) = ProtocolHeader::decode(payload)?;
 
-        // §4.13.2.1's context matching: "Else if the message carries a Source Node ID … Set
-        // Session Role to responder … Record the incoming message's Source Node ID as Ephemeral
-        // Initiator Node ID." Recorded here, before the exchange is routed, so that the very
-        // first reply carries it back as the Destination Node ID.
-        // §4.13.2.1 step 1c: "Else discard the message." A message that matches no context and
-        // carries no Source Node ID belongs to no session, and accepting it is what let this
-        // crate's own initiator get away with sending one — the two halves agreed with each
-        // other and disagreed with the specification.
-        if header.is_unsecured() && header.source.is_none() {
-            let addressed_to_our_context = matches!(
-                (self.unsecured_peer, header.destination),
-                (Some(peer), Destination::Node(id)) if peer.ephemeral_initiator == id
-            );
-            if !addressed_to_our_context {
-                bail!(NoSession)
-            }
-        }
-        if header.is_unsecured()
-            && let Some(source) = header.source
-            && self
-                .unsecured_peer
-                .is_none_or(|peer| peer.ephemeral_initiator != source)
-        {
-            // §4.13.2.1 matches a context by Ephemeral Initiator Node ID and creates a *new*
-            // one when no context matches. A different id is a different session — a second
-            // commissioner, or the same one returning for CASE after PASE — so the context is
-            // replaced rather than kept. Keeping the first would address every reply to a peer
-            // that has gone, which the CHIP SDK drops as belonging to no session of its own.
-            //
-            // One context at a time is the simplification here; the specification allows
-            // several. What makes it safe is that the *contents* are two header fields and a
-            // replay window, and admitting a second handshake at all is refused a layer up by
-            // `PaseAdmission`.
-            //
-            // The old context's exchanges go with it. They belong to a peer that is no longer
-            // this context's, and an exchange id is the initiator's to choose: left in place, the
-            // new initiator's first message can land on the old one's exchange — whose reply may
-            // still be awaiting an acknowledgement nobody will send — and be answered with that
-            // exchange's state, or not at all.
-            if self.unsecured_peer.is_some() {
-                self.exchanges.close_session(SessionId::UNSECURED);
-            }
-            self.unsecured_peer = Some(UnsecuredPeer {
-                ephemeral_initiator: source,
-                we_initiated: false,
-            });
-        }
-
         let duplicate = matches!(verdict, Verdict::Duplicate);
-        let key = self.route(header.session_id, &protocol_header, duplicate, now)?;
+        let key = self.route(link, &protocol_header, duplicate, now)?;
         let Some(exchange) = self.exchanges.find_mut(key) else {
             bail!(NoExchange)
         };
-        exchange.touch(now);
         // Where the reply goes, and — §4.12.4 — whether MRP runs on this exchange. A peer
-        // that moved (a Thread node changing address, say) is followed here.
-        exchange.peer = Some(from);
-        exchange.mrp.note_peer_activity(now);
+        // that moved (a Thread node changing address, say) is followed here, on the word of a
+        // new message only.
+        if !duplicate {
+            exchange.touch(now);
+            exchange.mrp.note_peer_activity(now);
+        }
+        if !duplicate || exchange.peer.is_none() {
+            exchange.peer = Some(from);
+        }
 
         // §4.12.1: an acknowledgement may ride on any message, so it is taken before the
         // message's own kind is considered.
@@ -810,14 +885,14 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
     /// cost a table entry. Without it every datagram that reaches the port allocates.
     fn route(
         &mut self,
-        session: SessionId,
+        link: Link,
         header: &ProtocolHeader,
         duplicate: bool,
         now: Instant,
     ) -> Result<ExchangeKey> {
         if let Some(exchange) =
             self.exchanges
-                .find_for_message(session, header.exchange_id, header.initiator)
+                .find_for_message(link, header.exchange_id, header.initiator)
         {
             return Ok(exchange.key);
         }
@@ -826,10 +901,10 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
         if !header.initiator {
             bail!(NoExchange)
         }
-        let params = self.mrp_params(session);
+        let params = self.mrp_params(link.session);
         if !duplicate && self.protocols.contains(header.protocol) {
             return self.exchanges.open_responder(
-                session,
+                link,
                 header.exchange_id,
                 header.protocol,
                 params,
@@ -841,7 +916,7 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
             // read its message — withholding it costs five retransmissions — but the entry
             // that carries it is closed as soon as it has been sent.
             return self.exchanges.open_ephemeral(
-                session,
+                link,
                 header.exchange_id,
                 header.protocol,
                 params,
@@ -902,7 +977,7 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
 
         let counter = self.next_counter(exchange.session, now)?;
         let written = self.frame(
-            exchange.session,
+            exchange.link(),
             counter,
             &protocol_header,
             payload,
@@ -961,7 +1036,7 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
         // protocol header alone and the scratch never needs to be larger than one.
         let mut scratch = [0u8; PROTOCOL_HEADER_MAX];
         let written = self.frame(
-            exchange.session,
+            exchange.link(),
             counter,
             &protocol_header,
             &[],
@@ -992,13 +1067,14 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
     /// Frames, and encrypts when the session is secure.
     fn frame(
         &self,
-        session: SessionId,
+        link: Link,
         counter: u32,
         protocol_header: &ProtocolHeader,
         payload: &[u8],
         scratch: &mut [u8],
         out: &mut [u8],
     ) -> Result<usize> {
+        let Link { session, context } = link;
         // §4.8's AEAD needs the protocol header and the payload contiguous before it can
         // encrypt them, and this is where they are joined. The buffer is the caller's
         // because its size is the *transport's*: a datagram node needs
@@ -1023,7 +1099,8 @@ impl<C: Config, const S: usize, const X: usize> Messaging<C, S, X> {
             // Node ID and responder as Destination Node ID". Which field it goes in is decided
             // by which end of the context this node is, and a message carrying neither is one
             // the peer cannot associate with any session — the CHIP SDK drops it outright.
-            let (source, destination) = match self.unsecured_peer {
+            let peer = self.unsecured.get(usize::from(context)).copied().flatten();
+            let (source, destination) = match peer {
                 Some(peer) if peer.we_initiated => {
                     (Some(peer.ephemeral_initiator), Destination::None)
                 }
@@ -1316,8 +1393,6 @@ mod tests {
     /// as many times as its session table is long, and never again.
     #[test]
     fn a_full_session_table_evicts_the_least_recently_used_session() {
-        // Filled from the table's own capacity, so the test stays about *fullness* rather than
-        // about a number that used to be the capacity.
         const CAP: u16 = SessionTable::<DefaultConfig, 16>::TOTAL as u16;
         let mut node = Node::new(1, 100, 7);
         let mut scratch = [0u8; 512];
@@ -1494,15 +1569,14 @@ mod tests {
 
     /// The exhaustion attack, and the shape CVE-2024-3297 had: every unsecured message with
     /// the **I** flag opens an exchange (§4.10.5.2), so a stranger who varies the exchange id
-    /// fills the table. Without reclamation the node can never open another exchange — which
-    /// means it can never establish another session, PASE or CASE, for the rest of its uptime.
+    /// could fill the table, and a node that cannot open an exchange can never establish a
+    /// session.
     #[test]
-    fn a_stranger_cannot_fill_the_exchange_table_for_good() {
+    fn a_stranger_cannot_fill_the_exchange_table() {
+        use crate::exchange::UNSECURED_EXCHANGES;
+        const CAP: u16 = ExchangeTable::<DefaultConfig, 64>::TOTAL as u16;
         let mut node = Node::new(2, 200, 9);
         let mut wire = [0u8; 512];
-
-        // The whole table, from the table rather than from a literal.
-        const CAP: u16 = ExchangeTable::<DefaultConfig, 64>::TOTAL as u16;
         for id in 0..CAP {
             let len = stranger_datagram(
                 id,
@@ -1513,65 +1587,18 @@ mod tests {
             );
             let _ = node.receive(&mut wire[..len], PEER, at(0));
         }
-        assert_eq!(
-            node.exchanges().len(),
-            usize::from(CAP),
-            "the table is full"
-        );
+        assert_eq!(node.exchanges().len(), UNSECURED_EXCHANGES);
 
-        // A legitimate peer arrives while the attacker's entries are still fresh, and is
-        // refused — which is correct, and is why the entries must not be permanent.
+        // Somebody else is answered while every one of them is still fresh.
         let len = stranger_datagram(CAP + 1, ProtocolId::SECURE_CHANNEL, true, 900, &mut wire);
-        assert!(node.receive(&mut wire[..len], PEER, at(1)).is_err());
+        assert!(node.receive(&mut wire[..len], PEER, at(1)).is_ok());
 
-        // A minute later nothing has happened on any of them, so they go.
         assert!(
             node.wake_at().is_some(),
             "the node knows it has something to reclaim"
         );
-        node.poll(at(61_000), 0);
+        node.poll(at(61_001), 0);
         assert_eq!(node.exchanges().len(), 0, "every abandoned entry reclaimed");
-
-        // ...and the node answers again.
-        let len = stranger_datagram(901, ProtocolId::SECURE_CHANNEL, true, 901, &mut wire);
-        assert!(
-            node.receive(&mut wire[..len], PEER, at(62_000)).is_ok(),
-            "a node that cannot open an exchange can never establish a session again"
-        );
-    }
-
-    /// Reclaiming on the timer is not enough on its own: a node whose timers are slow, or
-    /// which is simply busy, must still not be refusing legitimate peers on behalf of entries
-    /// that expired long ago.
-    #[test]
-    fn a_full_table_reclaims_before_refusing() {
-        const FULL: usize = ExchangeTable::<DefaultConfig, 64>::TOTAL;
-        let mut node = Node::new(2, 200, 9);
-        let mut wire = [0u8; 512];
-        for id in 0..FULL as u16 {
-            let len = stranger_datagram(
-                id,
-                ProtocolId::SECURE_CHANNEL,
-                true,
-                u32::from(id) + 1,
-                &mut wire,
-            );
-            let _ = node.receive(&mut wire[..len], PEER, at(0));
-        }
-        assert_eq!(node.exchanges().len(), FULL);
-
-        // No `poll` in between — the pressure itself is the trigger.
-        let len = stranger_datagram(
-            FULL as u16 + 1,
-            ProtocolId::SECURE_CHANNEL,
-            true,
-            900,
-            &mut wire,
-        );
-        assert!(
-            node.receive(&mut wire[..len], PEER, at(61_000)).is_ok(),
-            "the entry that would have refused this one had been idle for a minute"
-        );
     }
 
     /// §4.10.5.2 rule 1: "has a registered Protocol ID". An unregistered protocol is not
@@ -1770,7 +1797,7 @@ mod tests {
             assert_eq!(
                 responder.unsecured_ephemeral_id(),
                 Some(ephemeral),
-                "the newest initiator owns the context"
+                "each initiator has a context"
             );
 
             let mut back = [0u8; 512];

@@ -23,9 +23,12 @@
 //! # Reading is hostile-input territory
 //!
 //! A compression pointer can point anywhere, including backwards into itself — the classic
-//! decompression loop. [`Name`] follows pointers with a hard bound and refuses any pointer
-//! that does not point strictly backwards, which makes a cycle impossible rather than merely
-//! bounded.
+//! decompression loop. [`Name`] refuses any pointer that does not point strictly backwards,
+//! which makes a cycle impossible rather than merely bounded.
+//!
+//! A name that was read stays in the message: [`Name`] is where it starts, and comparing walks
+//! it. Any name RFC 1035 allows can therefore be read, however many labels it has. A query for
+//! this node often shares its message with questions about somebody else's names.
 
 use heapless::Vec;
 
@@ -111,11 +114,8 @@ pub const UNICAST_RESPONSE: u16 = 0x8000;
 /// The longest label RFC 1035 §2.3.4 admits.
 pub const LABEL_MAX: usize = 63;
 
-/// How many labels a name may have here.
-///
-/// `<instance>._matterc._udp.local.` is four. Eight leaves room for a subtype's extra
-/// `_S3._sub`, and refuses anything a Matter responder would never emit.
-pub const LABELS_MAX: usize = 8;
+/// The longest name, counting each label's length octet and the root's (RFC 1035 §2.3.4).
+pub const NAME_MAX: usize = 255;
 
 /// How many compression pointers may be followed before the message is declared malformed.
 ///
@@ -123,136 +123,139 @@ pub const LABELS_MAX: usize = 8;
 /// *work* a hostile message can cause.
 const POINTER_LIMIT: usize = 16;
 
-/// A domain name, as the sequence of labels it is on the wire.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Name {
-    labels: Vec<Vec<u8, LABEL_MAX>, LABELS_MAX>,
+/// A domain name inside a message.
+///
+/// Two names are equal when their labels are, ignoring case: RFC 1035 §2.3.3, which RFC 6762 §16
+/// repeats for Multicast DNS. A responder that compared bytes would miss a query for
+/// `_MATTERC._UDP.local.`, which a querier may send.
+#[derive(Clone, Copy)]
+pub struct Name<'a> {
+    buf: &'a [u8],
+    at: usize,
 }
 
-impl Name {
-    /// An empty name — the root.
-    #[must_use]
-    pub const fn root() -> Self {
-        Self { labels: Vec::new() }
-    }
-
-    /// A name from its labels.
-    pub fn from_labels(labels: &[&[u8]]) -> Result<Self> {
-        let mut name = Self::root();
-        for label in labels {
-            name.push(label)?;
+impl<'a> Name<'a> {
+    /// Reads the name at `at`, following compression pointers.
+    ///
+    /// Returns the name and the offset just past it *in the original stream* — which is not
+    /// where the name ended if a pointer was followed.
+    pub fn decode(buf: &'a [u8], at: usize) -> Result<(Self, usize)> {
+        let mut labels = Labels::new(buf, at);
+        let mut length = 1usize;
+        while let Some(label) = labels.advance()? {
+            // The label and its length octet.
+            length = length.saturating_add(label.len()).saturating_add(1);
+            if length > NAME_MAX {
+                bail!(DnsMalformed)
+            }
         }
-        Ok(name)
-    }
-
-    /// A name from its labels, given as strings.
-    pub fn from_strs(labels: &[&str]) -> Result<Self> {
-        let mut name = Self::root();
-        for label in labels {
-            name.push(label.as_bytes())?;
-        }
-        Ok(name)
-    }
-
-    /// Appends a label.
-    pub fn push(&mut self, label: &[u8]) -> Result<()> {
-        if label.is_empty() || label.len() > LABEL_MAX {
-            bail!(InvalidArgument)
-        }
-        let stored = Vec::from_slice(label).map_err(|_| Error::new(ErrorCode::NoSpace))?;
-        self.labels
-            .push(stored)
-            .map_err(|_| Error::new(ErrorCode::NoSpace))
+        Ok((Self { buf, at }, labels.end.unwrap_or(labels.cursor)))
     }
 
     /// The labels, outermost first.
-    pub fn labels(&self) -> impl Iterator<Item = &[u8]> {
-        self.labels.iter().map(|label| label.as_slice())
+    pub fn labels(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        let mut labels = Labels::new(self.buf, self.at);
+        // `decode` walked it once, so there is no error left to meet.
+        core::iter::from_fn(move || labels.advance().ok().flatten())
     }
 
-    /// How many labels the name has.
+    /// Whether this is the name with these labels, ignoring case.
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.labels.len()
+    pub fn is(&self, labels: &[&str]) -> bool {
+        self.labels()
+            .map(Some)
+            .chain(core::iter::once(None))
+            .zip(labels.iter().map(Some).chain(core::iter::once(None)))
+            .all(|pair| match pair {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b.as_bytes()),
+                (None, None) => true,
+                _ => false,
+            })
+    }
+}
+
+impl PartialEq for Name<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        let mut theirs = other.labels();
+        self.labels()
+            .all(|a| theirs.next().is_some_and(|b| a.eq_ignore_ascii_case(b)))
+            && theirs.next().is_none()
+    }
+}
+
+impl Eq for Name<'_> {}
+
+impl core::fmt::Display for Name<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for label in self.labels() {
+            for octet in label {
+                write!(f, "{}", core::ascii::escape_default(*octet))?;
+            }
+            f.write_str(".")?;
+        }
+        Ok(())
+    }
+}
+
+impl core::fmt::Debug for Name<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(self, f)
+    }
+}
+
+/// Walks a name label by label.
+struct Labels<'a> {
+    buf: &'a [u8],
+    cursor: usize,
+    /// Where the name ends in the stream, once a pointer has left it.
+    end: Option<usize>,
+    jumps: usize,
+}
+
+impl<'a> Labels<'a> {
+    const fn new(buf: &'a [u8], at: usize) -> Self {
+        Self {
+            buf,
+            cursor: at,
+            end: None,
+            jumps: 0,
+        }
     }
 
-    /// Whether this is the root name.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.labels.is_empty()
-    }
-
-    /// Whether two names are the same.
-    ///
-    /// **Case-insensitively**, because DNS is: RFC 1035 §2.3.3, and RFC 6762 §16 repeats it
-    /// for Multicast DNS. A responder that compared bytes would miss a query for
-    /// `_MATTERC._UDP.local.` — which a conforming querier is entitled to send, and which some
-    /// stacks do send.
-    #[must_use]
-    pub fn eq_ignore_case(&self, other: &Self) -> bool {
-        self.len() == other.len()
-            && self
-                .labels()
-                .zip(other.labels())
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    }
-
-    /// Whether this name matches `labels`, case-insensitively.
-    #[must_use]
-    pub fn matches(&self, labels: &[&[u8]]) -> bool {
-        self.len() == labels.len()
-            && self
-                .labels()
-                .zip(labels.iter())
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    }
-
-    /// Reads a name from `buf` starting at `at`, following compression pointers.
-    ///
-    /// Returns the name and the offset just past it *in the original stream* — which is not
-    /// where the name ended if a pointer was followed, so the two are tracked separately.
-    pub fn decode(buf: &[u8], at: usize) -> Result<(Self, usize)> {
-        let mut name = Self::root();
-        let mut cursor = at;
-        let mut end: Option<usize> = None;
-        let mut jumps = 0usize;
-
+    /// The next label, or `None` at the root.
+    fn advance(&mut self) -> Result<Option<&'a [u8]>> {
         loop {
-            let length = *buf.get(cursor).ok_or_else(truncated)?;
+            let length = *self.buf.get(self.cursor).ok_or_else(truncated)?;
+            let next = self.cursor.checked_add(1).ok_or_else(malformed)?;
             match length & 0xC0 {
+                0x00 if length == 0 => {
+                    self.cursor = next;
+                    return Ok(None);
+                }
                 0x00 => {
-                    let next = cursor.checked_add(1).ok_or_else(malformed)?;
-                    if length == 0 {
-                        // The root label ends the name.
-                        return Ok((name, end.unwrap_or(next)));
-                    }
                     let stop = next
                         .checked_add(usize::from(length))
                         .ok_or_else(malformed)?;
-                    let label = buf.get(next..stop).ok_or_else(truncated)?;
-                    name.push(label)?;
-                    cursor = stop;
+                    let label = self.buf.get(next..stop).ok_or_else(truncated)?;
+                    self.cursor = stop;
+                    return Ok(Some(label));
                 }
                 0xC0 => {
                     // RFC 1035 §4.1.4: a two-octet pointer, fourteen bits of offset.
-                    let low = *buf
-                        .get(cursor.checked_add(1).ok_or_else(malformed)?)
-                        .ok_or_else(truncated)?;
+                    let low = *self.buf.get(next).ok_or_else(truncated)?;
                     let target = (usize::from(length & 0x3F) << 8) | usize::from(low);
-                    // A pointer must go strictly backwards. That is not merely conventional —
-                    // it is what makes a decompression loop impossible rather than merely
-                    // bounded, because each jump reaches a strictly smaller offset.
-                    if target >= cursor {
+                    // Each jump has to reach a smaller offset, so there is no loop to be in.
+                    if target >= self.cursor {
                         bail!(DnsMalformed)
                     }
-                    jumps = jumps.saturating_add(1);
-                    if jumps > POINTER_LIMIT {
+                    self.jumps = self.jumps.saturating_add(1);
+                    if self.jumps > POINTER_LIMIT {
                         bail!(DnsMalformed)
                     }
-                    if end.is_none() {
-                        end = Some(cursor.checked_add(2).ok_or_else(malformed)?);
+                    if self.end.is_none() {
+                        self.end = Some(next.checked_add(1).ok_or_else(malformed)?);
                     }
-                    cursor = target;
+                    self.cursor = target;
                 }
                 // 0x40 and 0x80 are reserved (RFC 6891 retired the one that used 0x40).
                 _ => bail!(DnsMalformed),
@@ -311,34 +314,6 @@ pub enum RecordData<'a> {
 }
 
 impl RecordData<'_> {
-    /// Writes the RDATA **uncompressed**, as RFC 6762 §8.2's tiebreak compares it.
-    ///
-    /// "In the case of resource records containing rdata that is subject to name compression,
-    /// the names MUST be uncompressed before comparison. (The details of how a particular name
-    /// is compressed is an artifact of how and where the record is written into the DNS
-    /// message; it is not an intrinsic property of the resource record itself.)" Comparing the
-    /// bytes as they appear in a message would make the winner depend on which record happened
-    /// to be written first.
-    ///
-    /// [`RDATA_MAX`] is always enough.
-    pub fn write_rdata<'b>(&self, buf: &'b mut [u8]) -> Result<&'b [u8]> {
-        let mut cursor = Cursor::new(buf);
-        match self {
-            Self::Ptr(target) => cursor.put_labels(target.iter().map(|l| l.as_bytes()))?,
-            Self::Srv { port, target } => {
-                // Matter always uses priority 0 and weight 0 (§4.3.1.14).
-                cursor.put_u16(0)?;
-                cursor.put_u16(0)?;
-                cursor.put_u16(*port)?;
-                cursor.put_labels(target.iter().map(|l| l.as_bytes()))?;
-            }
-            Self::Txt(bytes) => cursor.put(bytes)?,
-            Self::Aaaa(address) => cursor.put(address)?,
-            Self::A(address) => cursor.put(address)?,
-        }
-        cursor.finish()
-    }
-
     /// The record type this data belongs to.
     #[must_use]
     pub const fn kind(&self) -> RecordType {
@@ -352,59 +327,11 @@ impl RecordData<'_> {
     }
 }
 
-/// The longest RDATA this crate writes uncompressed: an SRV's six fixed octets plus a name.
+/// How many name suffixes a writer remembers for compression.
 ///
-/// A name is at most [`LABELS_MAX`] labels of [`LABEL_MAX`] octets, each with a length octet,
-/// plus the root.
-pub const RDATA_MAX: usize = 6 + LABELS_MAX * (LABEL_MAX + 1) + 1;
-
-/// Writes bytes into a fixed buffer, refusing rather than truncating.
-struct Cursor<'a> {
-    buf: &'a mut [u8],
-    at: usize,
-}
-
-impl<'a> Cursor<'a> {
-    const fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, at: 0 }
-    }
-
-    fn put(&mut self, bytes: &[u8]) -> Result<()> {
-        let end = self.at.checked_add(bytes.len()).ok_or_else(no_space)?;
-        let slot = self.buf.get_mut(self.at..end).ok_or_else(no_space)?;
-        slot.copy_from_slice(bytes);
-        self.at = end;
-        Ok(())
-    }
-
-    fn put_u16(&mut self, value: u16) -> Result<()> {
-        self.put(&value.to_be_bytes())
-    }
-
-    /// An uncompressed name: each label length-prefixed, terminated by the root's zero octet.
-    fn put_labels<'l>(&mut self, labels: impl Iterator<Item = &'l [u8]>) -> Result<()> {
-        for label in labels {
-            let length = u8::try_from(label.len()).map_err(|_| Error::new(ErrorCode::NoSpace))?;
-            if usize::from(length) > LABEL_MAX {
-                bail!(NoSpace)
-            }
-            self.put(&[length])?;
-            self.put(label)?;
-        }
-        self.put(&[0])
-    }
-
-    fn finish(self) -> Result<&'a [u8]> {
-        self.buf.get(..self.at).ok_or_else(no_space)
-    }
-}
-
-/// How many distinct names a writer remembers for compression.
-///
-/// A Matter response has an instance name, a service name, a domain, a host name and up to
-/// five subtype names — and compression only pays for a name that repeats, which in practice
-/// is the last three. Sixteen is comfortably more than enough and costs a few hundred bytes of
-/// stack.
+/// Compression only pays for a suffix that repeats: the domain, the service, the host and the
+/// instance. One that is not remembered is written out again, which costs octets and nothing
+/// else.
 const COMPRESSION_SLOTS: usize = 16;
 
 /// Writes a DNS message, compressing names as it goes.
@@ -439,6 +366,25 @@ impl<'a, 'n> DnsWriter<'a, 'n> {
         Ok(writer)
     }
 
+    /// Repeats the questions of `query`, which RFC 6762 §6.7 asks of a legacy response.
+    ///
+    /// They go where they were, directly after the header, so a pointer between them still
+    /// points at the same thing.
+    pub fn repeat_questions(&mut self, query: &[u8]) -> Result<()> {
+        if self.at != HEADER_LEN {
+            bail!(InvalidState)
+        }
+        let end = ResourceRecords::decode(query)?.at;
+        self.bytes(query.get(HEADER_LEN..end).ok_or_else(truncated)?)?;
+        if let (Some(slot), Some(&[high, low])) = (
+            self.counts.get_mut(0),
+            query.get(4..6).and_then(|n| n.first_chunk()),
+        ) {
+            *slot = u16::from_be_bytes([high, low]);
+        }
+        Ok(())
+    }
+
     /// Writes a question.
     ///
     /// Questions come before answers; a writer that has already written an answer refuses,
@@ -458,21 +404,15 @@ impl<'a, 'n> DnsWriter<'a, 'n> {
     }
 
     /// Writes a record into the Answer section.
+    ///
+    /// One that does not fit is an error that leaves the message as it was.
     pub fn answer(&mut self, record: &Record<'n>) -> Result<()> {
+        // The sections follow each other on the wire.
+        if self.counts.get(3).copied().unwrap_or(0) != 0 {
+            bail!(InvalidState)
+        }
         self.record(record)?;
         self.bump(1)
-    }
-
-    /// Writes a record into the Authority section.
-    ///
-    /// RFC 6762 §8.2: a probe query "populates the query message's Authority Section with the
-    /// record or records with the rdata that it would be proposing to use, should its probing
-    /// be successful … for tiebreaking to work correctly in all cases, the Authority Section
-    /// must contain *all* the records and proposed rdata being probed for uniqueness". It is
-    /// also what lets a receiver tell a probe from an ordinary query (§6).
-    pub fn authority(&mut self, record: &Record<'n>) -> Result<()> {
-        self.record(record)?;
-        self.bump(2)
     }
 
     /// Writes a record into the Additional section.
@@ -480,6 +420,8 @@ impl<'a, 'n> DnsWriter<'a, 'n> {
     /// RFC 6762 §6.2: a responder "SHOULD include in the Additional Section" the records a
     /// querier will need next — the SRV and TXT for a PTR it answered, the AAAA for an SRV.
     /// Doing so is what turns a three-round-trip discovery into one.
+    ///
+    /// One that does not fit is an error that leaves the message as it was.
     pub fn additional(&mut self, record: &Record<'n>) -> Result<()> {
         self.record(record)?;
         self.bump(3)
@@ -522,6 +464,16 @@ impl<'a, 'n> DnsWriter<'a, 'n> {
     }
 
     fn record(&mut self, record: &Record<'n>) -> Result<()> {
+        let (at, seen) = (self.at, self.seen.len());
+        let written = self.try_record(record);
+        if written.is_err() {
+            self.at = at;
+            self.seen.truncate(seen);
+        }
+        written
+    }
+
+    fn try_record(&mut self, record: &Record<'n>) -> Result<()> {
         self.name(record.name)?;
         self.u16(record.data.kind().value())?;
         self.u16(if record.cache_flush {
@@ -644,10 +596,10 @@ fn no_space() -> Error {
 }
 
 /// One question read from a message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Question {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Question<'a> {
     /// The name asked about.
-    pub name: Name,
+    pub name: Name<'a>,
     /// The type asked for. `ANY` is ordinary in Multicast DNS.
     pub kind: RecordType,
     /// RFC 6762 §5.4's unicast-response bit.
@@ -656,8 +608,8 @@ pub struct Question {
 
 /// Reads the questions from a DNS message.
 ///
-/// Only the questions: a responder has no use for another responder's answers beyond RFC
-/// 6762 §7.1's known-answer suppression, which needs a cache this module does not have.
+/// The records after them — the answers the querier already knows — are
+/// [`ResourceRecords`]'s.
 #[derive(Debug, Clone)]
 pub struct Questions<'a> {
     buf: &'a [u8],
@@ -699,8 +651,17 @@ impl<'a> Questions<'a> {
     }
 }
 
-impl Iterator for Questions<'_> {
-    type Item = Result<Question>;
+impl Questions<'_> {
+    /// Whether this is a probe (RFC 6762 §8.1): a query with a proposed record in its Authority
+    /// Section, from a node about to use the name it asks for.
+    #[must_use]
+    pub fn is_probe(&self) -> bool {
+        !self.is_response() && self.buf.get(8..10).is_some_and(|count| count != [0, 0])
+    }
+}
+
+impl<'a> Iterator for Questions<'a> {
+    type Item = Result<Question<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.left == 0 {
@@ -711,8 +672,8 @@ impl Iterator for Questions<'_> {
     }
 }
 
-impl Questions<'_> {
-    fn read(&mut self) -> Result<Question> {
+impl<'a> Questions<'a> {
+    fn read(&mut self) -> Result<Question<'a>> {
         let (name, after) = Name::decode(self.buf, self.at)?;
         let kind_at = after;
         let class_at = kind_at.checked_add(2).ok_or_else(malformed)?;
@@ -749,17 +710,12 @@ impl Questions<'_> {
 }
 
 /// Which section of a message a record was read from.
-///
-/// It matters: RFC 6762 §8.2's tiebreaker records live in the **Authority** section and are a
-/// *proposal*, while a conflicting record in any other section is a *claim* — §9's conflict
-/// resolution and §8.2's tiebreak are different rules with different outcomes, and telling
-/// them apart starts here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Section {
     /// Answer — what the message asserts.
     Answer,
-    /// Authority — for a probe query, the rdata the prober proposes to use (§8.2).
+    /// Authority — for a probe query, the records the prober wants to own (RFC 6762 §8.2).
     Authority,
     /// Additional — what the sender thinks the receiver will want next (§6.2).
     Additional,
@@ -767,20 +723,15 @@ pub enum Section {
 
 /// One resource record read from a message.
 ///
-/// The RDATA is borrowed from the message, and a name inside it — a PTR's target, an SRV's
-/// host — has already been decompressed into a [`Name`], because a pointer is meaningless
-/// once separated from the message it points into.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Everything is borrowed from the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadRecord<'a> {
     /// Which section the record came from.
     pub section: Section,
     /// The record class, with RFC 6762 §10.2's cache-flush bit masked off.
-    ///
-    /// §8.2 compares "the record class (excluding the cache-flush bit …)" first, so the bit has
-    /// to be gone before a comparison rather than after it.
     pub class: u16,
     /// The owner name.
-    pub name: Name,
+    pub name: Name<'a>,
     /// The record type, or `None` for one this crate does not model.
     ///
     /// Not an error: "Nodes SHALL silently ignore TXT record keys that they do not recognize"
@@ -796,16 +747,16 @@ pub struct ReadRecord<'a> {
 }
 
 /// The decoded RDATA of a read record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadData<'a> {
-    /// `PTR` — the target name, decompressed.
-    Ptr(Name),
-    /// `SRV` — the port and the target host, decompressed.
+    /// `PTR` — the target name.
+    Ptr(Name<'a>),
+    /// `SRV` — the port and the target host.
     Srv {
         /// The advertised port.
         port: u16,
         /// The target host name.
-        target: Name,
+        target: Name<'a>,
     },
     /// `TXT` — the raw key/value strings, to be read with
     /// [`TxtReader`](crate::discovery::txt::TxtReader).
@@ -814,32 +765,6 @@ pub enum ReadData<'a> {
     Aaaa([u8; 16]),
     /// `A` — an IPv4 address. Matter "does not use IPv4"; a reader still has to step over one.
     A([u8; 4]),
-}
-
-impl ReadData<'_> {
-    /// Writes the RDATA **uncompressed**, the form RFC 6762 §8.2's tiebreak compares.
-    ///
-    /// The mirror of [`RecordData::write_rdata`], for a record that arrived on the wire: the
-    /// names here were decompressed on decode, so this re-serialises them in the canonical
-    /// form both sides of a tiebreak must be in.
-    ///
-    /// [`RDATA_MAX`] is always enough.
-    pub fn write_rdata<'b>(&self, buf: &'b mut [u8]) -> Result<&'b [u8]> {
-        let mut cursor = Cursor::new(buf);
-        match self {
-            Self::Ptr(target) => cursor.put_labels(target.labels())?,
-            Self::Srv { port, target } => {
-                cursor.put_u16(0)?;
-                cursor.put_u16(0)?;
-                cursor.put_u16(*port)?;
-                cursor.put_labels(target.labels())?;
-            }
-            Self::Txt(bytes) => cursor.put(bytes)?,
-            Self::Aaaa(address) => cursor.put(address)?,
-            Self::A(address) => cursor.put(address)?,
-        }
-        cursor.finish()
-    }
 }
 
 /// Reads the resource records of a message, in wire order across all three sections.
@@ -894,11 +819,8 @@ impl<'a> ResourceRecords<'a> {
 
     /// Only the records of one section.
     ///
-    /// Errors are **kept**, not filtered out. A caller reading the Authority section of a
-    /// hostile message to tiebreak against it must be able to tell "there was no tiebreaker"
-    /// from "the message was malformed"; silently dropping the error turns the second into the
-    /// first, and the second is the one where a name gets claimed that should not have been.
-    /// The underlying iteration stops at its first error, so at most one arrives.
+    /// Errors are **kept**, not filtered out, so "there is none" and "the message is malformed"
+    /// stay different answers. The iteration stops at its first error, so at most one arrives.
     pub fn section(self, section: Section) -> impl Iterator<Item = Result<ReadRecord<'a>>> {
         self.filter(move |record| !matches!(record, Ok(record) if record.section != section))
     }

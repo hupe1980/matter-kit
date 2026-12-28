@@ -409,9 +409,6 @@ pub struct Fabric {
     pub root_public_key: PublicKey,
     /// The eight-octet name the fabric goes by in DNS-SD. Derived, not stored on the wire.
     pub compressed: CompressedFabricId,
-    /// The Identity Protection Key — the operational group key of key set 0. Derived from
-    /// the `IPKValue` of `AddNOC`, which is *not* itself retained.
-    pub ipk: SymmetricKey,
     /// The `AdminVendorID` of the administrator that commissioned this fabric. §11.18.4.5
     /// warns clients to "consider the VendorID field value to be untrustworthy" until the
     /// verification procedure has run against it.
@@ -430,15 +427,14 @@ pub struct Fabric {
 }
 
 impl Fabric {
-    /// Builds a fabric entry, deriving the compressed identifier and the IPK.
+    /// Builds a fabric entry, deriving the compressed identifier.
     ///
-    /// `ipk_epoch_key` is the value that arrives in `AddNOC`'s `IPKValue` field. What is
-    /// kept is the *operational* key derived from it, because that is what every later
-    /// computation uses and the epoch key has no further purpose here.
+    /// The Identity Protection Key is not part of it: that is group key set 0, which an
+    /// administrator rotates, so it lives with the other key sets
+    /// ([`GroupKeys::ipks`](crate::group::GroupKeys::ipks)).
     pub fn new(
         index: FabricIndex,
         identity: FabricIdentity,
-        ipk_epoch_key: &SymmetricKey,
         operational_key: KeyHandle,
         credentials: Credentials,
     ) -> Result<Self> {
@@ -466,14 +462,12 @@ impl Fabric {
             bail!(InvalidArgument)
         }
         let compressed = compressed_fabric_id(&root_public_key, fabric_id)?;
-        let ipk = operational_group_key(ipk_epoch_key, compressed)?;
         Ok(Self {
             index,
             fabric_id,
             node_id,
             root_public_key,
             compressed,
-            ipk,
             admin_vendor_id,
             label: String::new(),
             operational_key,
@@ -482,7 +476,7 @@ impl Fabric {
         })
     }
 
-    /// Sets the user-visible label — `UpdateFabricLabel` (§11.18.6.9).
+    /// Sets the user-visible label — `UpdateFabricLabel` (§11.18.6.11).
     ///
     /// Returns [`ErrorCode::InvalidArgument`] for a label longer than
     /// [`FABRIC_LABEL_MAX`], which is the `CONSTRAINT_ERROR` that command answers with.
@@ -536,14 +530,15 @@ impl Fabric {
         )
     }
 
-    /// The destination identifier a peer computes to reach *this* node on *this* fabric —
-    /// §4.14.2.3.5's `candidateDestinationId`.
+    /// The destination identifier a peer holding `ipk` computes to reach *this* node on *this*
+    /// fabric — §4.14.2.3.5's `candidateDestinationId`.
     pub fn destination_identifier(
         &self,
+        ipk: &SymmetricKey,
         initiator_random: &[u8; INITIATOR_RANDOM_LEN],
     ) -> Result<[u8; HASH_LEN_BYTES]> {
         destination_identifier(
-            &self.ipk,
+            ipk,
             initiator_random,
             &self.root_public_key,
             self.fabric_id,
@@ -703,18 +698,27 @@ impl<C: Config, const N: usize> FabricTable<C, N> {
     /// and SHALL generate a candidateDestinationId … The responder SHALL verify that the
     /// incoming destinationId matches one of the candidateDestinationId generated above."
     ///
+    /// `ipks` gives a fabric's Identity Protection Keys
+    /// ([`GroupKeys::ipks`](crate::group::GroupKeys::ipks)), several while one is being rotated:
+    /// "several IPK Epoch Keys may be installed, requiring several candidateDestinationId to be
+    /// computed, one per available IPK Operational Key, per NOC". The one that matched comes
+    /// back with the fabric, because the rest of the handshake is keyed with it.
+    ///
     /// Every fabric is tried and the comparison is constant-time, so neither the number of
     /// iterations nor their duration tells an unauthenticated peer how close its guess was.
-    pub fn find_by_destination_identifier(
+    pub fn find_by_destination_identifier<const K: usize>(
         &self,
         initiator_random: &[u8; INITIATOR_RANDOM_LEN],
         destination_id: &[u8; HASH_LEN_BYTES],
-    ) -> Result<Option<&Fabric>> {
+        ipks: impl Fn(&Fabric) -> Vec<SymmetricKey, K>,
+    ) -> Result<Option<(&Fabric, SymmetricKey)>> {
         let mut found = None;
         for fabric in &self.fabrics {
-            let candidate = fabric.destination_identifier(initiator_random)?;
-            if ct_eq(&candidate, destination_id) {
-                found = Some(fabric);
+            for ipk in ipks(fabric) {
+                let candidate = fabric.destination_identifier(&ipk, initiator_random)?;
+                if ct_eq(&candidate, destination_id) {
+                    found = Some((fabric, ipk));
+                }
             }
         }
         Ok(found)
@@ -832,7 +836,6 @@ mod tests {
                 root_public_key: root_key(),
                 admin_vendor_id: VendorId(0xFFF1),
             },
-            &SymmetricKey::new(IPK_EPOCH),
             KeyHandle(u32::from(index)),
             example_credentials(),
         )
@@ -840,13 +843,9 @@ mod tests {
     }
 
     #[test]
-    fn a_fabric_derives_both_values_on_construction() {
+    fn a_fabric_derives_its_compressed_identifier() {
         let fabric = example_fabric(1, 0xCD55_44AA_7B13_EF14);
         assert_eq!(fabric.compressed, CompressedFabricId(0x87E1_B004_E235_A130));
-        assert_eq!(
-            fabric.ipk.as_bytes(),
-            &hex!("9bc61cd9c62a2df6d64dfcaa9dc472d4")
-        );
         assert_eq!(fabric.label.as_str(), "", "§11.18.4.5's fallback");
     }
 
@@ -864,7 +863,6 @@ mod tests {
 
     #[test]
     fn a_fabric_refuses_the_identities_6_5_6_3_forbids() {
-        let key = SymmetricKey::new([0; 16]);
         let cases = [
             ("fabric id 0", FabricIndex(1), FabricId(0), NodeId(1)),
             (
@@ -889,7 +887,6 @@ mod tests {
                     root_public_key: root_key(),
                     admin_vendor_id: VendorId(1),
                 },
-                &key,
                 KeyHandle(1),
                 example_credentials(),
             );
@@ -986,25 +983,31 @@ mod tests {
         for i in 1..=3u8 {
             t.insert(example_fabric(i, u64::from(i))).expect("insert");
         }
+        let ipk = |fabric: &Fabric| SymmetricKey::new([fabric.index.0; 16]);
+        let ipks = |fabric: &Fabric| {
+            let mut keys = heapless::Vec::<_, 3>::new();
+            keys.push(ipk(fabric)).expect("room");
+            keys
+        };
         let random = [0x42u8; INITIATOR_RANDOM_LEN];
 
         for i in 1..=3u8 {
-            let id = t
-                .find(FabricIndex(i))
-                .expect("fabric")
-                .destination_identifier(&random)
+            let fabric = t.find(FabricIndex(i)).expect("fabric");
+            let id = fabric
+                .destination_identifier(&ipk(fabric), &random)
                 .expect("id");
-            let found = t
-                .find_by_destination_identifier(&random, &id)
+            let (found, used) = t
+                .find_by_destination_identifier(&random, &id, ipks)
                 .expect("search")
                 .expect("a match");
             assert_eq!(found.index, FabricIndex(i));
+            assert_eq!(used.as_bytes(), &[i; 16], "the key that matched");
         }
 
         // An identifier for a fabric this node is not on matches nothing — which is what
         // makes the responder answer NO_SHARED_TRUST_ROOTS.
         assert!(
-            t.find_by_destination_identifier(&random, &[0u8; HASH_LEN_BYTES])
+            t.find_by_destination_identifier(&random, &[0u8; HASH_LEN_BYTES], ipks)
                 .expect("search")
                 .is_none()
         );
@@ -1015,9 +1018,10 @@ mod tests {
         // The random is what stops a destination identifier being a stable, trackable name
         // for a fabric — §4.14.2.4.1's "It hides which Fabric was chosen by the initiator".
         let fabric = example_fabric(1, 1);
+        let ipk = SymmetricKey::new([7; 16]);
         assert_ne!(
-            fabric.destination_identifier(&[1; 32]).expect("a"),
-            fabric.destination_identifier(&[2; 32]).expect("b")
+            fabric.destination_identifier(&ipk, &[1; 32]).expect("a"),
+            fabric.destination_identifier(&ipk, &[2; 32]).expect("b")
         );
     }
 

@@ -116,7 +116,8 @@ fn handshake(device_att_mtu: u16) -> (Btp, Btp, HandshakeResponse) {
         HandshakeResponse::decode(&gatt[..n]).expect("the commissioner reads the response");
     assert_eq!(confirmed, agreed);
     assert_eq!(confirmed.window, 4, "the device's window is the smaller");
-    assert_eq!(confirmed.att_mtu, device_att_mtu);
+    // §4.19.4.3: what a characteristic value holds, which is what the CHIP SDK writes there too.
+    assert_eq!(confirmed.segment_size, device_att_mtu - 3);
 
     (
         Session::new(Role::Client, &confirmed.params(), at(0)),
@@ -186,7 +187,7 @@ fn commission(device_att_mtu: u16) -> Traffic {
     // --- The BTP session (§4.19.3) -------------------------------------------------------
     let (mut ble_client, mut ble_server, agreed) = handshake(device_att_mtu);
     assert!(
-        agreed.segment_size() <= usize::from(MAX_SEGMENT),
+        agreed.segment_size <= MAX_SEGMENT,
         "§4.19.4.2 caps C1 and C2 at 244 octets however large the MTU grows"
     );
 

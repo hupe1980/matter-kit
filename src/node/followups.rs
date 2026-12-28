@@ -8,15 +8,12 @@
 
 use heapless::Vec;
 
-use super::{AccessList, ChangeLog, Device, EventLog, GroupKeyStore, Notice, Runtime};
-use crate::clusters::access_control;
+use super::{AccessList, ChangeLog, Device, EventLog, GroupKeyStore, Notice, Runtime, touch_root};
 use crate::clusters::general_commissioning::Aftermath;
 use crate::clusters::operational_credentials::FabricChange;
 use crate::commissioning::failsafe::Cleanup;
 use crate::config::Config;
 use crate::crypto::KeyStore;
-use crate::dm::EventPriority;
-use crate::dm::events::{NewEvent, Timestamp};
 use crate::im::{ClusterHandler, InteractionContext, Lifecycle};
 use crate::msg::{FabricIndex, NodeId, SessionId};
 use crate::platform::{Instant, Rng};
@@ -43,7 +40,8 @@ impl<
     const R: usize,
     const Q: usize,
     const B: usize,
-> Runtime<C, S, X, I, R, Q, B>
+    const P: usize,
+> Runtime<C, S, X, I, R, Q, B, P>
 {
     /// Applies what the last interaction left behind, in the order §11.10.7.2.2 needs: the
     /// aftermath first (a rollback removes a fabric, which is itself a change), then the fabric
@@ -65,6 +63,14 @@ impl<
     {
         let mut deferred = Deferred::default();
         let ctx = self.admin_context(session, now);
+        let revoked = device.commissioning.window.borrow_mut().take_revocation();
+        if let Some(cleanup) = revoked {
+            self.channel.revoke(&mut self.stack);
+            deferred.close_pase = true;
+            if let Some(cleanup) = cleanup {
+                self.rollback(device, cleanup, &ctx, &mut deferred);
+            }
+        }
         match device.commissioning.take_aftermath() {
             Some(Aftermath::Rollback(cleanup)) => {
                 self.rollback(device, cleanup, &ctx, &mut deferred);
@@ -94,7 +100,7 @@ impl<
             None => {}
         }
         self.fabric_change(device, session, &ctx, &mut deferred);
-        self.audit(device, now);
+        self.turn(device, now);
         deferred
     }
 
@@ -156,6 +162,14 @@ impl<
         if cleanup.discard_operational_key || cleanup.prune_trusted_roots {
             device.credentials.discard_pending();
         }
+        touch_root(
+            device,
+            &[
+                crate::clusters::general_commissioning::ID,
+                crate::clusters::operational_credentials::ID,
+                crate::clusters::network_commissioning::ID,
+            ],
+        );
         self.notify(Notice::RolledBack);
     }
 
@@ -178,10 +192,21 @@ impl<
         let Some(change) = device.credentials.take_change() else {
             return;
         };
+        touch_root(
+            device,
+            &[
+                crate::clusters::operational_credentials::ID,
+                crate::clusters::access_control::ID,
+                crate::clusters::group_key_management::ID,
+                crate::clusters::groupcast::ID,
+                crate::clusters::icd_management::ID,
+            ],
+        );
         match change {
             FabricChange::Added {
                 index,
                 case_admin_subject,
+                ipk,
                 bind_pase_session,
             } => {
                 // Step 7. Without it "there would be no way for the caller on its given Fabric to
@@ -203,15 +228,7 @@ impl<
                 // "having provided it is equivalent to a KeySetWrite of group key set 0" — so
                 // the node performs that write; without it `KeySetRead(0)` answers `NotFound` on
                 // a node just commissioned with an IPK it accepted.
-                let ipk = device
-                    .credentials
-                    .fabrics
-                    .borrow()
-                    .find(index)
-                    .map(|f| f.ipk.clone());
-                if let Some(ipk) = ipk {
-                    let _ = device.group_keys.install_ipk(index, ipk);
-                }
+                let _ = device.group_keys.install_ipk(index, ipk);
                 self.notify(Notice::FabricAdded(index));
             }
             FabricChange::Updated { index } => self.notify(Notice::FabricUpdated(index)),
@@ -222,6 +239,7 @@ impl<
                 // fabric is inherited by the next holder of the index.
                 device.handler.on_lifecycle(Lifecycle::FabricRemoved(index));
                 self.im.subscriptions.remove_for_fabric(index);
+                self.group_peers.remove_fabric(index);
                 device
                     .commissioning
                     .window
@@ -230,94 +248,6 @@ impl<
                 push_unique(&mut deferred.close_fabrics, index);
                 self.notify(Notice::FabricRemoved(index));
             }
-        }
-    }
-
-    /// §9.10.9.1: "the cluster SHALL generate an AccessControlEntryChanged event" for every add,
-    /// change or removal. The cluster records what happened; turning it into an *event* is the
-    /// node's, because the event store is the node's. And recording is half of reporting: an
-    /// urgent event subscriber learns of it only when the subscription table is told.
-    pub(super) fn audit<K, G, H, Ac, Gk, Ev, V, const F: usize>(
-        &mut self,
-        device: &Device<'_, C, K, G, H, Ac, Gk, Ev, V, F>,
-        now: Instant,
-    ) where
-        K: KeyStore,
-        G: Rng,
-        H: ClusterHandler,
-        Ac: AccessList,
-        Gk: GroupKeyStore,
-        Ev: EventLog,
-        V: ChangeLog,
-    {
-        let mut lost: Vec<Option<crate::dm::events::RecordError>, 4> = Vec::new();
-        let mut recorded: Vec<crate::im::EventId, 2> = Vec::new();
-        device
-            .access_control
-            .drain_changes(&mut |id, fabric, encoded| {
-                let Ok(data) = encoded else {
-                    let _ = lost.push(None);
-                    return;
-                };
-                let event = NewEvent {
-                    endpoint: 0,
-                    cluster: access_control::ID,
-                    event: id,
-                    priority: EventPriority::Info,
-                    timestamp: Timestamp::System(now.as_millis()),
-                    // §7.14.4: the event belongs to the fabric whose list changed, so one
-                    // administrator cannot read another's audit trail.
-                    fabric_index: Some(fabric),
-                    data,
-                };
-                match device.events.record(&event) {
-                    Ok(_) => {
-                        if !recorded.contains(&id) {
-                            let _ = recorded.push(id);
-                        }
-                    }
-                    Err(e) => {
-                        let _ = lost.push(Some(e));
-                    }
-                }
-            });
-        for id in recorded {
-            self.im.subscriptions.note_event(0, access_control::ID, id);
-        }
-        // §11.27.8.1: the test mode's events, fabric-sensitive like the audit trail.
-        let mut tested = false;
-        if let Some(groupcast) = device.groupcast {
-            groupcast.take_test_events(&mut |fabric, encoded| {
-                let Ok(data) = encoded else {
-                    let _ = lost.push(None);
-                    return;
-                };
-                let event = NewEvent {
-                    endpoint: 0,
-                    cluster: crate::clusters::groupcast::ID,
-                    event: crate::clusters::groupcast::GROUPCAST_TESTING_EVENT,
-                    priority: EventPriority::Info,
-                    timestamp: Timestamp::System(now.as_millis()),
-                    fabric_index: Some(fabric),
-                    data,
-                };
-                match device.events.record(&event) {
-                    Ok(_) => tested = true,
-                    Err(e) => {
-                        let _ = lost.push(Some(e));
-                    }
-                }
-            });
-        }
-        if tested {
-            self.im.subscriptions.note_event(
-                0,
-                crate::clusters::groupcast::ID,
-                crate::clusters::groupcast::GROUPCAST_TESTING_EVENT,
-            );
-        }
-        for e in lost {
-            self.notify(Notice::EventLost(e));
         }
     }
 
@@ -377,7 +307,7 @@ impl<
         let ctx = InteractionContext::new().at(now);
         self.rollback(device, cleanup, &ctx, &mut deferred);
         self.fabric_change(device, SessionId(0), &ctx, &mut deferred);
-        self.audit(device, now);
+        self.turn(device, now);
         // No reply is waiting, so nothing is stranded by closing now.
         self.apply(deferred);
     }

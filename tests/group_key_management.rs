@@ -25,7 +25,9 @@
 use core::cell::RefCell;
 
 use matter_kit::DefaultConfig;
-use matter_kit::clusters::group_key_management::{self as gkm, GroupKeyManagement, GroupTable};
+use matter_kit::clusters::group_key_management::{
+    self as gkm, GroupKeyManagement, GroupName, GroupTable,
+};
 use matter_kit::dm::spec::Optional;
 use matter_kit::dm::{ClusterDescriptor, Endpoint, Node};
 use matter_kit::group::keys::GroupKeys;
@@ -38,7 +40,7 @@ const F2: FabricIndex = FabricIndex(2);
 const KEY: [u8; 16] = [0x42; 16];
 
 /// A node whose lights are in group 1 on two endpoints, and a kitchen light in group 2.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Memberships;
 
 impl GroupTable for Memberships {
@@ -49,8 +51,8 @@ impl GroupTable for Memberships {
         each(F2, GroupId(9), 1);
     }
 
-    fn name(&self, fabric: FabricIndex, group: GroupId) -> Option<&str> {
-        (fabric == F1 && group == GroupId(1)).then_some("Living room")
+    fn name(&self, fabric: FabricIndex, group: GroupId) -> Option<GroupName> {
+        (fabric == F1 && group == GroupId(1)).then(|| "Living room".try_into().expect("16"))
     }
 }
 
@@ -79,7 +81,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
     fn cluster(&self) -> Cluster<'_> {
-        GroupKeyManagement::new(&self.keys, &self.table)
+        GroupKeyManagement::new(&self.keys, self.table)
     }
 
     fn invoke(

@@ -189,6 +189,10 @@ impl<'a, M: SoftwareMetrics> SoftwareDiagnostics<'a, M> {
 }
 
 impl<M: SoftwareMetrics> ClusterHandler for SoftwareDiagnostics<'_, M> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        turn.sample(ID);
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,

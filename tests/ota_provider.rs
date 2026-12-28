@@ -311,19 +311,18 @@ fn no_image_and_no_protocol_are_different_answers() {
 
 #[test]
 fn consent_is_only_demanded_of_a_requestor_that_can_obtain_it() {
-    // §11.20.3.4. A provider that demanded consent from a device with no way to ask a person
-    // would stall the update for ever, waiting for a confirmation nothing can give — and the
-    // device would keep re-querying and keep being told the same thing.
+    // §11.20.3.4. A device with no way to ask a person cannot be sent an update that still needs
+    // consent, and clearing the flag would claim a consent nobody gave.
     let depot = Depot::default();
     let device = device(&depot);
     depot.consent.set(true);
 
     let response =
         invoke(&device, ota::QUERY_IMAGE, Some(&query(1, false, BDX))).expect("answered");
+    assert_eq!(response.status, StatusEnum::NotAvailable.value());
     assert_eq!(
-        response.consent,
-        Some(false),
-        "consent was demanded of a requestor that cannot obtain it"
+        response.uri, None,
+        "an update nobody consented to was offered"
     );
 
     let response = invoke(&device, ota::QUERY_IMAGE, Some(&query(1, true, BDX))).expect("answered");

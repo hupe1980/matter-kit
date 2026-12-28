@@ -5,23 +5,22 @@
 //! on Tokio or any other runtime — the futures here are driven by whatever executor the
 //! consumer already has, including [`block_on`].
 //!
-//! The mechanism is a thread per blocking resource: a socket's receiver thread parks in
-//! `recv_from` and wakes the task when a datagram lands; a timer's thread sleeps and wakes
-//! the task when the deadline passes. That is not how a high-performance server is built —
+//! The mechanism is a thread per socket, which parks in `recv_from` and wakes the task when a
+//! datagram lands, and one thread for all timers. That is not how a high-performance server is built —
 //! it is how a *runtime-agnostic* platform is built without an epoll reactor of our own,
 //! and a Matter node's socket count is measured in ones.
 //!
 //! A consumer with a runtime should implement the traits against it instead; that is a few
 //! dozen lines and it is what `examples/` does for Embassy.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::task::{Poll, Waker};
 
 use super::{Clock, Granularity, Instant, KvStore, PeerAddr, Rng, Timer, Udp};
@@ -65,29 +64,100 @@ impl Timer for StdTimer {
     }
 
     fn sleep_until(&self, deadline: Instant) -> impl Future<Output = ()> {
-        let origin = self.origin;
-        // One thread per sleep, started at the first poll that is not already due.
-        let mut started = false;
-        core::future::poll_fn(move |cx| {
-            let now = Instant::from_micros(
-                u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX),
-            );
-            if deadline.is_elapsed_at(now) {
-                return Poll::Ready(());
+        // A deadline too far off to represent never comes.
+        let at = self
+            .origin
+            .checked_add(std::time::Duration::from_micros(deadline.as_micros()));
+        Sleep { at, key: None }
+    }
+}
+
+/// The sleeps in progress, soonest first, and what tells the timer thread about a new one.
+#[derive(Default)]
+struct Sleepers {
+    waiting: Mutex<BTreeMap<(std::time::Instant, u64), Waker>>,
+    changed: Condvar,
+}
+
+/// One thread for every sleep in the process, started by the first.
+///
+/// A node's loop starts a sleep on each turn and drops most of them, because a datagram came
+/// first. A thread per sleep would leave each of those running to its deadline.
+fn sleepers() -> &'static Sleepers {
+    static SLEEPERS: OnceLock<Sleepers> = OnceLock::new();
+    static STARTED: Once = Once::new();
+    let sleepers = SLEEPERS.get_or_init(Sleepers::default);
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("matter-kit-timer".into())
+            .spawn(move || wake_sleepers(sleepers));
+    });
+    sleepers
+}
+
+fn wake_sleepers(sleepers: &Sleepers) {
+    let Ok(mut waiting) = sleepers.waiting.lock() else {
+        return;
+    };
+    loop {
+        let now = std::time::Instant::now();
+        let next = waiting.first_key_value().map(|(key, _)| *key);
+        let guard = match next {
+            Some(key) if key.0 <= now => {
+                if let Some(waker) = waiting.remove(&key) {
+                    waker.wake();
+                }
+                continue;
             }
-            if !started {
-                started = true;
-                let remaining = deadline.saturating_duration_since(now);
-                let waker = cx.waker().clone();
-                let _ = std::thread::Builder::new()
-                    .name("matter-kit-timer".into())
-                    .spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_micros(remaining.as_micros()));
-                        waker.wake();
-                    });
-            }
-            Poll::Pending
-        })
+            Some((at, _)) => sleepers
+                .changed
+                .wait_timeout(waiting, at.saturating_duration_since(now))
+                .map(|(guard, _)| guard)
+                .ok(),
+            None => sleepers.changed.wait(waiting).ok(),
+        };
+        let Some(guard) = guard else { return };
+        waiting = guard;
+    }
+}
+
+/// A sleep. Dropping it takes it off the list.
+#[derive(Debug)]
+struct Sleep {
+    at: Option<std::time::Instant>,
+    key: Option<(std::time::Instant, u64)>,
+}
+
+impl Future for Sleep {
+    type Output = ();
+
+    fn poll(mut self: core::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let Some(at) = self.at else {
+            return Poll::Pending;
+        };
+        if at <= std::time::Instant::now() {
+            return Poll::Ready(());
+        }
+        let key = *self
+            .key
+            .get_or_insert_with(|| (at, NEXT.fetch_add(1, Ordering::Relaxed)));
+        let sleepers = sleepers();
+        if let Ok(mut waiting) = sleepers.waiting.lock() {
+            waiting.insert(key, cx.waker().clone());
+            sleepers.changed.notify_one();
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        if let Some(key) = self.key
+            && let Ok(mut waiting) = sleepers().waiting.lock()
+        {
+            waiting.remove(&key);
+        }
     }
 }
 
@@ -130,14 +200,32 @@ impl Rng for StdRng {
     }
 }
 
+/// The host's wall clock in seconds since the Matter epoch, 2000-01-01, which is what
+/// certificates and `UTCTime` count from. Zero if the clock is set earlier than that.
+#[must_use]
+pub fn matter_epoch_seconds() -> u32 {
+    StdClock
+        .utc()
+        .and_then(|micros| u32::try_from(micros / 1_000_000).ok())
+        .unwrap_or(0)
+}
+
 // --- UDP ----------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
 struct Inbox {
     queue: VecDeque<(Vec<u8>, PeerAddr)>,
     waker: Option<Waker>,
+    /// The socket failed since the last `recv_from`.
     failed: bool,
 }
+
+/// The most datagrams kept for a node that is not reading. More are dropped, as a full kernel
+/// buffer would: whoever floods the port must not also fill the memory.
+const INBOX_MAX: usize = 256;
+
+/// How long the receiver leaves a socket alone that failed.
+const SOCKET_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// An IPv6 UDP socket, with a receiver thread behind it.
 #[derive(Debug)]
@@ -186,6 +274,10 @@ impl StdUdp {
         socket.set_reuse_address(true).map_err(platform_error)?;
         #[cfg(unix)]
         socket.set_reuse_port(true).map_err(platform_error)?;
+        // RFC 6762 §11: "All Multicast DNS responses (including responses sent via unicast)
+        // SHOULD be sent with IP TTL set to 255." Some receivers drop the others.
+        socket.set_multicast_hops_v6(255).map_err(platform_error)?;
+        socket.set_unicast_hops_v6(255).map_err(platform_error)?;
 
         let addr = SocketAddr::V6(SocketAddrV6::new(
             Ipv6Addr::UNSPECIFIED,
@@ -246,7 +338,9 @@ impl StdUdp {
                             let Ok(mut inbox) = rx_inbox.lock() else {
                                 return;
                             };
-                            inbox.queue.push_back((data.to_vec(), to_peer(from)));
+                            if inbox.queue.len() < INBOX_MAX {
+                                inbox.queue.push_back((data.to_vec(), to_peer(from)));
+                            }
                             if let Some(w) = inbox.waker.take() {
                                 w.wake();
                             }
@@ -266,7 +360,10 @@ impl StdUdp {
                             if let Some(w) = inbox.waker.take() {
                                 w.wake();
                             }
-                            return;
+                            drop(inbox);
+                            // An interface that went away comes back; a node that stopped
+                            // listening would not.
+                            std::thread::sleep(SOCKET_RETRY);
                         }
                     }
                 }
@@ -328,7 +425,7 @@ impl Udp for StdUdp {
             let Ok(mut inbox) = self.inbox.lock() else {
                 return Poll::Ready(Err(Error::new(ErrorCode::Platform)));
             };
-            if inbox.failed {
+            if core::mem::take(&mut inbox.failed) {
                 return Poll::Ready(Err(Error::new(ErrorCode::Platform)));
             }
             match inbox.queue.pop_front() {
@@ -394,6 +491,17 @@ impl FileKv {
         let root = path.as_ref().to_path_buf();
         fs::create_dir_all(&root).map_err(platform_error)?;
         Ok(Self { root })
+    }
+
+    /// Makes the last rename or removal survive a power cut: that is a change of the directory,
+    /// and syncing the file does not cover it.
+    fn sync_root(&self) -> Result<()> {
+        // Windows has no handle for a directory, and nothing to sync.
+        #[cfg(unix)]
+        fs::File::open(&self.root)
+            .and_then(|root| root.sync_all())
+            .map_err(platform_error)?;
+        Ok(())
     }
 
     /// Maps a key to a file name in the root directory.
@@ -476,14 +584,15 @@ impl KvStore for FileKv {
             let mut f = fs::File::create(&tmp).map_err(platform_error)?;
             f.write_all(value).map_err(platform_error)?;
             f.sync_all().map_err(platform_error)?;
-            fs::rename(&tmp, &path).map_err(platform_error)
+            fs::rename(&tmp, &path).map_err(platform_error)?;
+            self.sync_root()
         })();
         core::future::ready(result)
     }
 
     fn remove(&self, key: &str) -> impl Future<Output = Result<()>> {
         let result = match fs::remove_file(self.path_of(key)) {
-            Ok(()) => Ok(()),
+            Ok(()) => self.sync_root(),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(platform_error(e)),
         };
@@ -497,14 +606,15 @@ impl KvStore for FileKv {
         };
         let result = (|| {
             let entries = fs::read_dir(&self.root).map_err(platform_error)?;
-            for entry in entries.flatten() {
+            // What cannot be removed is reported: this is how a factory reset forgets a fabric.
+            for entry in entries {
+                let entry = entry.map_err(platform_error)?;
                 let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                if name.starts_with(encoded) {
-                    let _ = fs::remove_file(entry.path());
+                if name.to_str().is_some_and(|name| name.starts_with(encoded)) {
+                    fs::remove_file(entry.path()).map_err(platform_error)?;
                 }
             }
-            Ok(())
+            self.sync_root()
         })();
         core::future::ready(result)
     }
@@ -597,6 +707,46 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_sleep_leaves_nothing_behind() {
+        let timer = StdTimer::new();
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        let deadline = timer.now().saturating_add(Duration::from_secs(987_654));
+        let at = timer.origin + std::time::Duration::from_micros(deadline.as_micros());
+        let mine = || {
+            let waiting = sleepers().waiting.lock().expect("lock");
+            waiting.keys().filter(|key| key.0 == at).count()
+        };
+        let mut sleeps: Vec<_> = (0..50)
+            .map(|_| Box::pin(timer.sleep_until(deadline)))
+            .collect();
+        for sleep in &mut sleeps {
+            assert!(sleep.as_mut().poll(&mut cx).is_pending());
+            assert!(sleep.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(mine(), 50);
+        drop(sleeps);
+        assert_eq!(mine(), 0);
+    }
+
+    #[test]
+    fn sleeps_end_in_the_order_of_their_deadlines() {
+        let timer = StdTimer::new();
+        let start = timer.now();
+        let mut long =
+            core::pin::pin!(timer.sleep_until(start.saturating_add(Duration::from_secs(600))));
+        block_on(async {
+            core::future::poll_fn(|cx| {
+                assert!(long.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            // Later to start and sooner to end than the one the thread is waiting for.
+            timer.sleep(Duration::from_millis(20)).await;
+        });
+        assert!(timer.now().saturating_duration_since(start) < Duration::from_secs(5));
+    }
+
+    #[test]
     fn the_clock_is_in_the_matter_epoch() {
         let utc = StdClock.utc().expect("a clock");
         // 2020-01-01 in the Matter epoch; any real clock is past it and short of 2100.
@@ -630,6 +780,17 @@ mod tests {
             assert_eq!(kv.get("app/one", &mut buf).await.expect("get"), None);
             assert_eq!(kv.get("fabrics", &mut buf).await.expect("get"), Some(3));
         });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reset_that_leaves_something_behind_says_so() {
+        let dir = std::env::temp_dir().join(std::format!("matter-kit-kv-r-{}", std::process::id()));
+        let kv = FileKv::open(&dir).expect("open");
+        // A directory where the key's file would be cannot be removed as a file.
+        fs::create_dir_all(kv.path_of("fabrics/1")).expect("create");
+        assert!(block_on(kv.remove_prefix("fabrics/")).is_err());
+        assert!(block_on(kv.remove("fabrics/1")).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

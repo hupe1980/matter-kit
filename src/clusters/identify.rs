@@ -191,6 +191,19 @@ impl<'a, H: IdentifyHooks> Identify<'a, H> {
 const MAX_CATCH_UP: u32 = 3600;
 
 impl<H: IdentifyHooks> ClusterHandler for Identify<'_, H> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        // §1.2.5.1: the countdown itself is not reported, reaching 0 is.
+        let was = self.remaining();
+        self.poll(turn.now());
+        if was != 0 && self.remaining() == 0 {
+            turn.changed(ID);
+        }
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        self.wake_at()
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,

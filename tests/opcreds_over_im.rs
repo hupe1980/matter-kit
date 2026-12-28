@@ -215,6 +215,7 @@ fn over_case(fabric: u8, challenge: &SymmetricKey, now: Instant) -> InteractionC
         fabric_index: Some(FabricIndex(fabric)),
         session: Some(SessionId(2)),
         attestation_challenge: Some(challenge),
+        session_kind: Some(matter_kit::session::SessionKind::Case),
         now,
         ..InteractionContext::default()
     }
@@ -508,6 +509,7 @@ fn a_device_joins_a_fabric_and_completes_commissioning() {
         Some(FabricChange::Added {
             index,
             case_admin_subject: CASE_ADMIN_SUBJECT,
+            ipk: SymmetricKey::new(IPK_EPOCH),
             bind_pase_session: true,
         })
     );

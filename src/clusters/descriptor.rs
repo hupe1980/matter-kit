@@ -168,7 +168,8 @@ pub struct Descriptor<'a> {
     pub node: Node<'a>,
     /// The endpoint this instance is on.
     pub endpoint: EndpointId,
-    /// `PartsList` (§9.5.6.4) — the endpoints this one is composed of.
+    /// `PartsList` (§9.5.6.4) — the endpoints this one is composed of. Endpoint 0 ignores it:
+    /// its list is every other endpoint of the node.
     pub parts: &'a [EndpointId],
     /// `TagList` (§9.5.6.5), when the instance declares `TAGLIST`.
     pub tags: &'a [SemanticTag<'a>],
@@ -217,7 +218,7 @@ impl<'a> Descriptor<'a> {
         }
     }
 
-    /// The same instance with a `PartsList`.
+    /// The same instance with a `PartsList`, for an endpoint other than 0.
     #[must_use]
     pub const fn with_parts(mut self, parts: &'a [EndpointId]) -> Self {
         self.parts = parts;
@@ -296,9 +297,18 @@ impl ClusterHandler for Descriptor<'_> {
             CLIENT_LIST => write_cluster_ids(w, tag, self.clients().iter().copied()),
             PARTS_LIST => {
                 w.start_array(tag).map_err(|_| Status::ResourceExhausted)?;
-                for part in self.parts {
-                    w.unsigned(Tag::Anonymous, u64::from(*part))
-                        .map_err(|_| Status::ResourceExhausted)?;
+                let mut list = |part: EndpointId| {
+                    w.unsigned(Tag::Anonymous, u64::from(part))
+                        .map_err(|_| Status::ResourceExhausted)
+                };
+                if self.endpoint == 0 {
+                    for endpoint in self.node.endpoints.iter().filter(|e| e.id != 0) {
+                        list(endpoint.id)?;
+                    }
+                } else {
+                    for part in self.parts {
+                        list(*part)?;
+                    }
                 }
                 w.end_container().map_err(|_| Status::ResourceExhausted)?;
                 Ok(())

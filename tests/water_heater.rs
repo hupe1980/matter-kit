@@ -15,11 +15,17 @@
     clippy::arithmetic_side_effects
 )]
 
+mod common;
+
 use core::cell::{Cell, RefCell};
 
+use common::events;
 use matter_kit::clusters::generated;
+use matter_kit::clusters::generated::water_heater_management::{
+    BoostEndedEvent, BoostStartedEvent,
+};
 use matter_kit::clusters::water_heater_management::{
-    self as water, BoostStateEnum, Event, WaterHeaterBoostInfoStruct, WaterHeaterHeatSourceBitmap,
+    self as water, BoostStateEnum, WaterHeaterBoostInfoStruct, WaterHeaterHeatSourceBitmap,
     WaterHeaterHooks, WaterHeaterManagement,
 };
 use matter_kit::dm::spec::Optional;
@@ -71,6 +77,10 @@ impl WaterHeaterHooks for Tank {
         self.tank_percentage.get()
     }
 
+    fn setpoint_limits(&self) -> (i16, i16) {
+        (4_000, 6_500)
+    }
+
     fn boost(&self, info: &WaterHeaterBoostInfoStruct) -> Result<(), Status> {
         // §9.5.8.1: "If the duration field is too short for the water heater to accept, for
         // example a heat pump may take several minutes to ramp up in operation, then the boost
@@ -110,6 +120,7 @@ fn device(tank: &Tank, feature_map: u32) -> Device<'_> {
         node: Node::new(endpoints),
         cluster: WaterHeaterManagement::new(
             tank,
+            feature_map,
             WaterHeaterHeatSourceBitmap::HEAT_PUMP
                 | WaterHeaterHeatSourceBitmap::IMMERSION_ELEMENT1,
         ),
@@ -246,12 +257,10 @@ fn a_boost_activates_and_reports_its_terms() {
     assert_eq!(tank.accepted.borrow().len(), 1);
 
     // §9.5.9.1: "generated whenever a Boost command is accepted", carrying the fields.
-    let events = device.cluster.take_events();
+    let events = events(&device.cluster, at(0));
     assert_eq!(events.len(), 1);
-    match events[0] {
-        Event::BoostStarted(info) => assert_eq!(info.duration, 3600),
-        other => panic!("{other:?}"),
-    }
+    let started: BoostStartedEvent = events[0].get();
+    assert_eq!(started.boost_info.duration, 3600);
 }
 
 #[test]
@@ -272,7 +281,7 @@ fn a_boost_the_appliance_cannot_ramp_up_for_is_invalid_in_state() {
     assert_eq!(device.cluster.boost_state(), BoostStateEnum::Inactive);
     assert!(tank.accepted.borrow().is_empty());
     assert!(
-        device.cluster.take_events().is_empty(),
+        events(&device.cluster, at(0)).is_empty(),
         "a refused boost emitted an event"
     );
 }
@@ -291,24 +300,19 @@ fn a_boost_expires_when_its_duration_runs_out() {
         Some(&boost(1800, None, None, None)),
         at(0),
     );
-    device.cluster.take_events();
-
-    assert_eq!(device.cluster.wake_at(), Some(at(1800)));
-    device.cluster.poll(at(1799));
+    assert_eq!(events(&device.cluster, at(1799)).len(), 1);
+    assert_eq!(device.cluster.next_turn(), Some(at(1800)));
     assert_eq!(device.cluster.boost_state(), BoostStateEnum::Active);
 
-    device.cluster.poll(at(1800));
+    let ended = events(&device.cluster, at(1800));
     assert_eq!(device.cluster.boost_state(), BoostStateEnum::Inactive);
-    assert_eq!(
-        device.cluster.take_events().as_slice(),
-        &[Event::BoostEnded]
-    );
+    assert_eq!(ended.len(), 1);
+    assert!(ended[0].is::<BoostEndedEvent>());
     assert_eq!(tank.cancels.get(), 1);
-    assert_eq!(device.cluster.wake_at(), None);
+    assert_eq!(device.cluster.next_turn(), None);
 
     // ...and it ends exactly once.
-    device.cluster.poll(at(9000));
-    assert!(device.cluster.take_events().is_empty());
+    assert!(events(&device.cluster, at(9000)).is_empty());
 }
 
 #[test]
@@ -326,7 +330,7 @@ fn a_second_boost_replaces_the_first_without_ending_it() {
         Some(&boost(600, None, None, None)),
         at(0),
     );
-    device.cluster.take_events();
+    events(&device.cluster, at(0));
 
     invoke(
         &device,
@@ -335,17 +339,17 @@ fn a_second_boost_replaces_the_first_without_ending_it() {
         at(100),
     );
     assert_eq!(device.cluster.boost_state(), BoostStateEnum::Active);
-    let events = device.cluster.take_events();
+    let started = events(&device.cluster, at(100));
     assert_eq!(
-        events.len(),
+        started.len(),
         1,
-        "a replacement emitted BoostEnded: {events:?}"
+        "a replacement emitted BoostEnded: {started:?}"
     );
-    assert!(matches!(events[0], Event::BoostStarted(_)));
+    assert!(started[0].is::<BoostStartedEvent>());
 
     // The new duration is measured from the new command, not the old one.
-    assert_eq!(device.cluster.wake_at(), Some(at(7300)));
-    device.cluster.poll(at(600));
+    assert_eq!(device.cluster.next_turn(), Some(at(7300)));
+    assert!(events(&device.cluster, at(600)).is_empty());
     assert_eq!(device.cluster.boost_state(), BoostStateEnum::Active);
 }
 
@@ -361,7 +365,7 @@ fn cancelling_a_boost_that_is_not_running_succeeds() {
         Status::Success
     );
     assert!(
-        device.cluster.take_events().is_empty(),
+        events(&device.cluster, at(0)).is_empty(),
         "BoostEnded with no boost"
     );
     assert_eq!(tank.cancels.get(), 0);
@@ -372,16 +376,14 @@ fn cancelling_a_boost_that_is_not_running_succeeds() {
         Some(&boost(3600, None, None, None)),
         at(0),
     );
-    device.cluster.take_events();
+    events(&device.cluster, at(0));
     assert_eq!(
         invoke(&device, water::CANCEL_BOOST, None, at(10)),
         Status::Success
     );
     assert_eq!(device.cluster.boost_state(), BoostStateEnum::Inactive);
-    assert_eq!(
-        device.cluster.take_events().as_slice(),
-        &[Event::BoostEnded]
-    );
+    let ended = events(&device.cluster, at(10));
+    assert!(ended.len() == 1 && ended[0].is::<BoostEndedEvent>());
     assert_eq!(tank.cancels.get(), 1);
 }
 
@@ -462,15 +464,13 @@ fn one_shot_ends_the_boost_when_the_target_is_reached() {
         Some(&boost(7200, Some(true), Some(80), None)),
         at(0),
     );
-    device.cluster.take_events();
+    events(&device.cluster, at(0));
 
     tank.tank_percentage.set(80);
     device.cluster.target_reached();
     assert_eq!(device.cluster.boost_state(), BoostStateEnum::Inactive);
-    assert_eq!(
-        device.cluster.take_events().as_slice(),
-        &[Event::BoostEnded]
-    );
+    let ended = events(&device.cluster, at(60));
+    assert!(ended.len() == 1 && ended[0].is::<BoostEndedEvent>());
 }
 
 #[test]
@@ -487,14 +487,14 @@ fn without_one_shot_reaching_the_target_is_not_the_end() {
         Some(&boost(7200, None, Some(80), Some(40))),
         at(0),
     );
-    device.cluster.take_events();
+    events(&device.cluster, at(0));
 
     device.cluster.target_reached();
     assert_eq!(device.cluster.boost_state(), BoostStateEnum::Active);
-    assert!(device.cluster.take_events().is_empty());
+    assert!(events(&device.cluster, at(60)).is_empty());
 
     // ...and the duration still ends it.
-    device.cluster.poll(at(7200));
+    events(&device.cluster, at(7200));
     assert_eq!(device.cluster.boost_state(), BoostStateEnum::Inactive);
 }
 
@@ -526,5 +526,78 @@ fn the_estimation_attributes_come_from_the_appliance() {
     assert_eq!(
         read(&device, water::HEAT_DEMAND),
         u64::from(WaterHeaterHeatSourceBitmap::HEAT_PUMP.bits())
+    );
+}
+
+#[test]
+fn a_temporary_setpoint_stays_within_the_thermostats_limits() {
+    // §9.5.6.3.4: a boost may not ask for water hotter than the thermostat would allow.
+    let tank = Tank::default();
+    let device = device(&tank, EM | TP);
+    for (setpoint, expected) in [
+        (6_500, Status::Success),
+        (6_501, Status::ConstraintError),
+        (3_999, Status::ConstraintError),
+    ] {
+        let mut buf = [0u8; 64];
+        let mut w = TlvWriter::new_in(&mut buf, ContainerKind::Structure);
+        w.start_structure(Tag::Context(1)).unwrap();
+        w.start_structure(Tag::Context(0)).unwrap();
+        w.unsigned(Tag::Context(0), 3600).unwrap();
+        w.signed(Tag::Context(3), setpoint).unwrap();
+        w.end_container().unwrap();
+        w.end_container().unwrap();
+        let fields = w.finish().unwrap();
+        assert_eq!(
+            invoke(&device, water::BOOST, Some(fields), at(0)),
+            expected,
+            "{setpoint}"
+        );
+    }
+}
+
+#[test]
+fn a_tank_without_a_percentage_refuses_a_target_in_percent() {
+    let tank = Tank::default();
+    let device = device(&tank, EM);
+    let fields = boost(3600, None, Some(80), None);
+    assert_eq!(
+        invoke(&device, water::BOOST, Some(&fields), at(0)),
+        Status::ConstraintError
+    );
+}
+
+#[test]
+fn a_boost_with_fields_that_exclude_each_other_is_refused() {
+    let tank = Tank::default();
+    // No Tank Percent feature, so no target.
+    let plain = device(&tank, EM);
+    let target = boost(600, None, Some(80), None);
+    assert_ne!(
+        invoke(&plain, water::BOOST, Some(&target), at(0)),
+        Status::Success
+    );
+    let percent = device(&tank, EM | TP);
+    for (case, fields) in [
+        ("reheat without a target", boost(600, None, None, Some(40))),
+        (
+            "reheat above the target",
+            boost(600, None, Some(40), Some(80)),
+        ),
+        (
+            "reheat after one shot",
+            boost(600, Some(true), Some(80), Some(40)),
+        ),
+    ] {
+        assert_ne!(
+            invoke(&percent, water::BOOST, Some(&fields), at(0)),
+            Status::Success,
+            "{case}"
+        );
+    }
+    let fields = boost(600, None, Some(80), Some(40));
+    assert_eq!(
+        invoke(&percent, water::BOOST, Some(&fields), at(0)),
+        Status::Success
     );
 }

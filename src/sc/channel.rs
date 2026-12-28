@@ -34,15 +34,16 @@
 
 use core::cell::RefCell;
 
-use crate::commissioning::admission::{Admit, PaseAdmission};
+use crate::commissioning::admission::{Admit, PASE_ESTABLISHMENT_TIMEOUT, PaseAdmission};
 use crate::commissioning::window::CommissioningWindow;
 use crate::config::Config;
 use crate::crypto::{KeyStore, Spake2pVerifierData, SymmetricKey};
-use crate::error::Result;
+use crate::error::{Error, ErrorCode, Result};
+use crate::exchange::{ExchangeKey, Role as ExchangeRole};
 use crate::fabric::FabricTable;
 use crate::messaging::{Evicted, Messaging};
 use crate::msg::{FabricIndex, SessionId};
-use crate::platform::{Instant, Rng};
+use crate::platform::{Duration, Instant, Rng};
 use crate::sc::status::{SecureChannelCode, StatusReport};
 use crate::sc::{
     CaseResponder, PaseResponder, PbkdfParameters, ResponderConfig, SessionParams, Sigma1, Sigma3,
@@ -59,6 +60,12 @@ pub struct ChannelContext<'a, C: Config, const N: usize, K: KeyStore, R: Rng> {
     /// The fabrics `AddNOC` created, which is what CASE resolves a destination identifier
     /// against.
     pub fabrics: &'a RefCell<FabricTable<C, N>>,
+    /// A fabric's Identity Protection Keys, from group key set 0
+    /// ([`GroupKeys::ipks`](crate::group::GroupKeys::ipks)).
+    pub ipks: &'a dyn Fn(&crate::fabric::Fabric) -> super::case::Ipks,
+    /// The current time as a Matter `epoch-s`, if the node knows it: what a certificate's
+    /// validity period is held to (§3.5.6).
+    pub utc: Option<u32>,
     /// Where private keys live: the key store is the platform's, never this crate's.
     pub keys: &'a RefCell<K>,
     /// The only source of randomness the handshakes have.
@@ -70,6 +77,8 @@ pub struct ChannelContext<'a, C: Config, const N: usize, K: KeyStore, R: Rng> {
     pub verifier: &'a Spake2pVerifierData,
     /// The PBKDF parameters that verifier was derived with.
     pub parameters: &'a PbkdfParameters,
+    /// What this node tells its peers about itself (§4.13.1).
+    pub session_params: SessionParams,
     /// Now. Nothing in this crate reads a clock for itself, so the caller says what time it is.
     pub now: Instant,
 }
@@ -117,6 +126,11 @@ pub struct ChannelReply {
     /// rather than answered, because answering it would tell a stranger what state the node is
     /// in.
     pub reply: Option<(u8, usize)>,
+    /// Whether the answer asks for an acknowledgement. Only `Busy` does not (§4.11.1.5): "Set
+    /// the R Flag to 0".
+    pub reliable: bool,
+    /// Why the handshake failed, when it did. The answer, if there is one, tells the peer less.
+    pub refused: Option<Error>,
     /// The session this message completed, if it completed one.
     pub established: Option<Established>,
     /// A session evicted to make room for it (§4.11.1.1), whose peer is owed the report already
@@ -127,6 +141,8 @@ pub struct ChannelReply {
 impl ChannelReply {
     const SILENT: Self = Self {
         reply: None,
+        reliable: true,
+        refused: None,
         established: None,
         evicted: None,
     };
@@ -134,11 +150,36 @@ impl ChannelReply {
     const fn answer(opcode: u8, len: usize) -> Self {
         Self {
             reply: Some((opcode, len)),
-            established: None,
-            evicted: None,
+            ..Self::SILENT
         }
     }
+
+    /// "Not now", with how long the peer should wait before it asks again.
+    fn busy(wait: Duration, reply: &mut [u8]) -> Result<Self> {
+        let wait = u16::try_from(wait.as_millis()).unwrap_or(u16::MAX);
+        let len = StatusReport::busy(&wait.to_le_bytes()).encode(reply)?;
+        Ok(Self {
+            reliable: false,
+            ..Self::answer(opcode::STATUS_REPORT, len)
+        })
+    }
+
+    /// A handshake that ends here, and what the peer is told about it.
+    fn refuse(code: SecureChannelCode, why: Option<Error>, reply: &mut [u8]) -> Result<Self> {
+        let len = StatusReport::secure_channel(code).encode(reply)?;
+        Ok(Self {
+            refused: why,
+            ..Self::answer(opcode::STATUS_REPORT, len)
+        })
+    }
 }
+
+/// How long a CASE handshake has to itself before another peer's `Sigma1` may take its place.
+///
+/// `Sigma1` carries nothing that proves who sent it, so a handshake that could be interrupted
+/// at once could be interrupted by anybody, and one that never could would let an abandoned
+/// `Sigma1` lock every administrator out.
+pub const CASE_TAKEOVER_AFTER: Duration = Duration::from_secs(5);
 
 /// The secure channel of one node: §5.5's admission rules, PASE, CASE, and session installation.
 ///
@@ -149,7 +190,11 @@ pub struct Channel {
     admission: PaseAdmission,
     pase: Option<PaseResponder>,
     pase_local: SessionId,
+    /// The exchange the PASE handshake runs on. Nothing on any other can touch it.
+    pase_on: Option<ExchangeKey>,
     case: Option<CaseResponder>,
+    case_on: Option<ExchangeKey>,
+    case_since: Instant,
     case_local: SessionId,
     case_fabric: FabricIndex,
     challenge: Option<SymmetricKey>,
@@ -169,7 +214,10 @@ impl Channel {
             admission: PaseAdmission::new(),
             pase: None,
             pase_local: SessionId(0),
+            pase_on: None,
             case: None,
+            case_on: None,
+            case_since: Instant::ZERO,
             case_local: SessionId(0),
             case_fabric: FabricIndex::NONE,
             challenge: None,
@@ -186,6 +234,29 @@ impl Channel {
     #[must_use]
     pub const fn is_established(&self) -> bool {
         self.admission.is_established()
+    }
+
+    /// Whether too many attempts failed: "the Commissionee SHALL exit Commissioning Mode after 20
+    /// failed attempts" (§5.5). It ends when a commissioning window is opened.
+    #[must_use]
+    pub const fn is_locked_out(&self) -> bool {
+        self.admission.is_exhausted()
+    }
+
+    /// The PASE session holding the channel, if one does.
+    #[must_use]
+    pub const fn pase_session(&self) -> Option<SessionId> {
+        if self.is_established() {
+            Some(self.pase_local)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a handshake is running on `exchange`.
+    #[must_use]
+    pub fn is_running_on(&self, exchange: ExchangeKey) -> bool {
+        self.pase_on == Some(exchange) || self.case_on == Some(exchange)
     }
 
     /// Re-admits PASE, which is what *opening* a commissioning window means (§5.5).
@@ -212,58 +283,70 @@ impl Channel {
         }
     }
 
-    /// Releases the channel without naming a session.
-    ///
-    /// §5.5 releases it when "the successfully established PASE session is terminated on the
-    /// commissioning channel" — and a commissioner is under no obligation to terminate it
-    /// politely. The CHIP controller calls `StopPairing`, evicts its own session, says nothing,
-    /// and opens a fresh PASE five seconds later; a node holding the channel answers `Busy` for
-    /// ever, which looks exactly like a device ignoring its own open commissioning window.
-    ///
-    /// So a device that can see commissioning has finished — an open window with a disarmed
-    /// fail-safe is the honest reading — says so here. [`Channel::closed`] is the tidier path
-    /// and applies when the session id is known.
-    pub fn release(&mut self) {
-        self.admission.closed();
-        self.pase = None;
+    /// Abandons a PASE handshake in progress, as `RevokeCommissioning` requires (§11.19.8.3).
+    pub fn revoke<C: Config, const S: usize, const X: usize>(
+        &mut self,
+        stack: &mut Messaging<C, S, X>,
+    ) {
+        if self.end_pase(stack).is_some() {
+            self.admission.closed();
+        }
     }
 
-    /// When §5.5's sixty seconds runs out on the handshake in flight, if one is.
+    /// When a handshake in flight runs out of time, if one is running: §5.5's sixty seconds for
+    /// PASE, and the same for CASE, which the specification leaves open.
     ///
     /// A deadline like any other, so it goes where the loop's other deadlines go rather than
     /// into a special case: `None` means nothing is waiting.
     #[must_use]
-    pub const fn deadline(&self) -> Option<Instant> {
-        self.admission.deadline()
+    pub fn deadline(&self) -> Option<Instant> {
+        let case = self
+            .case_on
+            .map(|_| self.case_since.saturating_add(PASE_ESTABLISHMENT_TIMEOUT));
+        match (self.admission.deadline(), case) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Drives the deadlines §5.5 puts on a handshake in flight.
     ///
     /// Call it from the run loop. A handshake that was abandoned holds the channel until it is
     /// reaped, and one unanswered request would otherwise lock a device out of commissioning for
-    /// good.
-    pub fn poll(&mut self, now: Instant, window: &RefCell<CommissioningWindow>) {
-        if let Some(failure) = self.admission.poll(now) {
-            self.pase = None;
-            if failure.exit_commissioning_mode {
-                window.borrow_mut().close();
-            }
+    /// good. What comes back is the exchange the handshake ran on, whose peer is owed §5.5's
+    /// `INVALID_PARAMETER`.
+    pub fn poll<C: Config, const S: usize, const X: usize>(
+        &mut self,
+        stack: &mut Messaging<C, S, X>,
+        now: Instant,
+        window: &RefCell<CommissioningWindow>,
+    ) -> Option<ExchangeKey> {
+        if self.case_on.is_some()
+            && self.case_since.saturating_add(PASE_ESTABLISHMENT_TIMEOUT) <= now
+        {
+            self.end_case(stack);
         }
+        let failure = self.admission.poll(now)?;
+        if failure.exit_commissioning_mode {
+            window.borrow_mut().close();
+        }
+        self.end_pase(stack)
     }
 
-    /// Answers one Secure Channel message (§4.11's opcodes).
+    /// Answers one Secure Channel message (§4.11's opcodes) that arrived on `exchange`.
     ///
     /// `reply` is where the answer is written. `frame` and `evict` are the two buffers
     /// [`Messaging::install_session`] needs when a session has to be evicted to make room —
     /// §4.11.1.1's report is framed under the evicted session's own keys, so it has to be built
     /// before that session goes away, and the caller sends it afterwards.
     ///
-    /// An opcode this channel does not serve comes back with no reply at all, rather than an
-    /// error: a message for a handshake that is not running tells a stranger nothing about the
-    /// node, and a node that answered would say which handshake it is in the middle of.
+    /// A message for a handshake that is not running on that exchange comes back with no reply
+    /// at all: it tells a stranger nothing about the node, and it changes nothing. A handshake
+    /// that fails is answered with a `StatusReport` and says why in [`ChannelReply::refused`].
     pub fn on_message<C, const S: usize, const X: usize, const N: usize, K, R>(
         &mut self,
         stack: &mut Messaging<C, S, X>,
+        exchange: ExchangeKey,
         opcode: u8,
         body: &[u8],
         ctx: &ChannelContext<'_, C, N, K, R>,
@@ -274,23 +357,40 @@ impl Channel {
         K: KeyStore,
         R: Rng,
     {
+        // Sessions are established on the unsecured one, by whoever initiated the exchange.
+        if exchange.session != SessionId::UNSECURED || exchange.role != ExchangeRole::Responder {
+            return Ok(ChannelReply::SILENT);
+        }
+        let pase = self.pase_on == Some(exchange);
+        let case = self.case_on == Some(exchange);
         match opcode {
-            opcode::PBKDF_PARAM_REQUEST => self.pbkdf_param_request(body, ctx, buffers.reply),
-            opcode::PAKE1 => self.pake1(body, ctx, buffers.reply),
-            opcode::PAKE3 => self.pake3(stack, body, ctx, buffers),
-            opcode::SIGMA1 => self.sigma1(body, ctx, buffers.reply),
-            opcode::SIGMA3 => self.sigma3(stack, body, ctx, buffers),
+            opcode::PBKDF_PARAM_REQUEST if !pase && !case => {
+                self.pbkdf_param_request(stack, exchange, body, ctx, buffers.reply)
+            }
+            opcode::PAKE1 if pase => self.pake1(stack, body, ctx, buffers.reply),
+            opcode::PAKE3 if pase => self.pake3(stack, body, ctx, buffers),
+            opcode::SIGMA1 if !pase && !case => {
+                self.sigma1(stack, exchange, body, ctx, buffers.reply)
+            }
+            opcode::SIGMA3 if case => self.sigma3(stack, body, ctx, buffers),
+            // The initiator gave up. Waiting out the minute would only keep others away.
+            opcode::STATUS_REPORT if pase => {
+                self.fail_pase(stack, ctx.window);
+                Ok(ChannelReply::SILENT)
+            }
+            opcode::STATUS_REPORT if case => {
+                self.end_case(stack);
+                Ok(ChannelReply::SILENT)
+            }
             _ => Ok(ChannelReply::SILENT),
         }
     }
 
     /// §5.5's gate, then §4.14.1's first message.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "§4.13.2.4 wants an unpredictable 16-bit local session id; any 16 bits of the draw serve"
-    )]
-    fn pbkdf_param_request<C, const N: usize, K, R>(
+    fn pbkdf_param_request<C, const S: usize, const X: usize, const N: usize, K, R>(
         &mut self,
+        stack: &mut Messaging<C, S, X>,
+        exchange: ExchangeKey,
         body: &[u8],
         ctx: &ChannelContext<'_, C, N, K, R>,
         reply: &mut [u8],
@@ -300,22 +400,52 @@ impl Channel {
         K: KeyStore,
         R: Rng,
     {
-        match self.admission.admit(true, ctx.now) {
+        self.poll(stack, ctx.now, ctx.window);
+        // A node with a fabric answers PASE only while an administrator has a window open.
+        // Otherwise the printed passcode would stay a way in for the device's whole life.
+        let commissionable =
+            ctx.window.borrow().open(ctx.now).is_some() || ctx.fabrics.borrow().is_empty();
+        match self.admission.admit(commissionable, ctx.now) {
             Admit::Admitted => {}
-            refusal => {
-                // §4.11.1.3's codes: `Busy` says "not now", which is true while another
-                // commissioner holds the channel. The rest will not change until the device is
-                // put back into commissioning mode.
-                let code = if matches!(refusal, Admit::Busy) {
-                    SecureChannelCode::Busy
-                } else {
-                    SecureChannelCode::InvalidParameter
-                };
-                let len = StatusReport::secure_channel(code).encode(reply)?;
-                return Ok(ChannelReply::answer(opcode::STATUS_REPORT, len));
+            // `Busy` says "not now", which is true while another commissioner holds the channel.
+            // The rest will not change until the device is put back into commissioning mode.
+            Admit::Busy => {
+                let wait = self
+                    .admission
+                    .deadline()
+                    .map_or(PASE_ESTABLISHMENT_TIMEOUT, |d| {
+                        d.saturating_duration_since(ctx.now)
+                    });
+                return ChannelReply::busy(wait, reply);
             }
+            _ => return ChannelReply::refuse(SecureChannelCode::InvalidParameter, None, reply),
         }
 
+        self.pase_on = Some(exchange);
+        stack.hold(exchange, true);
+        match self.start_pase(stack, body, ctx, reply) {
+            Ok(len) => Ok(ChannelReply::answer(opcode::PBKDF_PARAM_RESPONSE, len)),
+            // A request this node could not parse is a failed attempt like any other: it frees
+            // the channel, and it counts towards the twenty.
+            Err(e) => {
+                self.fail_pase(stack, ctx.window);
+                ChannelReply::refuse(SecureChannelCode::InvalidParameter, Some(e), reply)
+            }
+        }
+    }
+
+    fn start_pase<C, const S: usize, const X: usize, const N: usize, K, R>(
+        &mut self,
+        stack: &mut Messaging<C, S, X>,
+        body: &[u8],
+        ctx: &ChannelContext<'_, C, N, K, R>,
+        reply: &mut [u8],
+    ) -> Result<usize>
+    where
+        C: Config,
+        K: KeyStore,
+        R: Rng,
+    {
         // §11.19.8.1: an Enhanced window runs PASE against the verifier the *administrator*
         // supplied, with that command's salt and iteration count. A Basic window carries no
         // verifier and falls back to the factory one, which is what makes it Basic.
@@ -328,36 +458,25 @@ impl Channel {
             Some(pair) => pair,
             None => (*ctx.verifier, ctx.parameters.clone()),
         };
-
         let mut responder = PaseResponder::new(
             ResponderConfig {
                 verifier,
                 parameters,
-                session_params: Some(SessionParams::default()),
+                session_params: Some(ctx.session_params),
             },
-            // A session id nothing else is using, with the low bit set so it is never zero —
-            // §4.13.2.4 reserves that for the unsecured session.
-            SessionId(ctx.rng.next_u32()? as u16 | 1),
+            stack.sessions_mut().allocate_id()?,
         );
         let mut random = [0u8; 32];
         ctx.rng.fill(&mut random)?;
-        match responder.on_pbkdf_param_request(body, &random, reply) {
-            Ok(len) => {
-                self.pase_local = responder.local_session_id();
-                self.pase = Some(responder);
-                Ok(ChannelReply::answer(opcode::PBKDF_PARAM_RESPONSE, len))
-            }
-            // A request this node could not parse is a failed attempt like any other: it frees
-            // the channel, and it counts towards the twenty.
-            Err(e) => {
-                self.fail(ctx.window);
-                Err(e)
-            }
-        }
+        let len = responder.on_pbkdf_param_request(body, &random, reply)?;
+        self.pase_local = responder.local_session_id();
+        self.pase = Some(responder);
+        Ok(len)
     }
 
-    fn pake1<C, const N: usize, K, R>(
+    fn pake1<C, const S: usize, const X: usize, const N: usize, K, R>(
         &mut self,
+        stack: &mut Messaging<C, S, X>,
         body: &[u8],
         ctx: &ChannelContext<'_, C, N, K, R>,
         reply: &mut [u8],
@@ -371,12 +490,15 @@ impl Channel {
             return Ok(ChannelReply::SILENT);
         };
         let mut random = [0u8; 32];
-        ctx.rng.fill(&mut random)?;
-        match pase.on_pake1(body, &random, reply) {
+        match ctx
+            .rng
+            .fill(&mut random)
+            .and_then(|()| pase.on_pake1(body, &random, reply))
+        {
             Ok(len) => Ok(ChannelReply::answer(opcode::PAKE2, len)),
             Err(e) => {
-                self.fail(ctx.window);
-                Err(e)
+                self.fail_pase(stack, ctx.window);
+                ChannelReply::refuse(SecureChannelCode::InvalidParameter, Some(e), reply)
             }
         }
     }
@@ -394,45 +516,49 @@ impl Channel {
         K: KeyStore,
         R: Rng,
     {
-        let Some(pase) = self.pase.as_mut() else {
+        let Some(mut pase) = self.pase.take() else {
             return Ok(ChannelReply::SILENT);
         };
-        let (len, keys) = match pase.on_pake3(body, buffers.reply) {
-            Ok(pair) => pair,
+        let done = pase.on_pake3(body, buffers.reply).and_then(|(len, keys)| {
+            let challenge = keys.attestation_challenge.clone();
+            let mut session = SecureSession::new(
+                self.pase_local,
+                pase.peer_session_id(),
+                SessionKind::Pase,
+                Role::Responder,
+                keys,
+                ctx.rng.next_u32()?,
+                ctx.now,
+            );
+            if let Some(params) = pase.peer_session_params() {
+                session.mrp = params.to_mrp();
+            }
+            let evicted = stack.install_session(
+                session,
+                ctx.now,
+                ctx.rng.next_u32()?,
+                buffers.frame,
+                buffers.evict,
+            )?;
+            Ok((len, challenge, evicted))
+        });
+        let (len, challenge, evicted) = match done {
+            Ok(done) => done,
             Err(e) => {
-                self.fail(ctx.window);
-                return Err(e);
+                self.fail_pase(stack, ctx.window);
+                return ChannelReply::refuse(
+                    SecureChannelCode::InvalidParameter,
+                    Some(e),
+                    buffers.reply,
+                );
             }
         };
-        let challenge = keys.attestation_challenge.clone();
-        let session = SecureSession::new(
-            self.pase_local,
-            pase.peer_session_id(),
-            SessionKind::Pase,
-            Role::Responder,
-            keys,
-            ctx.rng.next_u32()?,
-            ctx.now,
-        );
-        let evicted = match stack.install_session(
-            session,
-            ctx.now,
-            ctx.rng.next_u32()?,
-            buffers.frame,
-            buffers.evict,
-        ) {
-            Ok(evicted) => evicted,
-            Err(e) => {
-                self.fail(ctx.window);
-                return Err(e);
-            }
-        };
+        self.end_pase(stack);
         self.challenge = Some(challenge.clone());
         // §5.5 rule 1 holds "or has successfully established a session": the channel stays shut
         // until that session is closed.
         self.admission.established();
         Ok(ChannelReply {
-            reply: Some((opcode::STATUS_REPORT, len)),
             established: Some(Established {
                 session: self.pase_local,
                 kind: SessionKind::Pase,
@@ -440,16 +566,18 @@ impl Channel {
                 challenge: Some(challenge),
             }),
             evicted,
+            ..ChannelReply::answer(opcode::STATUS_REPORT, len)
         })
     }
 
     /// §4.14.2.3's Sigma1, answered against the fabric its destination identifier names.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "§4.13.2.4 wants an unpredictable 16-bit local session id; any 16 bits of the draw serve"
-    )]
-    fn sigma1<C, const N: usize, K, R>(
+    ///
+    /// Nothing about a handshake in flight changes until this one has been accepted: a `Sigma1`
+    /// that names no fabric here must not cost the one that did its answer.
+    fn sigma1<C, const S: usize, const X: usize, const N: usize, K, R>(
         &mut self,
+        stack: &mut Messaging<C, S, X>,
+        exchange: ExchangeKey,
         body: &[u8],
         ctx: &ChannelContext<'_, C, N, K, R>,
         reply: &mut [u8],
@@ -459,7 +587,16 @@ impl Channel {
         K: KeyStore,
         R: Rng,
     {
-        let local = SessionId(ctx.rng.next_u32()? as u16 | 1);
+        // The same peer starting over is not in anybody's way but its own.
+        if let Some(on) = self.case_on
+            && on.link() != exchange.link()
+        {
+            let age = ctx.now.saturating_duration_since(self.case_since);
+            if age < CASE_TAKEOVER_AFTER {
+                return ChannelReply::busy(CASE_TAKEOVER_AFTER.saturating_sub(age), reply);
+            }
+        }
+        let local = stack.sessions_mut().allocate_id()?;
         let mut responder_random = [0u8; 32];
         let mut ephemeral = [0u8; 32];
         let mut resumption = [0u8; 16];
@@ -471,9 +608,10 @@ impl Channel {
             super::case::accept_sigma1(
                 &sigma1,
                 &ctx.fabrics.borrow(),
+                ctx.ipks,
                 &mut *ctx.keys.borrow_mut(),
                 local,
-                Some(SessionParams::default()),
+                Some(ctx.session_params),
                 &super::case::Sigma2Randomness {
                     ephemeral: &ephemeral,
                     responder: &responder_random,
@@ -484,18 +622,24 @@ impl Channel {
         });
         match accepted {
             Ok((responder, fabric, len)) => {
+                self.end_case(stack);
                 self.case_local = local;
                 self.case_fabric = fabric;
                 self.case = Some(responder);
+                self.case_on = Some(exchange);
+                self.case_since = ctx.now;
+                stack.hold(exchange, true);
                 Ok(ChannelReply::answer(opcode::SIGMA2, len))
             }
-            // §4.11.1.3: no fabric matched, which is the ordinary answer to a Sigma1 meant for
-            // another node on the link. The initiator is told so rather than left waiting.
-            Err(_) => {
-                self.case = None;
-                let len = StatusReport::secure_channel(SecureChannelCode::NoSharedTrustRoots)
-                    .encode(reply)?;
-                Ok(ChannelReply::answer(opcode::STATUS_REPORT, len))
+            // §4.14.2.3: no fabric matched, which is the ordinary answer to a Sigma1 meant for
+            // another node on the link. Anything else is this Sigma1's own fault.
+            Err(e) => {
+                let code = if e.code() == ErrorCode::NoSession {
+                    SecureChannelCode::NoSharedTrustRoots
+                } else {
+                    SecureChannelCode::InvalidParameter
+                };
+                ChannelReply::refuse(code, Some(e), reply)
             }
         }
     }
@@ -513,66 +657,84 @@ impl Channel {
         K: KeyStore,
         R: Rng,
     {
-        let Some(responder) = self.case.as_mut() else {
+        let Some(mut responder) = self.case.take() else {
             return Ok(ChannelReply::SILENT);
         };
-        let accepted = Sigma3::decode(body).and_then(|sigma3| {
-            responder.accept_sigma3(
+        self.end_case(stack);
+        // The fabric is the one Sigma1 resolved, by index: a fabric id is the administrator's to
+        // choose, and two roots may choose the same one.
+        let done = Sigma3::decode(body).and_then(|sigma3| {
+            let fabrics = ctx.fabrics.borrow();
+            let (outcome, len) = responder.accept_sigma3(
                 &sigma3,
-                &ctx.fabrics.borrow(),
+                &fabrics,
                 self.case_fabric,
-                None,
+                ctx.utc,
                 buffers.reply,
-            )
+            )?;
+            // `local_node_id` is the one identity that cannot be left out: §4.9.2's nonce carries
+            // the sender's operational node id, which is never in the header, so a session
+            // without it encrypts everything unreadably.
+            let fabric = fabrics
+                .find(self.case_fabric)
+                .ok_or(Error::new(ErrorCode::NoSession))?;
+            let session =
+                outcome.into_session(self.case_local, fabric, ctx.rng.next_u32()?, ctx.now);
+            let evicted = stack.install_session(
+                session,
+                ctx.now,
+                ctx.rng.next_u32()?,
+                buffers.frame,
+                buffers.evict,
+            )?;
+            Ok((len, evicted))
         });
-        let (outcome, len) = match accepted {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.case = None;
-                return Err(e);
-            }
-        };
-
-        // Every identity the session needs comes from the outcome and the fabric, so it is built
-        // from both rather than field by field. `local_node_id` is the one that cannot be
-        // left out: §4.9.2's nonce carries the sender's operational node id, which is never in
-        // the header, so a session without it encrypts everything unreadably.
-        let fabric = ctx
-            .fabrics
-            .borrow()
-            .iter()
-            .find(|f| f.fabric_id == outcome.peer.fabric_id)
-            .cloned();
-        let Some(fabric) = fabric else {
-            self.case = None;
-            return Ok(ChannelReply::answer(opcode::STATUS_REPORT, len));
-        };
-        let index = fabric.index;
-        let session = outcome.into_session(self.case_local, &fabric, ctx.rng.next_u32()?, ctx.now);
-        let evicted = stack.install_session(
-            session,
-            ctx.now,
-            ctx.rng.next_u32()?,
-            buffers.frame,
-            buffers.evict,
-        )?;
-        self.case = None;
-        Ok(ChannelReply {
-            reply: Some((opcode::STATUS_REPORT, len)),
-            established: Some(Established {
-                session: self.case_local,
-                kind: SessionKind::Case,
-                fabric: index,
-                challenge: None,
+        match done {
+            Ok((len, evicted)) => Ok(ChannelReply {
+                established: Some(Established {
+                    session: self.case_local,
+                    kind: SessionKind::Case,
+                    fabric: self.case_fabric,
+                    challenge: None,
+                }),
+                evicted,
+                ..ChannelReply::answer(opcode::STATUS_REPORT, len)
             }),
-            evicted,
-        })
+            Err(e) => {
+                ChannelReply::refuse(SecureChannelCode::InvalidParameter, Some(e), buffers.reply)
+            }
+        }
+    }
+
+    /// Forgets the PASE handshake, and lets go of the exchange it ran on.
+    fn end_pase<C: Config, const S: usize, const X: usize>(
+        &mut self,
+        stack: &mut Messaging<C, S, X>,
+    ) -> Option<ExchangeKey> {
+        self.pase = None;
+        let on = self.pase_on.take()?;
+        stack.hold(on, false);
+        Some(on)
+    }
+
+    fn end_case<C: Config, const S: usize, const X: usize>(
+        &mut self,
+        stack: &mut Messaging<C, S, X>,
+    ) {
+        self.case = None;
+        if let Some(on) = self.case_on.take() {
+            stack.hold(on, false);
+        }
     }
 
     /// §5.5's failure path: the attempt frees the channel, counts towards the twenty, and closes
     /// the window when it reaches them.
-    fn fail(&mut self, window: &RefCell<CommissioningWindow>) {
-        self.pase = None;
+    fn fail_pase<C: Config, const S: usize, const X: usize>(
+        &mut self,
+        stack: &mut Messaging<C, S, X>,
+        window: &RefCell<CommissioningWindow>,
+    ) {
+        self.end_pase(stack);
         if self.admission.failed().exit_commissioning_mode {
             window.borrow_mut().close();
         }

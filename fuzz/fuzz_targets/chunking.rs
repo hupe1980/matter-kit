@@ -123,10 +123,16 @@ impl matter_kit::im::ClusterHandler for Fuzzed<'_> {
             }
         }
     }
+}
 
-    fn data_version(&self, _r: &Resolved<'_>) -> Option<u32> {
-        Some(7)
+/// Every cluster at version 7.
+#[derive(Debug)]
+struct Seven;
+impl matter_kit::dm::DataVersionSource for Seven {
+    fn version(&self, _endpoint: u16, _cluster: u32) -> u32 {
+        7
     }
+    fn touch(&self, _endpoint: u16, _cluster: u32) {}
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -146,7 +152,8 @@ fuzz_target!(|data: &[u8]| {
     let mut scratch = [0u8; 4096];
 
     let handler = Fuzzed { shape };
-    let server = Server::new(Node::new(ENDPOINTS), &All, &handler, usize::MAX);
+    let server =
+        Server::new(Node::new(ENDPOINTS), &All, &handler, usize::MAX).with_data_versions(&Seven);
     let paths = [AttributePath::wildcard()];
 
     let mut cursor = ReadCursor::START;

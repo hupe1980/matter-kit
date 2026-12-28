@@ -31,68 +31,43 @@
 //!
 //! # What is here and what is not
 //!
-//! The record model, the TXT keys, the DNS wire format, a responder that turns a query into a
-//! response, and the *schedule* that says when anything may be sent at all — RFC 6762 §8's
-//! probing and announcing, §9's conflict resolution and §6's rate limits, in [`schedule`].
-//! [`responder`] decides what a message says; [`schedule`] decides when. Neither owns a socket
-//! or a clock: the caller polls, sends, and sleeps until [`Schedule::wake_at`].
+//! The TXT keys, the DNS wire format, the records of an advertisement ([`responder`]), and
+//! [`Advertiser`]: the node's own records and the Multicast DNS responder that publishes them. It
+//! owns neither a socket nor a clock.
 //!
 //! What is not here: the `std` OS backends (Avahi, systemd-resolved, `dns-sd`) and the SRP
 //! client Thread requires — platform code rather than protocol.
 //!
 //! ```
-//! use matter_kit::discovery::{
-//!     self, CommissionableSubtypes, COMMISSIONABLE_SERVICE,
-//! };
-//! use matter_kit::discovery::responder::{Advertisement, Responder};
-//! use matter_kit::discovery::txt::{CommissionableTxt, CommissioningMode};
+//! use matter_kit::discovery::advertiser::{Advertiser, Identity};
 //! use matter_kit::msg::VendorId;
+//! use matter_kit::platform::{Instant, sim::SimRng};
 //!
-//! // §4.3.1.14's own example: discriminator 840, in commissioning mode after an
-//! // OpenCommissioningWindow.
-//! let txt = CommissionableTxt {
+//! let identity = Identity {
 //!     discriminator: 840,
-//!     commissioning_mode: CommissioningMode::Enhanced,
-//!     ..CommissionableTxt::default()
-//! }
-//! .encode()?;
+//!     vendor_id: VendorId(0xFFF1),
+//!     product_id: 0x8000,
+//!     port: matter_kit::PORT,
+//! };
+//! let mut advertiser = Advertiser::<5, 6>::new(identity, &SimRng::new(1))?
+//!     .with_link_layer_address(&[0xB7, 0x5A, 0xFB, 0x45, 0x8E, 0xCD])?
+//!     .with_address([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0xF5, 0x15, 0x57, 0x6F, 0x97, 0x83, 0x3F, 0x30])?;
 //!
-//! // The instance name is random and changes whenever the node enters commissioning mode;
-//! // the host name comes from a link-layer address.
-//! let instance = discovery::commissionable_instance_name(0xDD20_0C20_D25A_E5F7);
-//! let host = discovery::host_name(&[0xB7, 0x5A, 0xFB, 0x45, 0x8E, 0xCD])?;
-//! assert_eq!(instance.as_str(), "DD200C20D25AE5F7");
-//!
-//! // `_CM` is derived from the same commissioning mode the TXT key is, so the two cannot
-//! // disagree — §4.3.1.3 forbids publishing it when `CM=0`.
-//! let subtypes = CommissionableSubtypes::new(840, CommissioningMode::Enhanced);
-//! let mut advertisement =
-//!     Advertisement::new(&instance, COMMISSIONABLE_SERVICE, &host, 11111, txt.finish());
-//! for subtype in subtypes.labels() {
-//!     advertisement = advertisement.with_subtype(subtype)?;
-//! }
-//! advertisement = advertisement.with_address([
-//!     0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0xF5, 0x15, 0x57, 0x6F, 0x97, 0x83, 0x3F, 0x30,
-//! ])?;
-//!
-//! let advertisements = [advertisement];
-//! let responder = Responder::new(&advertisements);
-//! let mut buf = [0u8; 1024];
-//! let announcement = responder.announce(&mut buf)?;
-//! assert!(!announcement.is_empty());
+//! // The first thing a node says is what it is, unasked.
+//! let mut buf = [0u8; 1280];
+//! assert!(advertiser.poll(Instant::ZERO, &mut buf).is_some());
+//! assert_eq!(advertiser.host(), "B75AFB458ECD");
 //! # Ok::<(), matter_kit::Error>(())
 //! ```
 
 pub mod advertiser;
 pub mod dns;
 pub mod responder;
-pub mod schedule;
 pub mod txt;
 
 pub use advertiser::Advertiser;
 pub use dns::{Name, ReadData, ReadRecord, RecordType, ResourceRecords};
-pub use responder::{Advertisement, Responder};
-pub use schedule::{Action, Phase, Schedule};
+pub use responder::Advertisement;
 pub use txt::{CommissionableTxt, CommissioningMode, MrpAdvertisement, OperationalTxt, TxtWriter};
 
 use heapless::String;

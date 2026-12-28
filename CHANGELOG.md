@@ -9,6 +9,119 @@ Notable changes to the published crate, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-28
+
+Home Assistant's Matter server (matter.js) commissions and operates a solar inverter, a battery, a
+heat pump and a charger built with this crate. A device's clusters now run by themselves, and the
+root endpoint is one type.
+
+### Added
+
+- `node::Root`, `node::Tables` and `node::Passcode` — the root endpoint's clusters, handlers and the
+  tables behind them, from a product, its attestation material and a passcode.
+- `node::Runtime` drives every cluster. `ClusterHandler::turn` acts on time and reports events and
+  changes, and `next_turn` says when it wants to run again; the runtime's own deadline includes it.
+  A reading that comes from a hook is compared at an interval (`Runtime::with_sampling`) and reported
+  when it changed.
+- `examples/energy_device.rs` serves Solar Power, Battery Storage, Heat Pump or EVSE, and
+  `interop/js` runs all four against `matter-server`. The site's interop page has the results.
+- `clusters::power_source`, and events in Electrical Power and Energy Measurement, General
+  Diagnostics (`BootReason`), Basic Information (`StartUp`) and the energy clusters. The generator
+  emits a type for every event payload.
+- `attestation::TrustStore` and `TrustAnchors` — which PAAs and Certification Declaration signers a
+  commissioner accepts, and what is revoked. `attestation::verify_device` runs all of §6.2.3.1.
+- `attestation::factory::DevelopmentAttestation` — a certificate chain and Certification Declaration
+  for a development device, in one call.
+- `ctx.defer()` — a command whose answer takes time is asked again later, and other clients are
+  served meanwhile. Network Commissioning's scan and connect use it.
+- `discovery::Advertiser` answers and announces by itself (`receive`, `poll`, `next_deadline`):
+  announcements, goodbyes, known-answer suppression, unicast answers, plain DNS resolvers, rate limits
+  and a new name on a conflict. It publishes several addresses, the retransmission timings, the device
+  type and the long-idle-time key, and names the host after the link-layer address.
+- `Groups::with_keys` — `AddGroup` refuses a group the node has no key for (§1.3.7.1.3).
+- `ClusterHandler::holds_claim` — how a cluster with atomic attributes says that the client writing
+  one holds the claim.
+- `ClusterHandler` for `Option<H>` and `()`.
+- `clusters::general_diagnostics::Uptime`, and `DeviceLoadStatus` counted by the runtime.
+- A fuzz target for a whole node: sessions, commands, subscriptions and time in any order.
+
+### Changed
+
+- **Breaking.** `Commissioner::new` takes a `TrustStore` and stops at `Step::AttestationFailed` when
+  the device does not pass. `Commissioner::accept_unattested` goes on. It reads the product's ids
+  first (`Step::Read`, `on_product`).
+- **Breaking.** `Plan::new` takes the fabric's identity protection key. It was derived from a
+  signature, which gave each node another key when the signer was randomised.
+- **Breaking.** `Advertiser::refresh` takes the open window or `None`, and an `Rng`; `instance` is an
+  `Option`; `with_address` returns a `Result`.
+- **Breaking.** `dns::Name`, `Question` and `ReadRecord` borrow the message. A name may have any
+  number of labels up to 255 octets.
+- **Breaking.** Events reach the event log through `turn`. `take_events` is gone from every cluster,
+  and so are the public `Event` enums of the energy, mode, water heater and OTA requestor clusters.
+  The runtime does the polling a device's own loop used to do.
+- On a node that knows the time (`Runtime::set_utc`), Commodity Price, Commodity Tariff and Electrical
+  Grid Conditions follow it by themselves. A tariff also needs `CommodityTariff::set_utc_offset`.
+- **Breaking.** `EnergyEvse` calls one hook, `apply`, with the supply that is in effect, and saves and
+  restores its state as one `Saved`.
+- **Breaking.** `NetworkDriver` starts an operation and is polled for its end, and has `commit` and
+  `revert`: a lapsed fail-safe restores the credentials as well as the list.
+- **Breaking.** `GroupKeyManagement::new` takes its group table by value.
+- **Breaking.** `group::PeerTable` takes the `Config` that its size is checked against.
+- **Breaking.** BTP and PAFTP agree on a `segment_size` rather than an ATT MTU.
+- **Breaking.** `im::client::ReportAssembler` returns attributes and events, and an error for a report
+  it could not hold.
+- **Breaking.** `SessionKind` lives in `msg`; `session` re-exports it.
+- `Mode::new` checks the mode tags: one standard tag per mode, no duplicates, and the tags each mode
+  cluster requires (App §1.10 and the derived clusters).
+- The footprint image is a whole light on `node::Runtime` with its default sizes. It used to link
+  selected parts of the stack, so the size stated for 0.5.0 was too small.
+- `StartUpOnOff` is writable.
+- Scenes report the capacity left to each fabric, and `FabricSceneInfo` from the first scene on.
+- `StdTimer` uses one thread instead of one per sleep. `FileKv` reports failed deletes and syncs its
+  directory. `StdUdp::bind_mdns` sends with a hop limit of 255.
+
+### Removed
+
+- **Breaking.** `discovery::{Responder, Schedule, MulticastLimiter, Tiebreaker}` and their constants.
+  The names a node publishes are random or its fabric's own, so nothing has to be probed for.
+- **Breaking.** `ClusterHandler::data_version`, `Subscriptions::reprime_all`,
+  `InteractionContext::under_claim` and `atomic::ClaimRef`.
+- **Breaking.** `Commissioner::verify_attestation_against` and the identity key derivation.
+
+### Security
+
+These are in 0.5.0. Upgrade any device or commissioner built on it.
+
+- A commissioned node accepted PASE with no commissioning window open, so the passcode alone was
+  enough to pair again.
+- A CASE session was bound by Fabric ID. When two fabrics on a node share an ID, the administrator of
+  one got a session on the other.
+- One unauthenticated datagram with a high message counter kept other peers from pairing or opening a
+  session until the device restarted.
+- `CommissioningComplete` was accepted over PASE after `AddNOC`.
+
+### Fixed
+
+- A subscription lost a change that came during its priming report, was not renewed after a report
+  that nobody answered, and got only the first message of a long report.
+- Wildcard event paths skipped the access check, and fabric-sensitive entries were shown to other
+  fabrics.
+- A refused write of the access control list left the list empty.
+- A groupcast acted on endpoints outside its group.
+- An unrecognised `Sigma1` ended a CASE handshake another peer had running.
+- `AddNOC` takes an empty `ICACValue` for none: matter.js sends one when its fabric has no intermediate
+  certificate.
+- A write with an outdated `DataVersion` was accepted.
+- A node in no fabric whose passcode was locked out still advertised itself as commissionable.
+- `Runtime::run` spun after a finished PASE session with no window, and went deaf after a socket error.
+- `EnableCharging` with a window in the past switched the charger on, and an expired window did not
+  switch it off.
+- A power adjustment was accepted while the appliance was paused; a fault or an opt-out did not end
+  one.
+- A composed energy device's own utility types were not counted by `energy::validate`.
+- BDX: `BlockQueryWithSkip` failed when the length was known, and a sender-driven transfer sent ahead
+  of the acknowledgement.
+
 ## [0.5.0] — 2026-12-16
 
 Matter 1.6.1: the cluster library and device types are generated from `data_model/1.6.1`, and
@@ -325,7 +438,8 @@ commissioning and the fail-safe; the interaction model with subscriptions, event
 access control; DNS-SD discovery; BDX and OTA; groupcast; and the cluster library generated from
 the CSA data model with the conformance expression for every element.
 
-[Unreleased]: https://github.com/hupe1980/matter-kit/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/hupe1980/matter-kit/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/hupe1980/matter-kit/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hupe1980/matter-kit/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hupe1980/matter-kit/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/hupe1980/matter-kit/compare/v0.2.0...v0.3.0

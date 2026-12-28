@@ -805,6 +805,7 @@ fn over_pase(now: Instant) -> InteractionContext<'static> {
 fn over_case(fabric: u8, now: Instant) -> InteractionContext<'static> {
     InteractionContext {
         fabric_index: Some(FabricIndex(fabric)),
+        session_kind: Some(matter_kit::msg::SessionKind::Case),
         now,
         ..InteractionContext::default()
     }
@@ -1122,6 +1123,7 @@ fn the_breadcrumb_round_trips_through_a_read_and_a_write() {
             })],
             &InteractionContext::default(),
             false,
+            &mut matter_kit::im::WriteAction::new(),
             &mut out,
         )
         .expect("write");

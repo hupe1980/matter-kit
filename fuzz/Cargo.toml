@@ -213,3 +213,10 @@ path = "fuzz_targets/tariff.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "node"
+path = "fuzz_targets/node.rs"
+test = false
+doc = false
+bench = false

@@ -719,11 +719,34 @@ impl<C: Config, const N: usize, const S: usize, const T: usize> Acl<C, N, S, T> 
     ///
     /// A write of the whole `ACL` attribute replaces only the accessing fabric's entries;
     /// every other fabric's are untouched, because they were never visible to the writer.
+    ///
+    /// All or nothing: the new list is checked before the old one goes, because a refused write
+    /// that had already emptied the list would leave no administrator to send another.
+    ///
+    /// # Errors
+    ///
+    /// As [`add`](Self::add).
     pub fn replace_fabric(
         &mut self,
         fabric: FabricIndex,
-        entries: impl IntoIterator<Item = Entry<S, T>>,
+        entries: impl IntoIterator<Item = Entry<S, T>, IntoIter: Clone>,
     ) -> Result<()> {
+        let entries = entries.into_iter();
+        if entries
+            .clone()
+            .any(|e| e.fabric_index != fabric || !e.is_well_formed())
+        {
+            bail!(InvalidArgument)
+        }
+        let count = entries.clone().count();
+        let others = self
+            .entries
+            .len()
+            .saturating_sub(self.len_of_fabric(fabric));
+        if count > <Self as crate::config::Capacity>::PER_FABRIC || count > N.saturating_sub(others)
+        {
+            bail!(NoSpace)
+        }
         self.entries.retain(|entry| entry.fabric_index != fabric);
         for entry in entries {
             self.add(entry)?;

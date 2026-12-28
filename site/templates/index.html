@@ -4,7 +4,7 @@
 <section class="hero">
   <div class="wrap">
     <p class="eyebrow">Matter {{ config.extra.spec_version }} · Rust · <code>no_std</code></p>
-    <h1>The Matter stack, sized at compile time.</h1>
+    <h1>A Matter stack in Rust for devices and controllers</h1>
     <p class="lede">{{ section.extra.tagline }}</p>
     <div class="cta">
       <a class="btn primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
@@ -16,7 +16,7 @@
 </section>
 
 <section class="wrap pillars" aria-label="Design">
-  <h2>Five decisions that are hard to retrofit</h2>
+  <h2>Why matter-kit</h2>
   <div class="grid">
   {%- for p in section.extra.pillars %}
     <article class="card">
@@ -28,13 +28,7 @@
 </section>
 
 <section class="wrap sample" aria-label="Example">
-  <h2>Sizing is a type, not a build flag</h2>
-  <p>
-    Every table in the stack — fabrics, sessions, exchanges, subscriptions, access-control
-    entries — is a fixed-capacity array whose length comes from a trait. The specification's
-    minima are <code>const</code> assertions, so a node that could not pass certification does
-    not compile.
-  </p>
+  <h2>Table sizes are checked at compile time</h2>
 {{ section.content | safe }}
 </section>
 
@@ -42,10 +36,8 @@
 <section class="wrap faq" aria-label="Questions">
   <h2>Questions</h2>
   {%- for f in section.extra.faq %}
-  <details>
-    <summary>{{ f.q }}</summary>
-    <p>{{ f.a }}</p>
-  </details>
+  <h3>{{ f.q }}</h3>
+  <p>{{ f.a }}</p>
   {%- endfor %}
 </section>
 <script type="application/ld+json">
@@ -58,11 +50,13 @@
 {%- endif %}
 
 <section class="wrap closing">
-  <h2>Where to go next</h2>
+  <h2>Guides</h2>
   <ul class="next">
-    <li><a href="{{ get_url(path='@/docs/getting-started.md') }}">Getting started</a> — install, serve a node, run the examples.</li>
-    <li><a href="{{ get_url(path='@/docs/matter-in-ten-minutes.md') }}">Matter in ten minutes</a> — fabrics, clusters, commissioning, explained from scratch.</li>
-    <li><a href="{{ get_url(path='@/docs/status.md') }}">Status</a> — what is built, layer by layer.</li>
+    <li><a href="{{ get_url(path='@/docs/getting-started.md') }}">Getting started</a> — install, run the light, build a device.</li>
+    <li><a href="{{ get_url(path='@/docs/matter-in-ten-minutes.md') }}">Matter in ten minutes</a> — nodes, fabrics, clusters and commissioning.</li>
+    <li><a href="{{ get_url(path='@/docs/energy.md') }}">Energy devices</a> — solar, batteries, heat pumps, chargers, tariffs.</li>
+    <li><a href="{{ get_url(path='@/docs/interop.md') }}">Interoperability</a> — results with chip-tool, the CSA Test Harness and Home Assistant.</li>
+    <li><a href="{{ get_url(path='@/docs/status.md') }}">Status</a> — what each layer supports.</li>
   </ul>
 </section>
 

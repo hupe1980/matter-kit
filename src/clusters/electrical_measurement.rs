@@ -27,12 +27,15 @@
 //! exact would chase noise all evening. The struct is the appliance's honest statement of what
 //! its numbers are worth.
 
+use core::cell::Cell;
+
 use crate::clusters::generated::electrical_energy_measurement as spec_energy;
 use crate::clusters::generated::electrical_power_measurement as spec_power;
 use crate::clusters::generated::power_topology as spec_topology;
 use crate::dm::spec::{Conforming, Optional};
-use crate::dm::{Resolved, ResolvedCommand};
+use crate::dm::{EventPriority, Resolved, ResolvedCommand};
 use crate::im::{ClusterHandler, ClusterId, CommandId, InteractionContext, Status, StatusIb};
+use crate::platform::{Duration, Instant};
 use crate::tlv::{Tag, TlvWriter, ToTlv};
 
 use super::Cluster;
@@ -83,7 +86,9 @@ pub trait PowerMeterHooks {
     /// server provides", which is exactly this list.
     fn accuracy(&self) -> &[power::MeasurementAccuracyStruct<'_>];
 
-    /// `Ranges` (§2.13.5.4) — the extremes seen over the measurement period.
+    /// `Ranges` (§2.13.5.4) — the extremes seen over the last complete measurement period.
+    ///
+    /// A period that ends later than the one before raises `MeasurementPeriodRanges`.
     fn ranges(&self) -> &[power::MeasurementRangeStruct] {
         &[]
     }
@@ -169,13 +174,21 @@ pub trait PowerMeterHooks {
 #[derive(Debug)]
 pub struct ElectricalPowerMeasurement<'a, H: PowerMeterHooks> {
     hooks: &'a H,
+    /// When the period `Ranges` was last raised for ended.
+    period: Cell<Option<Period>>,
 }
+
+/// The end of a measurement period, on whichever clocks the meter has.
+type Period = (Option<u32>, Option<u64>);
 
 impl<'a, H: PowerMeterHooks> ElectricalPowerMeasurement<'a, H> {
     /// A cluster over `hooks`.
     #[must_use]
     pub const fn new(hooks: &'a H) -> Self {
-        Self { hooks }
+        Self {
+            hooks,
+            period: Cell::new(None),
+        }
     }
 
     /// The descriptor for an instance, derived from the specification's tables.
@@ -200,6 +213,31 @@ impl<'a, H: PowerMeterHooks> ElectricalPowerMeasurement<'a, H> {
 }
 
 impl<H: PowerMeterHooks> ClusterHandler for ElectricalPowerMeasurement<'_, H> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        // "The server SHALL NOT mark this attribute ready for report if the last time this was
+        // done was more recently than 1 second ago."
+        turn.sample_every(power::ID, Duration::from_secs(1));
+        let ranges = self.hooks.ranges();
+        let period = ranges.first().map(|r| (r.end_timestamp, r.end_systime));
+        if period.is_some() && self.period.replace(period) != period {
+            turn.raise_with(
+                power::ID,
+                power::MEASUREMENT_PERIOD_RANGES,
+                EventPriority::Info,
+                None,
+                |w| {
+                    w.start_structure(Tag::Context(7))?;
+                    w.start_array(Tag::Context(0))?;
+                    for range in ranges {
+                        range.to_tlv(w, Tag::Anonymous)?;
+                    }
+                    w.end_container()?;
+                    w.end_container()
+                },
+            );
+        }
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,
@@ -278,6 +316,10 @@ impl<H: PowerMeterHooks> Cluster for ElectricalPowerMeasurement<'_, H> {
 }
 
 /// What the energy meter has totalled.
+///
+/// The hooks may count continuously. The cluster takes a snapshot every so often
+/// ([`with_snapshots_every`](ElectricalEnergyMeasurement::with_snapshots_every)), serves that,
+/// and raises `CumulativeEnergyMeasured` with it, so attribute and event always agree.
 pub trait EnergyMeterHooks {
     /// `Accuracy` (§2.12.6.1) — mandatory, the same argument as the power meter's.
     fn accuracy(&self) -> energy::MeasurementAccuracyStruct<'_>;
@@ -296,7 +338,8 @@ pub trait EnergyMeterHooks {
     ///
     /// The reading an EMS actually uses moment to moment: a cumulative total says what the
     /// meter has ever seen, and the difference between two of them is arithmetic the client
-    /// has to get right across a reset. This one carries its own window.
+    /// has to get right across a reset. This one carries its own window, and a window that ends
+    /// later than the last raises `PeriodicEnergyMeasured`.
     fn periodic_imported(&self) -> Option<energy::EnergyMeasurementStruct> {
         None
     }
@@ -319,13 +362,52 @@ pub trait EnergyMeterHooks {
 #[derive(Debug)]
 pub struct ElectricalEnergyMeasurement<'a, H: EnergyMeterHooks> {
     hooks: &'a H,
+    every: Duration,
+    /// The totals as last taken, and when: imported, exported.
+    cumulative: Cell<Option<(Instant, Totals)>>,
+    /// The window `PeriodicEnergyMeasured` was last raised for.
+    periodic: Cell<Totals>,
 }
+
+type Totals = (
+    Option<energy::EnergyMeasurementStruct>,
+    Option<energy::EnergyMeasurementStruct>,
+);
+
+/// How often the totals are taken unless
+/// [`with_snapshots_every`](ElectricalEnergyMeasurement::with_snapshots_every) says otherwise:
+/// "the server SHALL NOT delay marking this attribute as ready for report for longer than 60
+/// seconds" (§2.12.6.2).
+pub const SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
 
 impl<'a, H: EnergyMeterHooks> ElectricalEnergyMeasurement<'a, H> {
     /// A cluster over `hooks`.
     #[must_use]
     pub const fn new(hooks: &'a H) -> Self {
-        Self { hooks }
+        Self {
+            hooks,
+            every: SNAPSHOT_EVERY,
+            cumulative: Cell::new(None),
+            periodic: Cell::new((None, None)),
+        }
+    }
+
+    /// Takes the totals every `every`, between one second and a minute.
+    #[must_use]
+    pub fn with_snapshots_every(mut self, every: Duration) -> Self {
+        self.every = every.clamp(Duration::from_secs(1), SNAPSHOT_EVERY);
+        self
+    }
+
+    /// The totals to serve: the last snapshot, or before the first turn what the meter says.
+    fn totals(&self) -> Totals {
+        match self.cumulative.get() {
+            Some((_, totals)) => totals,
+            None => (
+                self.hooks.cumulative_imported(),
+                self.hooks.cumulative_exported(),
+            ),
+        }
     }
 
     /// The descriptor for an instance, derived from the specification's tables.
@@ -338,6 +420,40 @@ impl<'a, H: EnergyMeterHooks> ElectricalEnergyMeasurement<'a, H> {
 }
 
 impl<H: EnergyMeterHooks> ClusterHandler for ElectricalEnergyMeasurement<'_, H> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        // "The server SHALL NOT mark this attribute ready for report if the last time this was
+        // done was more recently than 1 second ago."
+        let due = match self.cumulative.get() {
+            Some((at, _)) => turn.now() >= at.saturating_add(self.every),
+            None => true,
+        };
+        if due {
+            let before = self.cumulative.get().map(|(_, totals)| totals);
+            let totals = (
+                self.hooks.cumulative_imported(),
+                self.hooks.cumulative_exported(),
+            );
+            self.cumulative.set(Some((turn.now(), totals)));
+            if totals != (None, None) && before != Some(totals) {
+                turn.raise(&spec_energy::CumulativeEnergyMeasuredEvent {
+                    energy_imported: totals.0,
+                    energy_exported: totals.1,
+                });
+            }
+        }
+        let window = (
+            self.hooks.periodic_imported(),
+            self.hooks.periodic_exported(),
+        );
+        if window != (None, None) && self.periodic.replace(window) != window {
+            turn.raise(&spec_energy::PeriodicEnergyMeasuredEvent {
+                energy_imported: window.0,
+                energy_exported: window.1,
+            });
+        }
+        turn.sample_every(energy::ID, Duration::from_secs(1));
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,
@@ -353,8 +469,8 @@ impl<H: EnergyMeterHooks> ClusterHandler for ElectricalEnergyMeasurement<'_, H> 
             };
         match resolved.attribute {
             energy::ACCURACY => full(self.hooks.accuracy().to_tlv(w, tag)),
-            energy::CUMULATIVE_ENERGY_IMPORTED => reading(w, self.hooks.cumulative_imported()),
-            energy::CUMULATIVE_ENERGY_EXPORTED => reading(w, self.hooks.cumulative_exported()),
+            energy::CUMULATIVE_ENERGY_IMPORTED => reading(w, self.totals().0),
+            energy::CUMULATIVE_ENERGY_EXPORTED => reading(w, self.totals().1),
             energy::PERIODIC_ENERGY_IMPORTED => reading(w, self.hooks.periodic_imported()),
             energy::PERIODIC_ENERGY_EXPORTED => reading(w, self.hooks.periodic_exported()),
             energy::CUMULATIVE_ENERGY_RESET => match self.hooks.cumulative_reset() {

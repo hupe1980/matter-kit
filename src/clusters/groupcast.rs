@@ -4,9 +4,8 @@
 //! > configuring, managing, and using groups in Matter. It is designed to replace the legacy
 //! > Groups cluster.
 //!
-//! One cluster where there used to be three. §1.3's Groups held the membership, §11.2's Group
-//! Key Management held the keys and the map between them, and an administrator had to drive
-//! both in the right order on every endpoint. `JoinGroup` does all of it in one command: the
+//! With §1.3's Groups and §11.2's Group Key Management an administrator sets membership, keys and
+//! the map between them separately, on every endpoint. `JoinGroup` does all of it in one command: the
 //! group, the endpoints, the key set and — optionally — the key itself.
 //!
 //! # One multicast address instead of one per group
@@ -43,6 +42,7 @@ use core::cell::RefCell;
 use crate::clusters::generated::groupcast as spec_gc;
 use crate::config::Config;
 use crate::crypto::{SYMMETRIC_KEY_LENGTH_BYTES, SymmetricKey};
+use crate::dm::EventPriority;
 use crate::dm::spec::{Conforming, Optional};
 use crate::dm::{Resolved, ResolvedCommand};
 use crate::group::keys::{EpochKey, GroupKeySecurityPolicy, GroupKeySet, GroupKeys, KeySetId};
@@ -51,7 +51,7 @@ use crate::im::{
 };
 use crate::msg::{FabricIndex, GroupId};
 use crate::platform::{Duration, Instant, PeerAddr};
-use crate::tlv::{ContainerKind, Tag, TlvWriter};
+use crate::tlv::{Tag, TlvWriter};
 
 use super::Cluster;
 
@@ -134,9 +134,9 @@ impl TestEvent {
         }
     }
 
-    /// The event's data, as §7.14 stores it: context tag 7, then the fields.
-    pub fn encode<'b>(&self, buf: &'b mut [u8]) -> crate::error::Result<&'b [u8]> {
-        let mut w = TlvWriter::new_in(buf, ContainerKind::Structure);
+    /// The event's data, as §7.14 stores it: context tag 7, then the fields. `fabric` is the
+    /// global `FabricIndex` field a fabric-sensitive event has to include (§7.14.4).
+    pub fn encode(&self, fabric: FabricIndex, w: &mut TlvWriter<'_>) -> crate::error::Result<()> {
         w.start_structure(Tag::Context(7))?;
         if let Some(a) = &self.source {
             w.octets(Tag::Context(0), a)?;
@@ -160,14 +160,14 @@ impl TestEvent {
             w.bool(Tag::Context(6), a)?;
         }
         w.unsigned(Tag::Context(7), u64::from(self.result.value()))?;
-        w.end_container()?;
-        w.finish()
+        w.unsigned(Tag::Context(0xFE), u64::from(fabric.0))?;
+        w.end_container()
     }
 }
 
 /// What [`node::Runtime`](crate::node::Runtime) needs from a Groupcast cluster besides serving
 /// it: the addresses to join, and the test mode.
-pub trait Groupcasting {
+pub trait Groupcasting: super::group_key_management::GroupTable {
     /// Every multicast address a listener membership needs (§11.27.5.1): `FF05::FA` for the
     /// `IanaAddr` groups, the §2.5.6.2 address for each `PerGroup` one.
     fn addresses(
@@ -179,8 +179,6 @@ pub trait Groupcasting {
     fn under_test(&self, mode: TestMode, now: Instant) -> Option<FabricIndex>;
     /// Queues one event for the fabric under test. A full queue drops its oldest.
     fn record(&self, fabric: FabricIndex, event: &TestEvent);
-    /// Every queued event, oldest first, encoded for the event log.
-    fn take_test_events(&self, each: &mut dyn FnMut(FabricIndex, crate::error::Result<&[u8]>));
 }
 
 /// The test mode in force: who asked, what for, until when.
@@ -374,6 +372,22 @@ impl<'a, C: Config, const M: usize, const E: usize, const K: usize, const G: usi
 impl<C: Config, const M: usize, const E: usize, const K: usize, const G: usize> ClusterHandler
     for Groupcast<'_, C, M, E, K, G>
 {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        for (fabric, event) in core::mem::take(&mut *self.test_events.borrow_mut()) {
+            turn.raise_with(
+                ID,
+                GROUPCAST_TESTING_EVENT,
+                EventPriority::Info,
+                Some(fabric),
+                |w| event.encode(fabric, w),
+            );
+        }
+    }
+
+    fn next_turn(&self) -> Option<crate::platform::Instant> {
+        (!self.test_events.borrow().is_empty()).then_some(crate::platform::Instant::ZERO)
+    }
+
     /// §11.27.6.1: memberships are fabric-scoped, and a stale one keeps this node listening
     /// on a multicast address for a fabric it has left.
     fn on_lifecycle(&self, event: crate::im::Lifecycle) {
@@ -414,10 +428,7 @@ impl<C: Config, const M: usize, const E: usize, const K: usize, const G: usize> 
             MEMBERSHIP => {
                 let memberships = self.memberships.borrow();
                 full(w.start_array(tag))?;
-                for entry in memberships
-                    .iter()
-                    .filter(|m| !ctx.fabric_filtered || ctx.fabric_index == Some(m.fabric_index))
-                {
+                for entry in memberships.iter().filter(|m| ctx.lists(m.fabric_index)) {
                     full(w.start_structure(Tag::Anonymous))?;
                     full(w.unsigned(Tag::Context(0), u64::from(entry.group.0)))?;
                     if self.is_listener() {
@@ -436,7 +447,10 @@ impl<C: Config, const M: usize, const E: usize, const K: usize, const G: usize> 
                         .iter()
                         .find(|(f, g, _)| *f == entry.fabric_index && *g == entry.group)
                         .map_or(0xFFFF, |(_, _, k)| *k);
-                    full(w.unsigned(Tag::Context(2), u64::from(key_set)))?;
+                    // The one fabric-sensitive field.
+                    if ctx.owns(entry.fabric_index) {
+                        full(w.unsigned(Tag::Context(2), u64::from(key_set)))?;
+                    }
                     if self.is_listener() {
                         full(w.bool(Tag::Context(3), entry.has_auxiliary_acl))?;
                     }
@@ -949,12 +963,5 @@ impl<C: Config, const M: usize, const E: usize, const K: usize, const G: usize> 
             let _ = events.remove(0);
         }
         let _ = events.push((fabric, *event));
-    }
-
-    fn take_test_events(&self, each: &mut dyn FnMut(FabricIndex, crate::error::Result<&[u8]>)) {
-        for (fabric, event) in core::mem::take(&mut *self.test_events.borrow_mut()) {
-            let mut buf = [0u8; 64];
-            each(fabric, event.encode(&mut buf));
-        }
     }
 }

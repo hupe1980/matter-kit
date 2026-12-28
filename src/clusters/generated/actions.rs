@@ -1086,6 +1086,132 @@ impl<'a> FromTlv<'a> for DisableActionWithDurationFields {
     }
 }
 
+/// The data of `StateChanged` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StateChangedEvent {
+    /// `ActionID`, field 0.
+    pub action_id: u16,
+    /// `InvokeID`, field 1.
+    pub invoke_id: u32,
+    /// `NewState`, field 2.
+    pub new_state: ActionStateEnum,
+}
+
+impl ToTlv for StateChangedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.action_id.to_tlv(w, Tag::Context(0))?;
+        self.invoke_id.to_tlv(w, Tag::Context(1))?;
+        self.new_state.to_tlv(w, Tag::Context(2))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for StateChangedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut action_id = None;
+        let mut invoke_id = None;
+        let mut new_state = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => action_id = Some(<u16>::from_tlv(reader, &field)?),
+                Some(1) => invoke_id = Some(<u32>::from_tlv(reader, &field)?),
+                Some(2) => new_state = Some(<ActionStateEnum>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            action_id: action_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            invoke_id: invoke_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            new_state: new_state.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for StateChangedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `ActionFailed` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActionFailedEvent {
+    /// `ActionID`, field 0.
+    pub action_id: u16,
+    /// `InvokeID`, field 1.
+    pub invoke_id: u32,
+    /// `NewState`, field 2.
+    pub new_state: ActionStateEnum,
+    /// `Error`, field 3.
+    pub error: ActionErrorEnum,
+}
+
+impl ToTlv for ActionFailedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.action_id.to_tlv(w, Tag::Context(0))?;
+        self.invoke_id.to_tlv(w, Tag::Context(1))?;
+        self.new_state.to_tlv(w, Tag::Context(2))?;
+        self.error.to_tlv(w, Tag::Context(3))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for ActionFailedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut action_id = None;
+        let mut invoke_id = None;
+        let mut new_state = None;
+        let mut error = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => action_id = Some(<u16>::from_tlv(reader, &field)?),
+                Some(1) => invoke_id = Some(<u32>::from_tlv(reader, &field)?),
+                Some(2) => new_state = Some(<ActionStateEnum>::from_tlv(reader, &field)?),
+                Some(3) => error = Some(<ActionErrorEnum>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            action_id: action_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            invoke_id: invoke_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            new_state: new_state.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            error: error.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for ActionFailedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

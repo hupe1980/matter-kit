@@ -226,6 +226,16 @@ impl SessionId {
     pub const UNSECURED: Self = Self(0);
 }
 
+/// How a session was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionKind {
+    /// PASE — from a passcode, during commissioning. Has no fabric and no operational
+    /// identity: the peer has proved it knows the passcode and nothing more.
+    Pase,
+    /// CASE — from operational certificates. The peer's Node ID is proved.
+    Case,
+}
+
 /// A 16-bit exchange identifier (Core §4.4.3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ExchangeId(pub u16);

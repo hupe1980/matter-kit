@@ -188,7 +188,9 @@ impl<'a> FromTlv<'a> for TLSEndpointStruct<'a> {
             ccdid: ccdid.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             reference_count: reference_count
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }

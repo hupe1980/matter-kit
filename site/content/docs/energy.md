@@ -1,238 +1,125 @@
 +++
 title = "Energy"
-description = "Finding solar, battery, heat-pump and charger devices in a node; Device Energy Management, EVSE, Water Heater and the measurement clusters; tariffs, prices and grid conditions."
+description = "Matter energy management in Rust: solar, battery, heat pump, water heater and EV charger devices, power adjustment, tariffs, prices and grid conditions."
 weight = 6
+
+[extra]
+seo_title = "Matter energy management in Rust: solar, battery, heat pump, EVSE"
 +++
 
-A car charger is the largest controllable load in most houses and almost the only one that does
-not care *when* it runs, so long as it is full by morning. A hot water tank is a battery that
-stores heat. A heat pump can modulate between a fifth and all of its rated power. The Matter
-energy clusters exist so that something else — a tariff, a solar forecast, a grid signal — can
-decide the hours in between.
+matter-kit covers both sides of home energy management: the **devices** that report and shift their
+power, and the **energy manager** that finds and steers them.
 
-Five clusters, and none of them is usable alone. §9.2.5 says so outright:
+```sh
+cargo run --example energy_device --features std solar   # or battery, heat-pump, evse
+```
 
-> This cluster does not report electrical power and electrical energy. Devices that use this
-> cluster SHALL also support the Electrical Power Measurement and optionally support the
-> Electrical Energy Measurement cluster to allow an energy management system to perform its
-> role.
+## Which clusters does an energy device need?
 
-**Device Energy Management** negotiates, the **measurement** clusters answer "did it work?", and
-the appliance cluster — **Energy EVSE**, **Water Heater Management** — does the thing.
+| Cluster | Says |
+|---|---|
+| Electrical Power Measurement, Electrical Energy Measurement | What the device uses or produces |
+| Power Topology | What that measurement covers: the node, an endpoint, or a set |
+| Device Energy Management | What the device can shift, and takes orders to do so |
+| Energy EVSE, Water Heater Management | How to run a charger or a hot-water tank |
+| Power Source | A battery's state of charge |
 
-## Seven features, seven negotiating positions
+Sections named on this page are in the Application Cluster Specification, and `DL` is the Device
+Library.
 
-§9.2.4 splits flexibility into things an appliance may or may not physically be able to offer,
-and the division is not arbitrary: "typically, appliances with a heating element cannot have
-their power consumption adjusted and can only be paused or delayed". A washing machine offers
-`STA` (delay the start) and `PAU` (pause mid-cycle). An inverter-driven heat pump offers `PA`
-(run at this power). An EMS reads the feature map and knows which conversation it can have.
+**Power is negative when a device generates**, for solar and for a discharging battery. **A missing
+reading is null**, never zero.
+
+## Which endpoint has the battery's power?
+
+Solar Power, Battery Storage and Heat Pump are composed: the endpoint with the device type is only
+the entry point, and the measurements are on its parts (DL §14.3.1). `energy::devices` finds them
+from descriptor data, whichever client read it:
 
 ```rust,ignore
-use matter_kit::clusters::device_energy_management::{DemHooks, DeviceEnergyManagement, feature};
+for device in energy::devices(&node) {
+    device.kind();              // Kind::BatteryStorage
+    device.grid_sensor();       // power at the connection point
+    device.battery_sensor();    // power of the battery itself
+    device.battery_source();    // state of charge
+    device.energy_management(); // where to send orders
+    device.solar();             // the solar part of a hybrid inverter
+}
+energy::validate(&node, |defect| eprintln!("{defect}"));
+```
 
+Components of one type are told apart by their semantic tags. If two endpoints claim the same role the
+answer is `None`, and `validate` names the conflict.
+
+## How does a device offer flexibility?
+
+It claims the features it can keep, and implements `DemHooks`:
+
+| Feature | The device can |
+|---|---|
+| Power Adjustment | Run at a given power for a time |
+| Pausable | Pause and resume |
+| Start Time Adjustment | Start later or earlier |
+| Power, State, Forecast reporting | Tell its plan |
+| Constraint-based and Forecast Adjustment | Change its plan on request |
+
+```rust,ignore
 let dem = DeviceEnergyManagement::new(&appliance, feature::POWER_ADJUSTMENT | feature::PAUSABLE);
 ```
 
-Each command is gated on its feature twice over: the derived descriptor leaves it out of
-`AcceptedCommandList`, and the handler refuses it. Those are two separate arguments a device can
-get out of step, which is the only reason the second check earns its place.
+- **The user can opt out** of grid optimisation, of local optimisation, or of both. The cluster
+  refuses orders with a cause the user has opted out of.
+- **An order ends by itself.** A new order replaces the running one without an end event (§9.2.9.1.4).
+- **Limits are checked**: power or duration outside the offered range is refused.
 
-## The user can always say no
+## How does a charger behave when the energy manager fails?
 
-`OptOutState` is the householder's veto, and it is not advisory. Every adjusting command carries
-an `AdjustmentCauseEnum`, and one the opt-out forbids is `CONSTRAINT_ERROR` before anything else
-is considered.
-
-It is **per reason**, not a switch:
-
-| `OptOutState` | local optimisation | grid optimisation |
-|---|---|---|
-| `NoOptOut` | permitted | permitted |
-| `LocalOptOut` | refused | permitted |
-| `GridOptOut` | permitted | refused |
-| `OptOut` | refused | refused |
-
-Someone who has opted out of grid optimisation may still want their own solar used, and a
-cluster that collapsed the two would take that away.
-
-## Overlapping adjustments do not each end
-
-§9.2.9.1.4 explains itself:
-
-> a battery inverter ESA may be sent a new request every 5 seconds to adjust its discharge power
-> based on real-time meter readings. Each command may have a 60 second duration, but this command
-> is superseded after 5 seconds by a new request.
-
-So a replacement emits no `PowerAdjustEnd`, and no new `PowerAdjustStart` either — only the last
-one to expire says anything. §7.14.2's event store is a fixed ring, and a cluster that reported
-each of twelve adjustments a minute would push everything else out of it.
-
-## Every enable has an end
-
-The EVSE cluster is built around one idea: `ChargingEnabledUntil` is a *timestamp*, and "a value
-in the past or 0x0 indicates that EVSE charging SHALL be disabled" (§9.3.8.4). So the ordinary
-failure of a home energy manager — it crashes, the Wi-Fi drops — leaves the car charging until
-the window it was given runs out, rather than for ever or not at all. The same section makes the
-attribute persistent, "for example a temporary power failure should not stop the vehicle from
-being charged".
-
-Charging and discharging are **two axes**, not three states. Enabling charging from `Disabled`
-gives `ChargingEnabled`; enabling it while discharging gives `Enabled`; each window expiring
-drops back to whatever the other still allows. A device that treated `SupplyState` as a single
-mode would turn vehicle-to-home off every time a charge window ended.
+`EnableCharging` has an end time. If the manager crashes, charging stops at that time and not before
+(§9.3.8.4). Charging and discharging have separate windows, so one can end while the other goes on.
 
 ```rust,ignore
-use matter_kit::clusters::energy_evse::{EnergyEvse, EvseHooks};
-
-// `T` is how many charging targets one day may hold.
-let evse: EnergyEvse<'_, WallBox, 10> = EnergyEvse::new(&wall_box, feature::CHARGING_PREFERENCES);
-evse.start(stored_charging_until, stored_discharging_until);
+let evse: EnergyEvse<'_, WallBox> = EnergyEvse::new(&wall_box, feature::CHARGING_PREFERENCES);
+evse.restore(saved);                 // after a restart
+let to_store = evse.saved();         // whenever it changed
 ```
 
-Those timestamps are `epoch-s`, in UTC, and a monotonic clock cannot compare them. `EvseHooks::utc`
-is where they come from; an EVSE whose clock has never been set reports `None` and then never
-expires a window on its own. Guessing would either cut a charge short or run one past the hour
-the user was quoted.
+`EvseHooks::apply` receives the supply that is in effect: whether to charge, and the lowest and
+highest current after circuit, cable, vehicle and user limits. `EvseHooks::utc` gives the time.
+Without it, a window cannot end on time.
 
-Every EVSE command is `OT` — Operate *and Timed*. §8.7.4's Timed transaction is what stops an
-`EnableCharging` meant for two in the morning arriving at six in the evening.
+## Mode clusters
 
-## One Mode Base, ten clusters
-
-Ten clusters in the 1.6 library are "derived from the Mode Base cluster and define additional
-mode tags and namespaced enumerated values" — Energy EVSE Mode, Water Heater Mode, Dishwasher
-Mode, Laundry Washer Mode and six more. They differ in their id, their PICS code and their tags,
-and in nothing else. So there is one implementation, and the cluster id is a const parameter:
+Energy EVSE Mode, Water Heater Mode, Dishwasher Mode and the others share one implementation:
 
 ```rust,ignore
-use matter_kit::clusters::generated::energy_evse_mode;
-use matter_kit::clusters::mode::Mode;
-
 let mode = Mode::<_, { energy_evse_mode::ID }>::new(
     &energy_evse_mode::CLUSTER, &appliance, SUPPORTED_MODES, 0,
 )?;
 ```
 
-A const parameter rather than a field, because `Cluster::ID` is an associated constant and that
-is what lets a tuple dispatch. One implementation therefore produces ten distinct *types* —
-which is exactly right for an endpoint that has two mode clusters.
+`new` refuses modes that a controller could not tell apart, or that lack a tag the cluster requires.
 
-`Mode::new` enforces §1.10.6.1 at construction: at least two modes, every `Mode` unique, every
-`Label` unique, and every *set* of mode tags distinct from the others. A device that shipped two
-modes a controller could not tell apart would leave a user picking between identical entries in
-a list, with no way to know why.
-
-`ChangeToMode` answers inside its response, not with an interaction-layer status: §1.10.7.1.1
-wants a `StatusText` a person can read, and that is what tells them why the dishwasher would not
-switch to Heavy.
-
-## Null is the honest reading
-
-Every measured value in the two measurement clusters is nullable, and the specification means
-it. A meter that has not taken a reading, or whose sensor has failed, reports null — not zero.
-Zero is a measurement; it says the appliance is drawing nothing. An energy manager that could
-not tell the two apart would balance a house against a number nobody measured.
-
-`Accuracy` is mandatory and it is not decoration. A current-transformer clamp is worth ±2% above
-a couple of amps and nearly nothing below; an EMS that treated a 15 W reading from one as exact
-would chase noise all evening.
-
-And **Power Topology** says what the meter is measuring at all — the whole node, an endpoint and
-its children, or a named set. A measurement without a scope is a number with no meaning: 400 W
-could be the house, one socket, or a circuit.
-
-## What a whole EVSE looks like
-
-```text
-endpoint 0   Root Node
-endpoint 1   Energy EVSE          Device Energy Management, Energy EVSE, Energy EVSE Mode
-endpoint 2   Electrical Sensor    Power Topology, Electrical Power/Energy Measurement
-```
-
-Two endpoints, serving different clusters, which is what
-[routing by endpoint](@/docs/clusters.md#more-than-one-endpoint) is for.
-`tests/energy.rs` builds exactly that node and checks both endpoints against the Device Library
-before it asserts anything else.
-
-## Which endpoint is which
-
-Solar Power, Battery Storage and Heat Pump are *composed* device types — DL §14.3.1: "A Solar
-Power device is always defined via endpoint composition" — and in practice so are EVSE and Water
-Heater. The endpoint that claims the type is only the entry point. Power, energy, state of charge
-and flexibility live on the component endpoints its `PartsList` names. A battery has two Power
-Sources and two Electrical Sensors, and only their semantic tags (`Grid`, `Battery`) say which is
-the premises connection and which is the battery.
-
-`energy::devices` reads that from descriptor facts alone, so it works on a node you are building
-and on a node a controller read, over this crate's client or anything else:
+## Tariffs, prices and grid conditions
 
 ```rust,ignore
-use matter_kit::energy::{self, EndpointFacts};
-
-let node = [
-    EndpointFacts::new(1, &[dt::BATTERY_STORAGE.entry()], &[]).with_parts(&[2, 3, 4, 5, 6]),
-    EndpointFacts::new(2, &[dt::POWER_SOURCE.entry()], &[power_source::ID]).with_tags(&grid),
-    // …
-];
-let battery = energy::devices(&node).next().unwrap();
-battery.grid_sensor();      // the AC sensor at the connection point
-battery.battery_sensor();   // the DC sensor of the battery itself
-battery.battery_source();   // BatPercentRemaining, BatCapacity
-battery.energy_management(); // what to negotiate with
-```
-
-Three rules make the answer trustworthy:
-
-- **Direct parts only.** A hybrid inverter's Solar Power has sensors of its own, and a
-  `PartsList` written as the full family lists them under the battery too. A part that another
-  part lists is not the device's own component. `solar()` hands it back as a device of its own.
-- **Standard tags only.** A tag with a manufacturer code lives in the manufacturer's namespace
-  (Core §9.8.1), so it is never read as `Battery`.
-- **Ambiguity is `None`, not a guess.** Two endpoints that both claim to be the battery sensor
-  answer `None`. An energy manager that read the wrong one would steer a battery by its
-  inverter's numbers.
-
-`energy::validate` checks each device against its Device Type Requirements table: missing and
-duplicated components, and the clusters, features and attributes each component must carry
-(features and attributes only where the descriptors are known). Each defect prints as a
-sentence: `endpoint 20 has no Power Source component`.
-
-## Tariffs
-
-A Commodity Tariff (App §9.12) is a calendar. Day entries start at a minute past local midnight
-and are grouped into day patterns for days of the week. Calendar periods say which patterns hold
-from which date, individual days override them (a holiday, a critical-peak event), and tariff
-periods map each day entry to components: a price, a peak flag, a power threshold.
-
-`Tariff` holds that calendar as borrowed slices. `Tariff::check` enforces §9.12's rules, such as
-one pattern per weekday, the first entry at midnight, and every id resolving. `Tariff::at(utc,
-offset)` answers §9.12.9's question of which components are active at an instant. Minutes are
-counted in the meter's own time zone, so the UTC offset, daylight saving included, is an
-argument: the crate keeps no time-zone database.
-
-```rust,ignore
-use matter_kit::clusters::commodity_tariff::{CommodityTariff, feature};
-
 let tariff = CommodityTariff::new(feature::PRICING);
-tariff.load(&TARIFF)?;              // refused tariffs leave the old one served
-loop {
-    if tariff.tick(utc_now(), utc_offset()) {
-        versions.touch(endpoint, commodity_tariff::ID);
-    }
-    sleep_until(tariff.wake_at());   // NextDayEntryDate
-}
+tariff.load(&TARIFF)?;              // checked first; a refused tariff leaves the old one
+tariff.set_utc_offset(3600);        // the meter's time zone, daylight saving included
+runtime.set_utc(epoch_s, now);      // a time the device trusts
 ```
 
-On a controller, the same `Tariff::at` resolves a tariff read from a meter, so the two ends
-cannot disagree about what the tariff means.
+From then on the node follows the tariff and tells subscribers about each change.
 
-**Commodity Price** (§9.9) and **Electrical Grid Conditions** (§9.13) take a schedule of periods
-instead: the one covering the clock is current, the ones after it are the forecast, and crossing
-into another arms the change event. A schedule out of order, overlapping, or longer than 56
-periods is refused. A price's components must sum to its price. While
-`LocalGenerationAvailable` is `false`, the local carbon figures are served equal to the grid's,
-as §9.13.5.2.5 requires.
+- **Commodity Tariff** is a calendar of day patterns, seasons and exceptions. An energy manager
+  resolves one it has read with `Tariff::at(utc, offset)`, which returns the components in force.
+  The crate has no time-zone database, so the offset comes from you.
+- **Commodity Price** and **Electrical Grid Conditions** take a list of periods: the current one, and
+  the forecast after it.
 
-[`examples/energy.rs`](https://github.com/hupe1980/matter-kit/blob/main/examples/energy.rs)
-locates a battery, its solar strings and a wall box, then walks a day of a time-of-use tariff.
+[`examples/energy.rs`](https://github.com/hupe1980/matter-kit/blob/main/examples/energy.rs) finds a
+battery and a charger in a node and walks through a day of a tariff.
+
+## Can I limit a device's power to a range?
+
+No. Matter 1.6.1 has set points, not ranges: `PowerAdjustRequest` holds one power for a time. To keep
+a device under a limit, send a new order when the limit changes.

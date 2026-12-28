@@ -1,0 +1,36 @@
+# matter-kit
+
+> A Matter 1.6.1 smart-home stack in Rust for devices, bridges and controllers. One no_std crate, no heap, no async runtime of its own. Licensed MIT or Apache-2.0. Pre-1.0.
+
+- Install: `cargo add matter-kit`. Minimum Rust version: 1.88.
+- Not certified: the Connectivity Standards Alliance certifies products, not libraries.
+- Not included: radio drivers, storage of the node's state, access to the Distributed Compliance Ledger.
+
+## Guides
+
+- [Matter in ten minutes](https://hupe1980.github.io/matter-kit/docs/matter-in-ten-minutes/): What Matter is and how it works: nodes, endpoints, clusters, fabrics, commissioning with PASE and CASE, subscriptions and discovery.
+- [Getting started](https://hupe1980.github.io/matter-kit/docs/getting-started/): Build a Matter device in Rust: install matter-kit, commission the example light with chip-tool, describe endpoints and clusters, and run the node.
+- [Messaging](https://hupe1980.github.io/matter-kit/docs/messaging/): How matter-kit turns a datagram into a message: sessions, decryption, replay protection, exchanges, the Message Reliability Protocol and denial-of-service limits.
+- [The data model](https://hupe1980.github.io/matter-kit/docs/data-model/): How a Matter node serves reads, writes, invokes, subscriptions, events, timed requests, chunked reports and atomic writes, and what your cluster code has to do.
+- [Clusters](https://hupe1980.github.io/matter-kit/docs/clusters/): Choose Matter clusters in Rust: descriptors derived from the CSA data model, conformance checks, device types, hooks for your hardware, and how to build a bridge.
+- [Energy](https://hupe1980.github.io/matter-kit/docs/energy/): Matter energy management in Rust: solar, battery, heat pump, water heater and EV charger devices, power adjustment, tariffs, prices and grid conditions.
+- [Controllers](https://hupe1980.github.io/matter-kit/docs/controller/): Write a Matter controller in Rust: issue certificates, commission devices, verify attestation, watch subscriptions, serve OTA updates and share state between threads.
+- [Access control](https://hupe1980.github.io/matter-kit/docs/access-control/): How Matter access control lists work: entries, privileges, wildcards, CASE Authenticated Tags, the first administrator and group access, with matter-kit in Rust.
+- [Commissioning](https://hupe1980.github.io/matter-kit/docs/commissioning/): How a Matter device is commissioned: the passcode and PASE, attempt limits, device attestation, operational certificates, CASE, the fail-safe and multi-admin.
+- [Discovery](https://hupe1980.github.io/matter-kit/docs/discovery/): How Matter devices are found with DNS-SD and mDNS: service names, TXT records, and the built-in Multicast DNS responder in matter-kit.
+- [Bluetooth](https://hupe1980.github.io/matter-kit/docs/bluetooth/): Commission a Matter device over Bluetooth LE with matter-kit: the advertisement, the BTP session over GATT, and what your BLE stack has to provide.
+- [Groups](https://hupe1980.github.io/matter-kit/docs/groups/): Matter Groupcast in Rust: control many lights with one multicast message, manage group keys, protect against replay and give groups access.
+- [Large data](https://hupe1980.github.io/matter-kit/docs/large-data/): Firmware updates, logs and certificates in Matter: the TCP transport, the Bulk Data Exchange protocol (BDX), the OTA Requestor and TLS certificate clusters.
+- [Testing](https://hupe1980.github.io/matter-kit/docs/testing/): Test a Matter device in Rust without hardware or waiting: a simulated IPv6 network with a virtual clock and packet loss, and how matter-kit itself is tested.
+- [Interoperability](https://hupe1980.github.io/matter-kit/docs/interop/): matter-kit test results with chip-tool, the CSA Test Harness, Home Assistant's Matter Server (matter.js) and rs-matter, by version and device type.
+- [Status](https://hupe1980.github.io/matter-kit/docs/status/): Which parts of Matter 1.6.1 matter-kit supports, by layer and specification section, what it does not include, and how much flash and RAM a light needs.
+- [Stability](https://hupe1980.github.io/matter-kit/docs/stability/): matter-kit's compatibility policy: semantic versioning before 1.0, the minimum supported Rust version, and which parts are not covered.
+- [Specification index](https://hupe1980.github.io/matter-kit/docs/coverage/): Which sections of the Matter 1.6 specification matter-kit implements in which Rust module, generated from the source.
+
+## Reference
+
+- [API reference](https://docs.rs/matter-kit): every module, with the specification sections it implements
+- [Source](https://github.com/hupe1980/matter-kit)
+- [Example light](https://github.com/hupe1980/matter-kit/blob/main/examples/light.rs): a complete device
+- [Changelog](https://github.com/hupe1980/matter-kit/blob/main/CHANGELOG.md)
+- [Security policy](https://github.com/hupe1980/matter-kit/blob/main/SECURITY.md)

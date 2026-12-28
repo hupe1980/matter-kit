@@ -26,6 +26,8 @@
     clippy::cast_sign_loss
 )]
 
+mod common;
+
 use core::cell::RefCell;
 use matter_kit::Config;
 
@@ -42,7 +44,7 @@ use matter_kit::group::peers::PeerTable;
 use matter_kit::group::wire::{self, Received, Sender};
 use matter_kit::im::{ClusterHandler, InteractionContext, Status};
 use matter_kit::msg::{ExchangeId, FabricIndex, GroupId, NodeId, ProtocolHeader, ProtocolId};
-use matter_kit::platform::PeerAddr;
+use matter_kit::platform::{Instant, PeerAddr};
 use matter_kit::tlv::{ContainerKind, Tag, TlvReader, TlvWriter, Value};
 
 const F1: FabricIndex = FabricIndex(1);
@@ -267,7 +269,7 @@ fn one_command_makes_a_node_able_to_send_and_receive() {
         .send(&key, LIGHTS, &header, b"on", false, &mut scratch, &mut out)
         .expect("send");
 
-    let mut peers = PeerTable::<4, 2>::new();
+    let mut peers = PeerTable::<matter_kit::DefaultConfig>::new();
     let mut datagram = out[..n].to_vec();
     let received = wire::receive(
         &mut datagram,
@@ -992,9 +994,7 @@ fn disabling_test_mode_drops_what_it_queued() {
     fixture
         .invoke(&cluster, gc::GROUPCAST_TESTING, &testing(0, None), &ctx)
         .unwrap();
-    let mut drained = 0;
-    cluster.take_test_events(&mut |_, _| drained += 1);
-    assert_eq!(drained, 0);
+    assert!(common::events(&cluster, Instant::ZERO).is_empty());
     assert_eq!(fabric_under_test(&fixture, &cluster, &ctx), 0);
 }
 
@@ -1013,9 +1013,9 @@ fn a_test_event_encodes_only_what_it_knows() {
         },
     );
     let mut fields = Vec::new();
-    cluster.take_test_events(&mut |fabric, encoded| {
-        assert_eq!(fabric, F1);
-        let mut reader = TlvReader::new_in(encoded.unwrap(), ContainerKind::Structure);
+    for event in common::events(&cluster, Instant::ZERO) {
+        assert_eq!(event.fabric_index, Some(F1));
+        let mut reader = TlvReader::new_in(&event.data, ContainerKind::Structure);
         reader.next_element().unwrap().unwrap();
         loop {
             let field = reader.next_element().unwrap().unwrap();
@@ -1029,11 +1029,11 @@ fn a_test_event_encodes_only_what_it_knows() {
             };
             fields.push((field.tag.context().unwrap(), value));
         }
-    });
+    }
     assert_eq!(
         fields,
-        [(2, 7), (3, 1), (6, 0), (7, 0)],
-        "group, endpoint, access denied, Success"
+        [(2, 7), (3, 1), (6, 0), (7, 0), (0xFE, 1)],
+        "group, endpoint, access denied, Success, FabricIndex"
     );
 }
 

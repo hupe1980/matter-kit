@@ -316,13 +316,14 @@ fn a_bdx_direction_names_its_own_opcodes() {
     );
 }
 
-/// RFC 1035 §3.1: a name is a sequence of length-prefixed labels, and building one from labels
-/// has to produce the same thing reading one back does.
+/// RFC 1035 §3.1: a name is a sequence of length-prefixed labels.
 #[test]
-fn a_dns_name_round_trips_through_its_labels() {
+fn a_dns_name_is_read_label_by_label() {
     use matter_kit::discovery::dns::Name;
 
-    let name = Name::from_labels(&[b"_matter", b"_tcp", b"local"]).expect("a valid name");
+    let message = b"\x07_matter\x04_tcp\x05local\x00";
+    let (name, end) = Name::decode(message, 0).expect("a valid name");
+    assert_eq!(end, message.len());
     let labels: Vec<&[u8]> = name.labels().collect();
     assert_eq!(labels, vec![&b"_matter"[..], &b"_tcp"[..], &b"local"[..]]);
 }

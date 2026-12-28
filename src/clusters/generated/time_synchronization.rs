@@ -859,6 +859,192 @@ impl<'a> FromTlv<'a> for SetDefaultNTPFields<'a> {
     }
 }
 
+/// The data of `DSTTableEmpty` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DSTTableEmptyEvent;
+
+impl ToTlv for DSTTableEmptyEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for DSTTableEmptyEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for DSTTableEmptyEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `DSTStatus` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DSTStatusEvent {
+    /// `DSTOffsetActive`, field 0.
+    pub dst_offset_active: bool,
+}
+
+impl ToTlv for DSTStatusEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.dst_offset_active.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for DSTStatusEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut dst_offset_active = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => dst_offset_active = Some(<bool>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            dst_offset_active: dst_offset_active
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for DSTStatusEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `TimeZoneStatus` (event `0x02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimeZoneStatusEvent<'a> {
+    /// `Offset`, field 0.
+    pub offset: i32,
+    /// `Name`, field 1.
+    pub name: Option<&'a str>,
+}
+
+impl<'a> ToTlv for TimeZoneStatusEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.offset.to_tlv(w, Tag::Context(0))?;
+        if let Some(value) = &self.name {
+            value.to_tlv(w, Tag::Context(1))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for TimeZoneStatusEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut offset = None;
+        let mut name = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => offset = Some(<i32>::from_tlv(reader, &field)?),
+                Some(1) => name = Some(<&'a str>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            offset: offset.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            name,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for TimeZoneStatusEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x02;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `TimeFailure` (event `0x03`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimeFailureEvent;
+
+impl ToTlv for TimeFailureEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for TimeFailureEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for TimeFailureEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x03;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `MissingTrustedTimeSource` (event `0x04`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MissingTrustedTimeSourceEvent;
+
+impl ToTlv for MissingTrustedTimeSourceEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for MissingTrustedTimeSourceEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for MissingTrustedTimeSourceEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x04;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

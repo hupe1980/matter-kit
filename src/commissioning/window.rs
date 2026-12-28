@@ -115,6 +115,8 @@ pub struct EphemeralVerifier {
 #[derive(Debug, Default)]
 pub struct CommissioningWindow {
     open: Option<OpenWindow>,
+    #[cfg(feature = "rustcrypto")]
+    revoked: Option<Option<super::failsafe::Cleanup>>,
 }
 
 impl CommissioningWindow {
@@ -127,7 +129,11 @@ impl CommissioningWindow {
     /// A closed window — what a device boots with.
     #[must_use]
     pub const fn new() -> Self {
-        Self { open: None }
+        Self {
+            open: None,
+            #[cfg(feature = "rustcrypto")]
+            revoked: None,
+        }
     }
 
     /// The window, if one is open as of `now`.
@@ -161,6 +167,19 @@ impl CommissioningWindow {
     /// forgotten.
     pub fn close(&mut self) {
         self.open = None;
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    /// Leaves for the node what `RevokeCommissioning` owes and no cluster can do (§11.19.8.3):
+    /// ending every PASE session, and the cleanup of the fail-safe one of them held.
+    pub(crate) fn leave_revocation(&mut self, cleanup: Option<super::failsafe::Cleanup>) {
+        self.revoked = Some(cleanup);
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    /// What [`leave_revocation`](Self::leave_revocation) left, once.
+    pub(crate) fn take_revocation(&mut self) -> Option<Option<super::failsafe::Cleanup>> {
+        self.revoked.take()
     }
 
     /// Clears `AdminFabricIndex` when the administrator's fabric is removed (§11.19.7.2).

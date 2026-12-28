@@ -113,6 +113,9 @@ pub struct Component {
     pub presence: Presence,
     /// The tag that tells it apart from another component of the same type.
     pub tag: Option<Tag>,
+    /// Whether every component of the type owes `needs`, or one of them. More sensors than the
+    /// required one may measure a phase or a panel and carry less.
+    pub every: bool,
     /// What the composition demands of its clusters.
     pub needs: &'static [Need],
 }
@@ -128,6 +131,8 @@ pub struct Composition {
 
 const TAG_LIST: Need = Need::features(descriptor::ID, descriptor::feature::TAG_LIST);
 const MEASURES_POWER_AND_ENERGY: [Need; 2] = [Need::cluster(epm::ID), Need::cluster(eem::ID)];
+pub(super) const ADJUSTS_POWER: [Need; 1] =
+    [Need::features(dem::ID, dem::feature::POWER_ADJUSTMENT)];
 const AC_VOLTAGE_AND_CURRENT: Need = Need::with(
     epm::ID,
     epm::feature::ALTERNATING_CURRENT,
@@ -142,12 +147,14 @@ pub static EVSE: Composition = Composition {
             device_type: dt::POWER_SOURCE.id,
             presence: Presence::Mandatory,
             tag: None,
+            every: false,
             needs: &[],
         },
         Component {
             device_type: dt::DEVICE_ENERGY_MANAGEMENT.id,
             presence: Presence::Mandatory,
             tag: None,
+            every: false,
             needs: &[Need::features(
                 dem::ID,
                 dem::feature::POWER_FORECAST_REPORTING,
@@ -157,6 +164,7 @@ pub static EVSE: Composition = Composition {
             device_type: dt::ELECTRICAL_SENSOR.id,
             presence: Presence::Mandatory,
             tag: None,
+            every: false,
             needs: &MEASURES_POWER_AND_ENERGY,
         },
     ],
@@ -170,18 +178,21 @@ pub static WATER_HEATER: Composition = Composition {
             device_type: dt::POWER_SOURCE.id,
             presence: Presence::Optional,
             tag: None,
+            every: false,
             needs: &[],
         },
         Component {
             device_type: dt::TEMPERATURE_SENSOR.id,
             presence: Presence::Optional,
             tag: None,
+            every: true,
             needs: &[],
         },
         Component {
             device_type: dt::DEVICE_ENERGY_MANAGEMENT.id,
             presence: Presence::Optional,
             tag: None,
+            every: false,
             needs: &[Need::features(
                 dem::ID,
                 dem::feature::POWER_FORECAST_REPORTING,
@@ -191,6 +202,7 @@ pub static WATER_HEATER: Composition = Composition {
             device_type: dt::ELECTRICAL_SENSOR.id,
             presence: Presence::IfComponent(dt::DEVICE_ENERGY_MANAGEMENT.id),
             tag: None,
+            every: false,
             needs: &MEASURES_POWER_AND_ENERGY,
         },
     ],
@@ -204,6 +216,7 @@ pub static SOLAR_POWER: Composition = Composition {
             device_type: dt::POWER_SOURCE.id,
             presence: Presence::Mandatory,
             tag: None,
+            every: false,
             needs: &[
                 Need::features(power_source::ID, power_source::feature::WIRED),
                 TAG_LIST,
@@ -213,18 +226,21 @@ pub static SOLAR_POWER: Composition = Composition {
             device_type: dt::TEMPERATURE_SENSOR.id,
             presence: Presence::Optional,
             tag: None,
+            every: true,
             needs: &[TAG_LIST],
         },
         Component {
             device_type: dt::DEVICE_ENERGY_MANAGEMENT.id,
             presence: Presence::Optional,
             tag: None,
-            needs: &[Need::features(dem::ID, dem::feature::POWER_ADJUSTMENT)],
+            every: false,
+            needs: &ADJUSTS_POWER,
         },
         Component {
             device_type: dt::ELECTRICAL_SENSOR.id,
             presence: Presence::Mandatory,
             tag: None,
+            every: false,
             needs: &[
                 Need::with(
                     epm::ID,
@@ -245,6 +261,7 @@ pub static BATTERY_STORAGE: Composition = Composition {
             device_type: dt::POWER_SOURCE.id,
             presence: Presence::Mandatory,
             tag: Some(Tag::GRID),
+            every: false,
             needs: &[
                 TAG_LIST,
                 Need::features(power_source::ID, power_source::feature::WIRED),
@@ -254,6 +271,7 @@ pub static BATTERY_STORAGE: Composition = Composition {
             device_type: dt::POWER_SOURCE.id,
             presence: Presence::Mandatory,
             tag: Some(Tag::BATTERY),
+            every: false,
             needs: &[
                 TAG_LIST,
                 Need::with(
@@ -276,24 +294,28 @@ pub static BATTERY_STORAGE: Composition = Composition {
             device_type: dt::SOLAR_POWER.id,
             presence: Presence::Optional,
             tag: None,
+            every: false,
             needs: &[],
         },
         Component {
             device_type: dt::TEMPERATURE_SENSOR.id,
             presence: Presence::Optional,
             tag: None,
+            every: true,
             needs: &[TAG_LIST],
         },
         Component {
             device_type: dt::DEVICE_ENERGY_MANAGEMENT.id,
             presence: Presence::Mandatory,
             tag: None,
-            needs: &[Need::features(dem::ID, dem::feature::POWER_ADJUSTMENT)],
+            every: false,
+            needs: &ADJUSTS_POWER,
         },
         Component {
             device_type: dt::ELECTRICAL_SENSOR.id,
             presence: Presence::Mandatory,
             tag: Some(Tag::GRID),
+            every: false,
             needs: &[
                 TAG_LIST,
                 AC_VOLTAGE_AND_CURRENT,
@@ -304,6 +326,7 @@ pub static BATTERY_STORAGE: Composition = Composition {
             device_type: dt::ELECTRICAL_SENSOR.id,
             presence: Presence::Mandatory,
             tag: Some(Tag::BATTERY),
+            every: false,
             needs: &[
                 TAG_LIST,
                 Need::with(
@@ -324,7 +347,8 @@ pub static HEAT_PUMP: Composition = Composition {
         Component {
             device_type: dt::POWER_SOURCE.id,
             presence: Presence::Mandatory,
-            tag: None,
+            tag: Some(Tag::GRID),
+            every: false,
             needs: &[
                 Need::features(power_source::ID, power_source::feature::WIRED),
                 TAG_LIST,
@@ -334,30 +358,35 @@ pub static HEAT_PUMP: Composition = Composition {
             device_type: dt::THERMOSTAT.id,
             presence: Presence::UnlessClientOf(thermostat::ID),
             tag: None,
+            every: true,
             needs: &[TAG_LIST, Need::cluster(user_label::ID)],
         },
         Component {
             device_type: dt::TEMPERATURE_SENSOR.id,
             presence: Presence::Optional,
             tag: None,
+            every: true,
             needs: &[TAG_LIST],
         },
         Component {
             device_type: dt::DEVICE_ENERGY_MANAGEMENT.id,
             presence: Presence::Mandatory,
             tag: None,
-            needs: &[Need::features(dem::ID, dem::feature::POWER_ADJUSTMENT)],
+            every: false,
+            needs: &ADJUSTS_POWER,
         },
         Component {
             device_type: dt::WATER_HEATER.id,
             presence: Presence::Optional,
             tag: None,
+            every: false,
             needs: &[],
         },
         Component {
             device_type: dt::ELECTRICAL_SENSOR.id,
             presence: Presence::Mandatory,
             tag: None,
+            every: false,
             needs: &[AC_VOLTAGE_AND_CURRENT, Need::cluster(eem::ID)],
         },
     ],

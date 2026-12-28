@@ -202,6 +202,10 @@ fn reading<T>(
 }
 
 impl<D: EthernetDriver> ClusterHandler for EthernetNetworkDiagnostics<'_, D> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        turn.sample(ID);
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,

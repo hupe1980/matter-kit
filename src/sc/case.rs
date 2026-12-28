@@ -1059,7 +1059,8 @@ impl CaseResponder {
 
     /// Handles a Sigma1 and writes the reply into `out`.
     ///
-    /// `fabric` is the one whose `destinationId` matched — found with
+    /// `fabric` is the one whose `destinationId` matched, and `ipk` the key it matched with —
+    /// both from
     /// [`FabricTable::find_by_destination_identifier`](crate::fabric::FabricTable::find_by_destination_identifier),
     /// which is a search this function deliberately does not do: it needs the fabric table,
     /// and threading the whole table through here would make the protocol depend on how a
@@ -1076,6 +1077,7 @@ impl CaseResponder {
         &mut self,
         sigma1: &Sigma1<'_>,
         fabric: &Fabric,
+        ipk: &SymmetricKey,
         noc: &[u8],
         icac: Option<&[u8]>,
         keys: &mut K,
@@ -1091,6 +1093,7 @@ impl CaseResponder {
         let result = self.build_sigma2(
             sigma1,
             fabric,
+            ipk,
             noc,
             icac,
             keys,
@@ -1110,6 +1113,7 @@ impl CaseResponder {
         &mut self,
         sigma1: &Sigma1<'_>,
         fabric: &Fabric,
+        ipk: &SymmetricKey,
         noc: &[u8],
         icac: Option<&[u8]>,
         keys: &mut K,
@@ -1121,7 +1125,7 @@ impl CaseResponder {
         // The destination identifier must be for this fabric and this node. The caller
         // found the fabric by matching it, but re-checking here means a caller that
         // searched wrongly cannot establish a session on the wrong fabric.
-        let expected = fabric.destination_identifier(&sigma1.initiator_random)?;
+        let expected = fabric.destination_identifier(ipk, &sigma1.initiator_random)?;
         if !ct_eq(&expected, &sigma1.destination_id) {
             bail!(CertPathInvalid)
         }
@@ -1140,7 +1144,7 @@ impl CaseResponder {
         transcript.update(sigma1.encoded());
         let s2k = sigma2_key(
             &shared_secret,
-            &fabric.ipk,
+            ipk,
             responder_random,
             &responder_eph_pub_key,
             &transcript.hash(),
@@ -1183,7 +1187,7 @@ impl CaseResponder {
 
         self.state = ResponderState::AwaitingSigma3(Box2 {
             shared_secret,
-            ipk: fabric.ipk.clone(),
+            ipk: ipk.clone(),
             transcript,
             fabric_index: fabric.index,
             fabric_id: fabric.fabric_id,
@@ -1324,7 +1328,12 @@ pub struct Sigma2Randomness<'a> {
     pub resumption: &'a [u8; RESUMPTION_ID_LEN],
 }
 
+/// A fabric's Identity Protection Keys: more than one while it is being rotated.
+pub type Ipks = heapless::Vec<SymmetricKey, { crate::group::MAX_EPOCH_KEYS }>;
+
 /// Answers a `Sigma1` from the node's fabric table (§4.14.2.3).
+///
+/// `ipks` gives a fabric's Identity Protection Keys, from group key set 0.
 ///
 /// Two steps sit between a decoded `Sigma1` and [`CaseResponder::handle_sigma1`], and both are
 /// easy to get wrong in a way that works perfectly on a node with one fabric:
@@ -1341,9 +1350,11 @@ pub struct Sigma2Randomness<'a> {
 ///
 /// [`ErrorCode::NoSession`] means no fabric matched, which is the ordinary answer to a `Sigma1`
 /// meant for another node on the link rather than a fault.
+#[allow(clippy::too_many_arguments)]
 pub fn accept_sigma1<C: crate::config::Config, const N: usize, K: KeyStore>(
     sigma1: &Sigma1<'_>,
     fabrics: &crate::fabric::FabricTable<C, N>,
+    ipks: &dyn Fn(&Fabric) -> Ipks,
     keys: &mut K,
     local: SessionId,
     session_params: Option<SessionParams>,
@@ -1355,8 +1366,8 @@ pub fn accept_sigma1<C: crate::config::Config, const N: usize, K: KeyStore>(
         responder: responder_random,
         resumption: resumption_random,
     } = randomness;
-    let fabric = fabrics
-        .find_by_destination_identifier(&sigma1.initiator_random, &sigma1.destination_id)?
+    let (fabric, ipk) = fabrics
+        .find_by_destination_identifier(&sigma1.initiator_random, &sigma1.destination_id, ipks)?
         .ok_or(Error::new(ErrorCode::NoSession))?;
     let index = fabric.index;
     let noc = fabric.credentials.noc.clone();
@@ -1367,6 +1378,7 @@ pub fn accept_sigma1<C: crate::config::Config, const N: usize, K: KeyStore>(
     let n = responder.handle_sigma1(
         sigma1,
         &fabric,
+        &ipk,
         &noc,
         icac.as_deref(),
         keys,
@@ -1429,9 +1441,17 @@ impl CaseInitiator {
     }
 
     /// Builds a Sigma1 addressed to `peer_node_id` on `fabric`.
+    ///
+    /// `ipk` is the fabric's current Identity Protection Key
+    /// ([`GroupKeys::ipk`](crate::group::GroupKeys::ipk)).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "see CaseResponder::handle_sigma1"
+    )]
     pub fn start<K: KeyStore>(
         &mut self,
         fabric: &Fabric,
+        ipk: &SymmetricKey,
         peer_node_id: crate::msg::NodeId,
         keys: &mut K,
         initiator_random: &[u8; RANDOM_LEN],
@@ -1444,7 +1464,7 @@ impl CaseInitiator {
         // The destination identifier names the peer, not this node — that is the point:
         // the responder recognises itself in it without either end saying a node id aloud.
         let destination_id = crate::fabric::destination_identifier(
-            &fabric.ipk,
+            ipk,
             initiator_random,
             &fabric.root_public_key,
             fabric.fabric_id,
@@ -1471,7 +1491,7 @@ impl CaseInitiator {
             initiator_random: *initiator_random,
             eph_handle,
             initiator_eph_pub_key,
-            ipk: fabric.ipk.clone(),
+            ipk: ipk.clone(),
             fabric_index: fabric.index,
             fabric_id: fabric.fabric_id,
             peer_node_id,
@@ -1707,6 +1727,7 @@ impl CaseInitiator {
     pub fn start_resumption<K: KeyStore>(
         &mut self,
         fabric: &Fabric,
+        ipk: &SymmetricKey,
         peer_node_id: crate::msg::NodeId,
         previous: &ResumptionState,
         keys: &mut K,
@@ -1716,6 +1737,7 @@ impl CaseInitiator {
     ) -> Result<usize> {
         let len = self.start(
             fabric,
+            ipk,
             peer_node_id,
             keys,
             initiator_random,

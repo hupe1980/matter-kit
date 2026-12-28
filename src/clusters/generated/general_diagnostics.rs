@@ -764,6 +764,226 @@ impl<'a> FromTlv<'a> for PayloadTestResponseFields<'a> {
     }
 }
 
+/// The data of `HardwareFaultChange` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HardwareFaultChangeEvent<'a> {
+    /// `Current`, field 0.
+    pub current: TlvList<'a, HardwareFaultEnum>,
+    /// `Previous`, field 1.
+    pub previous: TlvList<'a, HardwareFaultEnum>,
+}
+
+impl<'a> ToTlv for HardwareFaultChangeEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.current.to_tlv(w, Tag::Context(0))?;
+        self.previous.to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for HardwareFaultChangeEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut current = None;
+        let mut previous = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    current = Some(<TlvList<'a, HardwareFaultEnum>>::from_tlv(reader, &field)?)
+                }
+                Some(1) => {
+                    previous = Some(<TlvList<'a, HardwareFaultEnum>>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            current: current.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            previous: previous.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for HardwareFaultChangeEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `RadioFaultChange` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RadioFaultChangeEvent<'a> {
+    /// `Current`, field 0.
+    pub current: TlvList<'a, RadioFaultEnum>,
+    /// `Previous`, field 1.
+    pub previous: TlvList<'a, RadioFaultEnum>,
+}
+
+impl<'a> ToTlv for RadioFaultChangeEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.current.to_tlv(w, Tag::Context(0))?;
+        self.previous.to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for RadioFaultChangeEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut current = None;
+        let mut previous = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => current = Some(<TlvList<'a, RadioFaultEnum>>::from_tlv(reader, &field)?),
+                Some(1) => {
+                    previous = Some(<TlvList<'a, RadioFaultEnum>>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            current: current.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            previous: previous.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for RadioFaultChangeEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `NetworkFaultChange` (event `0x02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NetworkFaultChangeEvent<'a> {
+    /// `Current`, field 0.
+    pub current: TlvList<'a, NetworkFaultEnum>,
+    /// `Previous`, field 1.
+    pub previous: TlvList<'a, NetworkFaultEnum>,
+}
+
+impl<'a> ToTlv for NetworkFaultChangeEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.current.to_tlv(w, Tag::Context(0))?;
+        self.previous.to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for NetworkFaultChangeEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut current = None;
+        let mut previous = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    current = Some(<TlvList<'a, NetworkFaultEnum>>::from_tlv(reader, &field)?)
+                }
+                Some(1) => {
+                    previous = Some(<TlvList<'a, NetworkFaultEnum>>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            current: current.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            previous: previous.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for NetworkFaultChangeEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x02;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `BootReason` (event `0x03`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BootReasonEvent {
+    /// `BootReason`, field 0.
+    pub boot_reason: BootReasonEnum,
+}
+
+impl ToTlv for BootReasonEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.boot_reason.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for BootReasonEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut boot_reason = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => boot_reason = Some(<BootReasonEnum>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            boot_reason: boot_reason.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for BootReasonEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x03;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

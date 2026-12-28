@@ -330,7 +330,9 @@ impl<'a> FromTlv<'a> for MembershipStruct<'a> {
             has_auxiliary_acl,
             mcast_addr_policy: mcast_addr_policy
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
@@ -675,6 +677,114 @@ impl<'a> FromTlv<'a> for GroupcastTestingFields {
             duration_seconds,
         })
     }
+}
+
+/// The data of `GroupcastTesting` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroupcastTestingEvent<'a> {
+    /// `SourceIpAddress`, field 0.
+    pub source_ip_address: Option<&'a [u8]>,
+    /// `DestinationIpAddress`, field 1.
+    pub destination_ip_address: Option<&'a [u8]>,
+    /// `GroupID`, field 2.
+    pub group_id: Option<crate::msg::GroupId>,
+    /// `EndpointID`, field 3.
+    pub endpoint_id: Option<u16>,
+    /// `ClusterID`, field 4.
+    pub cluster_id: Option<u32>,
+    /// `ElementID`, field 5.
+    pub element_id: Option<u32>,
+    /// `AccessAllowed`, field 6.
+    pub access_allowed: Option<bool>,
+    /// `GroupcastTestResult`, field 7.
+    pub groupcast_test_result: GroupcastTestResultEnum,
+}
+
+impl<'a> ToTlv for GroupcastTestingEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        if let Some(value) = &self.source_ip_address {
+            value.to_tlv(w, Tag::Context(0))?;
+        }
+        if let Some(value) = &self.destination_ip_address {
+            value.to_tlv(w, Tag::Context(1))?;
+        }
+        if let Some(value) = &self.group_id {
+            value.to_tlv(w, Tag::Context(2))?;
+        }
+        if let Some(value) = &self.endpoint_id {
+            value.to_tlv(w, Tag::Context(3))?;
+        }
+        if let Some(value) = &self.cluster_id {
+            value.to_tlv(w, Tag::Context(4))?;
+        }
+        if let Some(value) = &self.element_id {
+            value.to_tlv(w, Tag::Context(5))?;
+        }
+        if let Some(value) = &self.access_allowed {
+            value.to_tlv(w, Tag::Context(6))?;
+        }
+        self.groupcast_test_result.to_tlv(w, Tag::Context(7))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for GroupcastTestingEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut source_ip_address = None;
+        let mut destination_ip_address = None;
+        let mut group_id = None;
+        let mut endpoint_id = None;
+        let mut cluster_id = None;
+        let mut element_id = None;
+        let mut access_allowed = None;
+        let mut groupcast_test_result = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => source_ip_address = Some(<&'a [u8]>::from_tlv(reader, &field)?),
+                Some(1) => destination_ip_address = Some(<&'a [u8]>::from_tlv(reader, &field)?),
+                Some(2) => group_id = Some(<crate::msg::GroupId>::from_tlv(reader, &field)?),
+                Some(3) => endpoint_id = Some(<u16>::from_tlv(reader, &field)?),
+                Some(4) => cluster_id = Some(<u32>::from_tlv(reader, &field)?),
+                Some(5) => element_id = Some(<u32>::from_tlv(reader, &field)?),
+                Some(6) => access_allowed = Some(<bool>::from_tlv(reader, &field)?),
+                Some(7) => {
+                    groupcast_test_result =
+                        Some(<GroupcastTestResultEnum>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            source_ip_address,
+            destination_ip_address,
+            group_id,
+            endpoint_id,
+            cluster_id,
+            element_id,
+            access_allowed,
+            groupcast_test_result: groupcast_test_result
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for GroupcastTestingEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
 }
 
 /// Every attribute the specification defines, with its conformance.

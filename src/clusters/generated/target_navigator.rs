@@ -256,6 +256,76 @@ impl<'a> FromTlv<'a> for NavigateTargetResponseFields<'a> {
     }
 }
 
+/// The data of `TargetUpdated` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TargetUpdatedEvent<'a> {
+    /// `TargetList`, field 0.
+    pub target_list: Option<TlvList<'a, TargetInfoStruct<'a>>>,
+    /// `CurrentTarget`, field 1.
+    pub current_target: Option<u8>,
+    /// `Data`, field 2.
+    pub data: Option<&'a [u8]>,
+}
+
+impl<'a> ToTlv for TargetUpdatedEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        if let Some(value) = &self.target_list {
+            value.to_tlv(w, Tag::Context(0))?;
+        }
+        if let Some(value) = &self.current_target {
+            value.to_tlv(w, Tag::Context(1))?;
+        }
+        if let Some(value) = &self.data {
+            value.to_tlv(w, Tag::Context(2))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for TargetUpdatedEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut target_list = None;
+        let mut current_target = None;
+        let mut data = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    target_list = Some(<TlvList<'a, TargetInfoStruct<'a>>>::from_tlv(
+                        reader, &field,
+                    )?)
+                }
+                Some(1) => current_target = Some(<u8>::from_tlv(reader, &field)?),
+                Some(2) => data = Some(<&'a [u8]>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            target_list,
+            current_target,
+            data,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for TargetUpdatedEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

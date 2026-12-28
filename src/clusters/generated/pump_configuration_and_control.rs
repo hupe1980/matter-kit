@@ -346,6 +346,465 @@ impl<'a> FromTlv<'a> for PumpStatusBitmap {
     }
 }
 
+/// The data of `SupplyVoltageLow` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SupplyVoltageLowEvent;
+
+impl ToTlv for SupplyVoltageLowEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for SupplyVoltageLowEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for SupplyVoltageLowEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `SupplyVoltageHigh` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SupplyVoltageHighEvent;
+
+impl ToTlv for SupplyVoltageHighEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for SupplyVoltageHighEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for SupplyVoltageHighEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `PowerMissingPhase` (event `0x02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PowerMissingPhaseEvent;
+
+impl ToTlv for PowerMissingPhaseEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for PowerMissingPhaseEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for PowerMissingPhaseEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x02;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `SystemPressureLow` (event `0x03`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SystemPressureLowEvent;
+
+impl ToTlv for SystemPressureLowEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for SystemPressureLowEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for SystemPressureLowEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x03;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `SystemPressureHigh` (event `0x04`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SystemPressureHighEvent;
+
+impl ToTlv for SystemPressureHighEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for SystemPressureHighEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for SystemPressureHighEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x04;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `DryRunning` (event `0x05`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DryRunningEvent;
+
+impl ToTlv for DryRunningEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for DryRunningEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for DryRunningEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x05;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `MotorTemperatureHigh` (event `0x06`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotorTemperatureHighEvent;
+
+impl ToTlv for MotorTemperatureHighEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for MotorTemperatureHighEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for MotorTemperatureHighEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x06;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `PumpMotorFatalFailure` (event `0x07`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PumpMotorFatalFailureEvent;
+
+impl ToTlv for PumpMotorFatalFailureEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for PumpMotorFatalFailureEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for PumpMotorFatalFailureEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x07;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `ElectronicTemperatureHigh` (event `0x08`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElectronicTemperatureHighEvent;
+
+impl ToTlv for ElectronicTemperatureHighEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for ElectronicTemperatureHighEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for ElectronicTemperatureHighEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x08;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `PumpBlocked` (event `0x09`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PumpBlockedEvent;
+
+impl ToTlv for PumpBlockedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for PumpBlockedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for PumpBlockedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x09;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `SensorFailure` (event `0x0A`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SensorFailureEvent;
+
+impl ToTlv for SensorFailureEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for SensorFailureEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for SensorFailureEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x0A;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `ElectronicNonFatalFailure` (event `0x0B`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElectronicNonFatalFailureEvent;
+
+impl ToTlv for ElectronicNonFatalFailureEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for ElectronicNonFatalFailureEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for ElectronicNonFatalFailureEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x0B;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `ElectronicFatalFailure` (event `0x0C`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElectronicFatalFailureEvent;
+
+impl ToTlv for ElectronicFatalFailureEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for ElectronicFatalFailureEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for ElectronicFatalFailureEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x0C;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `GeneralFault` (event `0x0D`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeneralFaultEvent;
+
+impl ToTlv for GeneralFaultEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for GeneralFaultEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for GeneralFaultEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x0D;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `Leakage` (event `0x0E`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeakageEvent;
+
+impl ToTlv for LeakageEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for LeakageEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for LeakageEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x0E;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `AirDetection` (event `0x0F`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AirDetectionEvent;
+
+impl ToTlv for AirDetectionEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for AirDetectionEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for AirDetectionEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x0F;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `TurbineOperation` (event `0x10`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurbineOperationEvent;
+
+impl ToTlv for TurbineOperationEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for TurbineOperationEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for TurbineOperationEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x10;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

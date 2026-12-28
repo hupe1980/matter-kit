@@ -4,23 +4,34 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
-{%- set page_title = title | default(value=false) -%}
-{%- set page_desc = description | default(value=config.description) -%}
-{%- set canonical = permalink | default(value=config.base_url) -%}
+{#- Zola hands a template `page` or `section`, never a bare `title`. The home page is the root
+    section. #}
+{%- if page %}
+{%- set doc = page %}
+{%- else %}
+{%- set doc = section %}
+{%- endif %}
+{%- set is_home = not page and section.path == "/" %}
+{%- set page_title = doc.extra.seo_title | default(value=doc.title) %}
+{%- set page_desc = doc.description | default(value=config.description) %}
+{%- set canonical = doc.permalink %}
 
-<title>{% if page_title %}{{ page_title }} — {{ config.title }}{% else %}{{ config.title }} — Matter {{ config.extra.spec_version }} in Rust{% endif %}</title>
+<title>{% if is_home %}{{ page_title }}{% else %}{{ page_title }} — {{ config.title }}{% endif %}</title>
 <meta name="description" content="{{ page_desc }}">
 <link rel="canonical" href="{{ canonical | safe }}">
 
-<meta property="og:type" content="{% if page_title %}article{% else %}website{% endif %}">
+<meta property="og:type" content="{% if is_home %}website{% else %}article{% endif %}">
 <meta property="og:site_name" content="{{ config.title }}">
-<meta property="og:title" content="{% if page_title %}{{ page_title }}{% else %}{{ config.title }}{% endif %}">
+<meta property="og:title" content="{{ page_title }}">
 <meta property="og:description" content="{{ page_desc }}">
 <meta property="og:url" content="{{ canonical | safe }}">
 <meta property="og:image" content="{{ get_url(path=config.extra.og_image) }}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="matter-kit, a Matter protocol stack in Rust">
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="{% if page_title %}{{ page_title }}{% else %}{{ config.title }}{% endif %}">
+<meta name="twitter:title" content="{{ page_title }}">
 <meta name="twitter:description" content="{{ page_desc }}">
 <meta name="twitter:image" content="{{ get_url(path=config.extra.og_image) }}">
 
@@ -35,7 +46,7 @@
 <link rel="stylesheet" href="{{ get_url(path='giallo-light.css') }}" media="(prefers-color-scheme: light)">
 <link rel="stylesheet" href="{{ get_url(path='giallo-dark.css') }}" media="(prefers-color-scheme: dark)">
 
-{%- if page_title %}
+{%- if not is_home %}
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"TechArticle",
  "headline":{{ page_title | json_encode | safe }},
@@ -44,20 +55,27 @@
  "inLanguage":"en",
  "isPartOf":{"@type":"WebSite","name":{{ config.title | json_encode | safe }},"url":{{ config.base_url | json_encode | safe }}},
  "author":{"@type":"Person","name":{{ config.author | json_encode | safe }}},
- "about":{"@type":"Thing","name":"Matter smart home standard"}}
+ "about":{"@type":"Thing","name":"Matter smart home standard","sameAs":"https://en.wikipedia.org/wiki/Matter_(standard)"}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[
+ {"@type":"ListItem","position":1,"name":{{ config.title | json_encode | safe }},"item":{{ config.base_url | json_encode | safe }}},
+ {"@type":"ListItem","position":2,"name":"Documentation","item":{{ get_url(path="@/docs/_index.md") | json_encode | safe }}}
+ {%- if page %},
+ {"@type":"ListItem","position":3,"name":{{ page.title | json_encode | safe }},"item":{{ canonical | json_encode | safe }}}{% endif %}
+]}
 </script>
 {%- else %}
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"SoftwareSourceCode",
  "name":{{ config.title | json_encode | safe }},
- "description":{{ config.description | json_encode | safe }},
- "url":{{ config.base_url | json_encode | safe }},
+ "description":{{ page_desc | json_encode | safe }},
+ "url":{{ canonical | json_encode | safe }},
  "codeRepository":{{ config.extra.repo | json_encode | safe }},
  "programmingLanguage":{"@type":"ComputerLanguage","name":"Rust"},
  "license":["https://spdx.org/licenses/MIT.html","https://spdx.org/licenses/Apache-2.0.html"],
  "author":{"@type":"Person","name":{{ config.author | json_encode | safe }}},
- "applicationCategory":"DeveloperApplication",
- "keywords":"Matter, Matter 1.6.1, CSA, smart home, Rust, no_std, embedded, Thread, IoT, protocol, energy management, EVSE"}
+ "keywords":"Matter, Matter {{ config.extra.spec_version }}, CSA, smart home, Rust, no_std, embedded, Thread, IoT, protocol, energy management, EVSE"}
 </script>
 {%- endif %}
 </head>

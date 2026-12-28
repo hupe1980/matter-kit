@@ -608,7 +608,7 @@ pub struct ConstraintsStruct {
     /// `Duration`, field 1.
     pub duration: u32,
     /// `NominalPower`, field 2.
-    pub nominal_power: Option<i32>,
+    pub nominal_power: Option<i64>,
     /// `MaximumEnergy`, field 3.
     pub maximum_energy: Option<i64>,
     /// `LoadControl`, field 4.
@@ -653,7 +653,7 @@ impl<'a> FromTlv<'a> for ConstraintsStruct {
             match field.tag.context() {
                 Some(0) => start_time = Some(<u32>::from_tlv(reader, &field)?),
                 Some(1) => duration = Some(<u32>::from_tlv(reader, &field)?),
-                Some(2) => nominal_power = Some(<i32>::from_tlv(reader, &field)?),
+                Some(2) => nominal_power = Some(<i64>::from_tlv(reader, &field)?),
                 Some(3) => maximum_energy = Some(<i64>::from_tlv(reader, &field)?),
                 Some(4) => load_control = Some(<i8>::from_tlv(reader, &field)?),
                 // A field this revision does not define. §7.19.2: a receiver
@@ -891,9 +891,9 @@ impl<'a> FromTlv<'a> for PowerAdjustCapabilityStruct<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PowerAdjustStruct {
     /// `MinPower`, field 0.
-    pub min_power: i32,
+    pub min_power: i64,
     /// `MaxPower`, field 1.
-    pub max_power: i32,
+    pub max_power: i64,
     /// `MinDuration`, field 2.
     pub min_duration: u32,
     /// `MaxDuration`, field 3.
@@ -928,8 +928,8 @@ impl<'a> FromTlv<'a> for PowerAdjustStruct {
                 break;
             }
             match field.tag.context() {
-                Some(0) => min_power = Some(<i32>::from_tlv(reader, &field)?),
-                Some(1) => max_power = Some(<i32>::from_tlv(reader, &field)?),
+                Some(0) => min_power = Some(<i64>::from_tlv(reader, &field)?),
+                Some(1) => max_power = Some(<i64>::from_tlv(reader, &field)?),
                 Some(2) => min_duration = Some(<u32>::from_tlv(reader, &field)?),
                 Some(3) => max_duration = Some(<u32>::from_tlv(reader, &field)?),
                 // A field this revision does not define. §7.19.2: a receiver
@@ -953,7 +953,7 @@ pub struct SlotAdjustmentStruct {
     /// `SlotIndex`, field 0.
     pub slot_index: u8,
     /// `NominalPower`, field 1.
-    pub nominal_power: Option<i32>,
+    pub nominal_power: Option<i64>,
     /// `Duration`, field 2.
     pub duration: u32,
 }
@@ -987,7 +987,7 @@ impl<'a> FromTlv<'a> for SlotAdjustmentStruct {
             }
             match field.tag.context() {
                 Some(0) => slot_index = Some(<u8>::from_tlv(reader, &field)?),
-                Some(1) => nominal_power = Some(<i32>::from_tlv(reader, &field)?),
+                Some(1) => nominal_power = Some(<i64>::from_tlv(reader, &field)?),
                 Some(2) => duration = Some(<u32>::from_tlv(reader, &field)?),
                 // A field this revision does not define. §7.19.2: a receiver
                 // ignores what it does not know rather than refusing the whole
@@ -1025,19 +1025,19 @@ pub struct SlotStruct<'a> {
     /// `ManufacturerESAState`, field 8.
     pub manufacturer_esa_state: Option<u16>,
     /// `NominalPower`, field 9.
-    pub nominal_power: Option<i32>,
+    pub nominal_power: Option<i64>,
     /// `MinPower`, field 10.
-    pub min_power: Option<i32>,
+    pub min_power: Option<i64>,
     /// `MaxPower`, field 11.
-    pub max_power: Option<i32>,
+    pub max_power: Option<i64>,
     /// `NominalEnergy`, field 12.
     pub nominal_energy: Option<i64>,
     /// `Costs`, field 13.
     pub costs: Option<TlvList<'a, CostStruct>>,
     /// `MinPowerAdjustment`, field 14.
-    pub min_power_adjustment: Option<i32>,
+    pub min_power_adjustment: Option<i64>,
     /// `MaxPowerAdjustment`, field 15.
-    pub max_power_adjustment: Option<i32>,
+    pub max_power_adjustment: Option<i64>,
     /// `MinDurationAdjustment`, field 16.
     pub min_duration_adjustment: Option<u32>,
     /// `MaxDurationAdjustment`, field 17.
@@ -1135,13 +1135,13 @@ impl<'a> FromTlv<'a> for SlotStruct<'a> {
                 Some(6) => min_pause_duration = Some(<u32>::from_tlv(reader, &field)?),
                 Some(7) => max_pause_duration = Some(<u32>::from_tlv(reader, &field)?),
                 Some(8) => manufacturer_esa_state = Some(<u16>::from_tlv(reader, &field)?),
-                Some(9) => nominal_power = Some(<i32>::from_tlv(reader, &field)?),
-                Some(10) => min_power = Some(<i32>::from_tlv(reader, &field)?),
-                Some(11) => max_power = Some(<i32>::from_tlv(reader, &field)?),
+                Some(9) => nominal_power = Some(<i64>::from_tlv(reader, &field)?),
+                Some(10) => min_power = Some(<i64>::from_tlv(reader, &field)?),
+                Some(11) => max_power = Some(<i64>::from_tlv(reader, &field)?),
                 Some(12) => nominal_energy = Some(<i64>::from_tlv(reader, &field)?),
                 Some(13) => costs = Some(<TlvList<'a, CostStruct>>::from_tlv(reader, &field)?),
-                Some(14) => min_power_adjustment = Some(<i32>::from_tlv(reader, &field)?),
-                Some(15) => max_power_adjustment = Some(<i32>::from_tlv(reader, &field)?),
+                Some(14) => min_power_adjustment = Some(<i64>::from_tlv(reader, &field)?),
+                Some(15) => max_power_adjustment = Some(<i64>::from_tlv(reader, &field)?),
                 Some(16) => min_duration_adjustment = Some(<u32>::from_tlv(reader, &field)?),
                 Some(17) => max_duration_adjustment = Some(<u32>::from_tlv(reader, &field)?),
                 // A field this revision does not define. §7.19.2: a receiver
@@ -1180,7 +1180,7 @@ impl<'a> FromTlv<'a> for SlotStruct<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PowerAdjustRequestFields {
     /// `Power`, field 0.
-    pub power: i32,
+    pub power: i64,
     /// `Duration`, field 1.
     pub duration: u32,
     /// `Cause`, field 2.
@@ -1213,7 +1213,7 @@ impl<'a> FromTlv<'a> for PowerAdjustRequestFields {
                 break;
             }
             match field.tag.context() {
-                Some(0) => power = Some(<i32>::from_tlv(reader, &field)?),
+                Some(0) => power = Some(<i64>::from_tlv(reader, &field)?),
                 Some(1) => duration = Some(<u32>::from_tlv(reader, &field)?),
                 Some(2) => cause = Some(<AdjustmentCauseEnum>::from_tlv(reader, &field)?),
                 // A field this revision does not define. §7.19.2: a receiver
@@ -1434,6 +1434,168 @@ impl<'a> FromTlv<'a> for RequestConstraintBasedForecastFields<'a> {
             cause: cause.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
         })
     }
+}
+
+/// The data of `PowerAdjustStart` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PowerAdjustStartEvent;
+
+impl ToTlv for PowerAdjustStartEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for PowerAdjustStartEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for PowerAdjustStartEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `PowerAdjustEnd` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PowerAdjustEndEvent {
+    /// `Cause`, field 0.
+    pub cause: CauseEnum,
+    /// `Duration`, field 1.
+    pub duration: u32,
+    /// `EnergyUse`, field 2.
+    pub energy_use: i64,
+}
+
+impl ToTlv for PowerAdjustEndEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.cause.to_tlv(w, Tag::Context(0))?;
+        self.duration.to_tlv(w, Tag::Context(1))?;
+        self.energy_use.to_tlv(w, Tag::Context(2))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for PowerAdjustEndEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut cause = None;
+        let mut duration = None;
+        let mut energy_use = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => cause = Some(<CauseEnum>::from_tlv(reader, &field)?),
+                Some(1) => duration = Some(<u32>::from_tlv(reader, &field)?),
+                Some(2) => energy_use = Some(<i64>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            cause: cause.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            duration: duration.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            energy_use: energy_use.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for PowerAdjustEndEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `Paused` (event `0x02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PausedEvent;
+
+impl ToTlv for PausedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for PausedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for PausedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x02;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `Resumed` (event `0x03`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResumedEvent {
+    /// `Cause`, field 0.
+    pub cause: CauseEnum,
+}
+
+impl ToTlv for ResumedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.cause.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for ResumedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut cause = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => cause = Some(<CauseEnum>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            cause: cause.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for ResumedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x03;
+    const PRIORITY: EventPriority = EventPriority::Info;
 }
 
 /// Every attribute the specification defines, with its conformance.

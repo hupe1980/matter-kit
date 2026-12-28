@@ -63,8 +63,7 @@ fn an_unsecured_initiator_encloses_an_ephemeral_node_id() {
 
 #[test]
 fn opening_an_unsecured_exchange_without_a_context_is_refused() {
-    // The door that was open. `open` on the unsecured session used to produce an exchange whose
-    // every message was unroutable, and said nothing about it.
+    // Every message of such an exchange would be unroutable.
     let mut node = Stack::new(0x1000, 0x100, 7);
     let err = node
         .open(SessionId::UNSECURED, ProtocolId::SECURE_CHANNEL, at(0))

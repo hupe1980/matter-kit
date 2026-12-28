@@ -33,6 +33,7 @@ use crate::clusters::generated::commodity_tariff as spec_tariff;
 use crate::dm::spec::{Conforming, Optional};
 use crate::dm::{Resolved, ResolvedCommand};
 use crate::im::{ClusterHandler, ClusterId, CommandId, InteractionContext, Status, StatusIb};
+use crate::platform::Instant;
 use crate::tlv::{Tag, TlvWriter, ToTlv};
 
 use super::Cluster;
@@ -849,6 +850,11 @@ pub struct CommodityTariff<'a> {
     tariff: Cell<Option<&'a Tariff<'a>>>,
     clock: Cell<Option<(u32, i32)>>,
     reported: Cell<Option<Snapshot>>,
+    /// Whether something changed that no turn has reported.
+    unreported: Cell<bool>,
+    /// The meter's offset from UTC, once the device gave it.
+    offset: Cell<Option<i32>>,
+    follow: super::schedule::Follow,
 }
 
 impl<'a> CommodityTariff<'a> {
@@ -860,6 +866,9 @@ impl<'a> CommodityTariff<'a> {
             tariff: Cell::new(None),
             clock: Cell::new(None),
             reported: Cell::new(None),
+            unreported: Cell::new(false),
+            offset: Cell::new(None),
+            follow: super::schedule::Follow::new(),
         }
     }
 
@@ -890,6 +899,7 @@ impl<'a> CommodityTariff<'a> {
     /// Withdraws the tariff: every attribute becomes "unavailable".
     pub fn unload(&self) {
         self.tariff.set(None);
+        self.unreported.set(true);
         self.reported.set(None);
     }
 
@@ -913,9 +923,19 @@ impl<'a> CommodityTariff<'a> {
         self.tariff.get()?.next(utc, offset)
     }
 
+    /// Says how far the meter's local time is from UTC, in seconds, daylight saving included.
+    ///
+    /// From here on a node that knows the time ([`Runtime::set_utc`](crate::node::Runtime::set_utc))
+    /// moves the tariff's clock by itself. Call it again when the offset changes: the crate has no
+    /// time-zone database.
+    pub fn set_utc_offset(&self, offset: i32) {
+        if self.offset.replace(Some(offset)) != Some(offset) {
+            self.reported.set(None);
+        }
+    }
+
     /// Moves the clock to `utc` for a meter `offset` seconds from UTC. Returns whether a
-    /// derived attribute changed (or a tariff was loaded since the last tick), so the device
-    /// can bump the data version.
+    /// derived attribute changed (or a tariff was loaded since the last tick).
     pub fn tick(&self, utc: u32, offset: i32) -> bool {
         self.clock.set(Some((utc, offset)));
         let key = |a: &Active<'_>| (a.entry.day_entry_id, a.date);
@@ -923,7 +943,11 @@ impl<'a> CommodityTariff<'a> {
             self.current().as_ref().map(key),
             self.next().map(|(t, _)| t),
         );
-        self.reported.replace(Some(snapshot)) != Some(snapshot)
+        let changed = self.reported.replace(Some(snapshot)) != Some(snapshot);
+        if changed {
+            self.unreported.set(true);
+        }
+        changed
     }
 
     /// When the next tick changes something: `NextDayEntryDate`.
@@ -1042,6 +1066,24 @@ impl<'a> CommodityTariff<'a> {
 }
 
 impl ClusterHandler for CommodityTariff<'_> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        self.follow.turn(turn, |utc| {
+            self.tick(utc, self.offset.get()?);
+            self.wake_at()
+        });
+        if self.unreported.replace(false) {
+            turn.changed(ID);
+        }
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        if self.unreported.get() {
+            return Some(Instant::ZERO);
+        }
+        self.follow
+            .next(self.reported.get().is_none() && self.offset.get().is_some())
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,

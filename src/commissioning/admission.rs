@@ -266,7 +266,7 @@ impl PaseAdmission {
     /// it did.
     const fn expire(&mut self, now: Instant) -> bool {
         if let Channel::Establishing { deadline } = self.channel
-            && now.as_micros() > deadline.as_micros()
+            && now.as_micros() >= deadline.as_micros()
         {
             self.channel = Channel::Idle;
             self.failures = self.failures.saturating_add(1);
@@ -361,12 +361,9 @@ mod tests {
     fn an_establishment_expires_after_sixty_seconds() {
         let mut gate = PaseAdmission::new();
         assert!(gate.admit(true, at(0)).is_admitted());
-        assert_eq!(
-            gate.poll(at(60)),
-            None,
-            "exactly on the deadline is not late"
-        );
-        let Some(failure) = gate.poll(at(61)) else {
+        assert_eq!(gate.poll(at(59)), None);
+        // The instant `next_deadline` names, or a node woken for it would find nothing to do.
+        let Some(failure) = gate.poll(at(60)) else {
             panic!("the deadline passed")
         };
         assert_eq!(failure.attempts, 1);

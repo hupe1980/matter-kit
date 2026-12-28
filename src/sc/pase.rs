@@ -115,38 +115,40 @@ impl PbkdfParamRequest {
     /// Reads the TLV encoding.
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let mut fields = Fields::new(buf)?;
-        let mut out = Self {
-            initiator_random: [0; RANDOM_LEN],
-            initiator_session_id: SessionId(0),
-            passcode_id: PASSCODE_ID_COMMISSIONING,
-            has_pbkdf_parameters: false,
-            session_params: None,
-        };
-        let mut seen_random = false;
+        let mut initiator_random = None;
+        let mut initiator_session_id = None;
+        let mut passcode_id = None;
+        let mut has_pbkdf_parameters = None;
+        let mut session_params = None;
         while let Some((tag, element)) = fields.next()? {
             match tag {
-                1 => {
-                    let bytes = element.octets()?;
-                    let Ok(arr) = <[u8; RANDOM_LEN]>::try_from(bytes) else {
-                        bail!(InvalidArgument)
-                    };
-                    out.initiator_random = arr;
-                    seen_random = true;
+                1 => set_once(&mut initiator_random, random_of(&element)?)?,
+                2 => {
+                    let id = SessionId(u16_of(element.unsigned()?)?);
+                    set_once(&mut initiator_session_id, id)?;
                 }
-                2 => out.initiator_session_id = SessionId(u16_of(element.unsigned()?)?),
-                3 => out.passcode_id = u16_of(element.unsigned()?)?,
-                4 => out.has_pbkdf_parameters = element.bool()?,
-                5 => out.session_params = Some(SessionParams::decode(&mut fields)?),
+                3 => set_once(&mut passcode_id, u16_of(element.unsigned()?)?)?,
+                4 => set_once(&mut has_pbkdf_parameters, element.bool()?)?,
+                5 => set_once(&mut session_params, SessionParams::decode(&mut fields)?)?,
                 // "any context-specific tags not listed in the associated TLV schemas
                 // SHALL be reserved for future use, and SHALL be silently ignored".
                 _ => fields.skip(&element)?,
             }
         }
-        if !seen_random {
-            bail!(TlvNotFound)
-        }
-        Ok(out)
+        // All but the session parameters are mandatory. A default for one of them would be a
+        // handshake about something the peer never said.
+        Ok(Self {
+            initiator_random: required(initiator_random)?,
+            initiator_session_id: required(initiator_session_id)?,
+            passcode_id: required(passcode_id)?,
+            has_pbkdf_parameters: required(has_pbkdf_parameters)?,
+            session_params,
+        })
     }
+}
+
+fn required<T>(field: Option<T>) -> Result<T> {
+    field.ok_or(Error::new(ErrorCode::TlvNotFound))
 }
 
 /// `pbkdfparamresp-struct` (§4.14.1.2).
@@ -190,24 +192,34 @@ impl PbkdfParamResponse {
     /// Reads the TLV encoding.
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let mut fields = Fields::new(buf)?;
-        let mut out = Self {
-            initiator_random: [0; RANDOM_LEN],
-            responder_random: [0; RANDOM_LEN],
-            responder_session_id: SessionId(0),
-            pbkdf_parameters: None,
-            session_params: None,
-        };
+        let mut initiator_random = None;
+        let mut responder_random = None;
+        let mut responder_session_id = None;
+        let mut pbkdf_parameters = None;
+        let mut session_params = None;
         while let Some((tag, element)) = fields.next()? {
             match tag {
-                1 => out.initiator_random = random_of(&element)?,
-                2 => out.responder_random = random_of(&element)?,
-                3 => out.responder_session_id = SessionId(u16_of(element.unsigned()?)?),
-                4 => out.pbkdf_parameters = decode_pbkdf_parameters(&mut fields, &element)?,
-                5 => out.session_params = Some(SessionParams::decode(&mut fields)?),
+                1 => set_once(&mut initiator_random, random_of(&element)?)?,
+                2 => set_once(&mut responder_random, random_of(&element)?)?,
+                3 => {
+                    let id = SessionId(u16_of(element.unsigned()?)?);
+                    set_once(&mut responder_session_id, id)?;
+                }
+                4 => {
+                    let set = decode_pbkdf_parameters(&mut fields, &element)?;
+                    set_once(&mut pbkdf_parameters, set)?;
+                }
+                5 => set_once(&mut session_params, SessionParams::decode(&mut fields)?)?,
                 _ => fields.skip(&element)?,
             }
         }
-        Ok(out)
+        Ok(Self {
+            initiator_random: required(initiator_random)?,
+            responder_random: required(responder_random)?,
+            responder_session_id: required(responder_session_id)?,
+            pbkdf_parameters: pbkdf_parameters.flatten(),
+            session_params,
+        })
     }
 }
 
@@ -373,6 +385,7 @@ pub struct PaseResponder {
     config: ResponderConfig,
     local_session_id: SessionId,
     peer_session_id: SessionId,
+    peer_session_params: Option<SessionParams>,
     /// The exact octets of the two parameter messages, which the transcript hashes.
     request_bytes: heapless::Vec<u8, 256>,
     response_bytes: heapless::Vec<u8, 256>,
@@ -402,6 +415,7 @@ impl PaseResponder {
             config,
             local_session_id,
             peer_session_id: SessionId(0),
+            peer_session_params: None,
             request_bytes: heapless::Vec::new(),
             response_bytes: heapless::Vec::new(),
             verifier: None,
@@ -421,6 +435,13 @@ impl PaseResponder {
     #[must_use]
     pub const fn peer_session_id(&self) -> SessionId {
         self.peer_session_id
+    }
+
+    /// What the peer said about itself in its `PBKDFParamRequest`, which is what governs how
+    /// long this node waits before it retransmits to it (§4.13.1).
+    #[must_use]
+    pub const fn peer_session_params(&self) -> Option<SessionParams> {
+        self.peer_session_params
     }
 
     /// Handles `PBKDFParamRequest`, writing `PBKDFParamResponse` into `out`.
@@ -444,6 +465,7 @@ impl PaseResponder {
             bail!(InvalidArgument)
         }
         self.peer_session_id = request.initiator_session_id;
+        self.peer_session_params = request.session_params;
 
         let response = PbkdfParamResponse {
             initiator_random: request.initiator_random,
@@ -547,10 +569,20 @@ impl PaseResponder {
     }
 }
 
+/// The printed passcode, which a log is not to repeat.
+#[derive(Clone, Copy)]
+struct Passcode(u32);
+
+impl core::fmt::Debug for Passcode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// The commissioner's side of PASE.
 #[derive(Debug)]
 pub struct PaseInitiator {
-    passcode: u32,
+    passcode: Passcode,
     local_session_id: SessionId,
     peer_session_id: SessionId,
     /// Parameters known up front, from a QR code.
@@ -583,7 +615,7 @@ impl PaseInitiator {
         session_params: Option<SessionParams>,
     ) -> Self {
         Self {
-            passcode,
+            passcode: Passcode(passcode),
             local_session_id,
             peer_session_id: SessionId(0),
             known_parameters,
@@ -674,7 +706,7 @@ impl PaseInitiator {
         };
 
         let prover = Spake2pProver::new(
-            self.passcode,
+            self.passcode.0,
             &parameters.salt,
             parameters.iterations,
             initiator_ephemeral,

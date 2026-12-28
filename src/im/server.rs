@@ -225,16 +225,6 @@ pub trait ClusterHandler {
         tag: Tag,
     ) -> core::result::Result<(), Status>;
 
-    /// The cluster instance's data version (§7.10.3), if it tracks one.
-    ///
-    /// `None` omits the field, which a report may do; a client then cannot use a
-    /// `DataVersionFilter` against that cluster, which costs bandwidth rather than
-    /// correctness. It also means §8.7.3.2 step b.vi's `DATA_VERSION_MISMATCH` check cannot
-    /// fire, so a write is never rejected for staleness.
-    fn data_version(&self, _resolved: &crate::dm::Resolved<'_>) -> Option<u32> {
-        None
-    }
-
     /// Writes `data` — the encoded TLV element, tag included — into the attribute.
     ///
     /// `op` says *how*, and a cluster holding a list must honour it. §10.6.4.3.1 gives a
@@ -287,6 +277,21 @@ pub trait ClusterHandler {
         Err(Status::UnsupportedCommand.into())
     }
 
+    /// Whether the client making this request holds an atomic write that covers the attribute
+    /// (§7.15.3).
+    ///
+    /// Asked before every write of an attribute with the Atomic quality, which is refused with
+    /// [`Status::InvalidInState`] outside one. A cluster with such attributes keeps its claims in
+    /// an [`AtomicWrites`](crate::im::AtomicWrites) and answers with
+    /// [`covers`](crate::im::AtomicWrites::covers).
+    fn holds_claim(
+        &self,
+        _resolved: &crate::dm::Resolved<'_>,
+        _ctx: &InteractionContext<'_>,
+    ) -> bool {
+        false
+    }
+
     /// Reacts to something that happened to the node (see [`Lifecycle`]).
     ///
     /// The default does nothing, which is right for every cluster whose state is not scoped
@@ -294,6 +299,19 @@ pub trait ClusterHandler {
     /// value: nothing here can fail in a way a caller could act on, and a cluster that could
     /// not forget a fabric would have no way to keep it either.
     fn on_lifecycle(&self, _event: Lifecycle) {}
+
+    /// Acts on time and reports what happened since the last turn (see [`Turn`](crate::im::Turn)).
+    ///
+    /// Called by the node, often and without notice: a turn with nothing to do must be cheap.
+    fn turn(&self, _turn: &mut crate::im::Turn<'_>) {}
+
+    /// When the next [`turn`](Self::turn) has something to do, if a timer is running.
+    ///
+    /// The node sleeps until the earliest one, so a timer missing here is a timer that fires
+    /// whenever the next datagram happens to arrive.
+    fn next_turn(&self) -> Option<crate::platform::Instant> {
+        None
+    }
 }
 
 /// A shared reference to a handler is a handler.
@@ -310,10 +328,6 @@ impl<T: ClusterHandler + ?Sized> ClusterHandler for &T {
         tag: Tag,
     ) -> core::result::Result<(), Status> {
         (**self).read(resolved, ctx, w, tag)
-    }
-
-    fn data_version(&self, resolved: &crate::dm::Resolved<'_>) -> Option<u32> {
-        (**self).data_version(resolved)
     }
 
     fn write(
@@ -337,8 +351,129 @@ impl<T: ClusterHandler + ?Sized> ClusterHandler for &T {
         (**self).invoke(resolved, fields, ctx, w, tag)
     }
 
+    fn holds_claim(
+        &self,
+        resolved: &crate::dm::Resolved<'_>,
+        ctx: &InteractionContext<'_>,
+    ) -> bool {
+        (**self).holds_claim(resolved, ctx)
+    }
+
     fn on_lifecycle(&self, event: Lifecycle) {
         (**self).on_lifecycle(event);
+    }
+
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        (**self).turn(turn);
+    }
+
+    fn next_turn(&self) -> Option<crate::platform::Instant> {
+        (**self).next_turn()
+    }
+}
+
+/// No clusters.
+impl ClusterHandler for () {
+    fn read(
+        &self,
+        _resolved: &crate::dm::Resolved<'_>,
+        _ctx: &InteractionContext<'_>,
+        _w: &mut TlvWriter<'_>,
+        _tag: Tag,
+    ) -> core::result::Result<(), Status> {
+        Err(Status::UnsupportedCluster)
+    }
+
+    fn write(
+        &self,
+        _resolved: &crate::dm::Resolved<'_>,
+        _data: &[u8],
+        _op: WriteOp,
+        _ctx: &InteractionContext<'_>,
+    ) -> core::result::Result<(), Status> {
+        Err(Status::UnsupportedCluster)
+    }
+
+    fn invoke(
+        &self,
+        _resolved: &crate::dm::ResolvedCommand<'_>,
+        _fields: Option<&[u8]>,
+        _ctx: &InteractionContext<'_>,
+        _w: &mut TlvWriter<'_>,
+        _tag: Tag,
+    ) -> core::result::Result<Option<crate::im::CommandId>, StatusIb> {
+        Err(Status::UnsupportedCluster.into())
+    }
+}
+
+/// A handler that may not be there: a cluster, or an endpoint, that only some variants of a
+/// product have.
+///
+/// The node's descriptors leave it out too, so nothing is ever routed to `None`.
+impl<T: ClusterHandler> ClusterHandler for Option<T> {
+    fn read(
+        &self,
+        resolved: &crate::dm::Resolved<'_>,
+        ctx: &InteractionContext<'_>,
+        w: &mut TlvWriter<'_>,
+        tag: Tag,
+    ) -> core::result::Result<(), Status> {
+        match self {
+            Some(handler) => handler.read(resolved, ctx, w, tag),
+            None => Err(Status::UnsupportedCluster),
+        }
+    }
+
+    fn write(
+        &self,
+        resolved: &crate::dm::Resolved<'_>,
+        data: &[u8],
+        op: WriteOp,
+        ctx: &InteractionContext<'_>,
+    ) -> core::result::Result<(), Status> {
+        match self {
+            Some(handler) => handler.write(resolved, data, op, ctx),
+            None => Err(Status::UnsupportedCluster),
+        }
+    }
+
+    fn invoke(
+        &self,
+        resolved: &crate::dm::ResolvedCommand<'_>,
+        fields: Option<&[u8]>,
+        ctx: &InteractionContext<'_>,
+        w: &mut TlvWriter<'_>,
+        tag: Tag,
+    ) -> core::result::Result<Option<crate::im::CommandId>, StatusIb> {
+        match self {
+            Some(handler) => handler.invoke(resolved, fields, ctx, w, tag),
+            None => Err(Status::UnsupportedCluster.into()),
+        }
+    }
+
+    fn holds_claim(
+        &self,
+        resolved: &crate::dm::Resolved<'_>,
+        ctx: &InteractionContext<'_>,
+    ) -> bool {
+        self.as_ref()
+            .is_some_and(|handler| handler.holds_claim(resolved, ctx))
+    }
+
+    fn on_lifecycle(&self, event: Lifecycle) {
+        if let Some(handler) = self {
+            handler.on_lifecycle(event);
+        }
+    }
+
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        if let Some(handler) = self {
+            handler.turn(turn);
+        }
+    }
+
+    fn next_turn(&self) -> Option<crate::platform::Instant> {
+        self.as_ref().and_then(ClusterHandler::next_turn)
     }
 }
 
@@ -395,15 +530,12 @@ pub struct InteractionContext<'a> {
     /// with a StatusCode of MissingCsr". Without this, one administrator's `CSRRequest` could
     /// be consumed by another's `AddNOC`.
     pub session: Option<crate::msg::SessionId>,
-    /// The atomic write this action is part of, if any (§7.15.3).
+    /// How that session was established, when the action arrived on one.
     ///
-    /// An attribute with the Atomic quality is writable *only* inside a claim covering it —
-    /// §7.15.3: "If a server receives a Write Request for an attribute that is not associated
-    /// with an Atomic Write State that is also associated with the client making the request,
-    /// the server SHALL return the error code INVALID_IN_STATE." Derived by the caller from
-    /// [`AtomicWrites::find`](crate::im::AtomicWrites::find), the same way `timed` is derived
-    /// from the window table, and asserted here.
-    pub atomic: Option<crate::im::atomic::ClaimRef<'a>>,
+    /// Not to be inferred from [`fabric_index`](Self::fabric_index): `AddNOC` gives the PASE
+    /// session it arrived on a fabric, and a rule that holds "over a CASE session" is there to
+    /// make sure CASE has worked.
+    pub session_kind: Option<crate::msg::SessionKind>,
     /// The peer's operational Node ID, when the session authenticated one (§6.6.6.3).
     ///
     /// `None` on a PASE session, which has no node id — only a passcode. §6.6.6.1.3's
@@ -434,7 +566,7 @@ pub struct InteractionContext<'a> {
     ///
     /// Derived by the caller from the same access decision that admitted the action — with
     /// [`Granted::highest`](crate::acl::Granted::highest) where the ACL engine is in use —
-    /// the way `timed` and `atomic` are derived. `None` means the caller did not compute one,
+    /// the way `timed` is derived. `None` means the caller did not compute one,
     /// and a cluster that needs it must then take the cautious branch.
     pub privilege: Option<Privilege>,
     /// The group this action was addressed to, when it arrived as a groupcast (§4.16.1).
@@ -467,6 +599,10 @@ pub struct InteractionContext<'a> {
     /// about every value it sends and wrong about the bandwidth, on exactly the reads that
     /// matter most.
     pub data_version_filters: Option<&'a [u8]>,
+    /// Where a command says that it has no answer yet; see [`defer`](Self::defer).
+    pub deferral: Option<&'a core::cell::Cell<bool>>,
+    /// How hard the node is working, for General Diagnostics to report (§11.12.5.7).
+    pub load: crate::im::DeviceLoad,
 }
 
 impl Default for InteractionContext<'_> {
@@ -492,7 +628,7 @@ impl<'a> InteractionContext<'a> {
             fabric_filtered: false,
             now: crate::platform::Instant::ZERO,
             session: None,
-            atomic: None,
+            session_kind: None,
             peer_node_id: None,
             attestation_challenge: None,
             privilege: None,
@@ -500,6 +636,14 @@ impl<'a> InteractionContext<'a> {
             vendor_id_verified: false,
             data_version_filters: None,
             event_filters: None,
+            deferral: None,
+            load: crate::im::DeviceLoad {
+                current_subscriptions: 0,
+                current_subscriptions_for_fabric: 0,
+                total_subscriptions_established: 0,
+                total_im_messages_sent: 0,
+                total_im_messages_received: 0,
+            },
         }
     }
 
@@ -579,6 +723,29 @@ impl<'a> InteractionContext<'a> {
         self
     }
 
+    /// Says that the command being served has no answer yet. Return what this returns.
+    ///
+    /// For a command that starts something slow — a Wi-Fi scan, joining a network. The runtime
+    /// acknowledges the request, leaves the exchange open and serves the same command again
+    /// shortly, until it answers; everything else the node does goes on in between.
+    ///
+    /// Where nobody can come back to it the client is told `BUSY`: a request with several
+    /// commands, a Timed one, or a server without a runtime around it.
+    #[must_use]
+    pub fn defer(&self) -> Status {
+        if let Some(deferral) = self.deferral {
+            deferral.set(true);
+        }
+        Status::Busy
+    }
+
+    /// Sets how hard the node is working.
+    #[must_use]
+    pub const fn under(mut self, load: crate::im::DeviceLoad) -> Self {
+        self.load = load;
+        self
+    }
+
     /// Sets the secure session this action arrived on.
     #[must_use]
     pub const fn on_session(mut self, session: crate::msg::SessionId) -> Self {
@@ -586,11 +753,34 @@ impl<'a> InteractionContext<'a> {
         self
     }
 
-    /// Marks this action as writing under an open atomic claim (§7.15.3).
+    /// Sets how the session this action arrived on was established.
     #[must_use]
-    pub const fn under_claim(mut self, claim: crate::im::atomic::ClaimRef<'a>) -> Self {
-        self.atomic = Some(claim);
+    pub const fn over(mut self, kind: crate::msg::SessionKind) -> Self {
+        self.session_kind = Some(kind);
         self
+    }
+
+    /// Whether this action arrived over CASE.
+    #[must_use]
+    pub const fn is_case(&self) -> bool {
+        matches!(self.session_kind, Some(crate::msg::SessionKind::Case))
+    }
+
+    /// Whether an entry of `fabric`'s belongs in a fabric-scoped list read with this context
+    /// (§7.19.1.8.2).
+    #[must_use]
+    pub fn lists(&self, fabric: crate::msg::FabricIndex) -> bool {
+        !self.fabric_filtered || self.owns(fabric)
+    }
+
+    /// Whether the reader may see the fabric-sensitive fields of an entry of `fabric`'s.
+    ///
+    /// §8.4.3.3: a report "SHALL NOT include any nested attribute data field ... defined as
+    /// fabric-sensitive, if the associated fabric for that field does not match the accessing
+    /// fabric".
+    #[must_use]
+    pub fn owns(&self, fabric: crate::msg::FabricIndex) -> bool {
+        self.fabric_index == Some(fabric)
     }
 
     /// Sets the peer's operational Node ID, as CASE proved it (§6.6.6.3).
@@ -680,6 +870,9 @@ pub struct ReadCursor {
     /// a record added between two chunks must not shift the position of the ones after it.
     event_path: usize,
     event_from: u64,
+    /// Where the event half began, which is where *every* event path begins: the bookmark is
+    /// the subscriber's, not the first path's.
+    event_base: u64,
     /// Whether every path has been served.
     done: bool,
 }
@@ -688,6 +881,7 @@ impl ReadCursor {
     /// Starts the event half of a report at `number` (§8.5.3.4's bookmark).
     pub const fn set_event_from(&mut self, number: u64) {
         self.event_from = number;
+        self.event_base = number;
     }
 
     /// The lowest event number this cursor has **not** reported.
@@ -708,6 +902,7 @@ impl ReadCursor {
         list: None,
         event_path: 0,
         event_from: 0,
+        event_base: 0,
         done: false,
     };
 
@@ -803,6 +998,10 @@ struct Chunk<'w, 'b> {
     full: bool,
 }
 
+/// What closes a message once its blocks are packed: the end of its array, a
+/// `MoreChunkedMessages`, the revision and the end of the action.
+const TRAILER: usize = 8;
+
 /// Writes one information block, undoing it if it does not fit.
 ///
 /// A block that overruns the message must leave no trace: the writer documents that a failed
@@ -865,7 +1064,7 @@ impl Chunk<'_, '_> {
 /// The node, the access control and the cluster handler are all long-lived — a device has
 /// one of each for its whole life — so they are held here rather than threaded through every
 /// call. What varies per interaction is the paths and the buffers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Server<'a, A, H> {
     /// The data model being served.
     pub node: Node<'a>,
@@ -881,9 +1080,9 @@ pub struct Server<'a, A, H> {
     /// `usize::MAX` here is a reasonable choice — the buffer decides. A smaller value is for
     /// bounding the work a single response costs the peer that must parse it.
     pub limit: usize,
-    /// §7.10.3's cluster data versions, for every cluster that does not track its own.
+    /// §7.10.3's cluster data versions.
     ///
-    /// `None` means a report carries a `DataVersion` only where a cluster supplied one. That is
+    /// `None` means a report carries no `DataVersion`. That is
     /// legal — §10.6.4.1 makes the field omissible — and it is also how a node ends up
     /// uncommissionable: the CHIP SDK's cluster-state cache is keyed by version and silently
     /// drops an attribute that arrives without one, so a commissioner receives every attribute
@@ -896,6 +1095,20 @@ pub struct Server<'a, A, H> {
     /// clusters define events, because the client is told the log is empty rather than that
     /// nobody is serving it.
     pub events: Option<&'a dyn crate::dm::events::EventSource>,
+    /// Which endpoints are in which of the accessing fabric's groups (§8.2.1.6).
+    ///
+    /// `None` is a node in no groups, on which a groupcast acts on nothing.
+    pub groups: Option<&'a dyn Fn(crate::msg::GroupId, crate::im::EndpointId) -> bool>,
+}
+
+impl<A: core::fmt::Debug, H> core::fmt::Debug for Server<'_, A, H> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Server")
+            .field("node", &self.node)
+            .field("access", &self.access)
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
@@ -909,14 +1122,11 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
             limit,
             versions: None,
             events: None,
+            groups: None,
         }
     }
 
-    /// Supplies §7.10.3's data versions for clusters that do not track their own.
-    ///
-    /// A cluster's own [`ClusterHandler::data_version`] still wins where it returns `Some`: a
-    /// cluster that knows when its data changed knows better than a table that is only told
-    /// about writes arriving over the wire.
+    /// Supplies §7.10.3's data versions.
     #[must_use]
     pub const fn with_data_versions(
         mut self,
@@ -934,6 +1144,38 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
     pub const fn with_events(mut self, events: &'a dyn crate::dm::events::EventSource) -> Self {
         self.events = Some(events);
         self
+    }
+
+    /// Supplies the group memberships a groupcast is expanded with.
+    #[must_use]
+    pub const fn with_groups(
+        mut self,
+        groups: &'a dyn Fn(crate::msg::GroupId, crate::im::EndpointId) -> bool,
+    ) -> Self {
+        self.groups = Some(groups);
+        self
+    }
+
+    /// Whether an action in `ctx` is about `endpoint` at all.
+    ///
+    /// §8.2.1.6: "If the path is a Group Path, it SHALL be replaced with a list of paths, one for
+    /// each endpoint that is a member of the group on the target node."
+    fn addressed(&self, ctx: &InteractionContext<'_>, endpoint: crate::im::EndpointId) -> bool {
+        ctx.group
+            .is_none_or(|group| self.groups.is_some_and(|member| member(group, endpoint)))
+    }
+
+    /// The strongest privilege the subject holds on `path`, for the clusters whose rules turn on
+    /// it ([`InteractionContext::privilege`]).
+    fn highest_privilege(&self, path: &AttributePath) -> Option<Privilege> {
+        [
+            Privilege::Administer,
+            Privilege::Manage,
+            Privilege::Operate,
+            Privilege::View,
+        ]
+        .into_iter()
+        .find(|p| self.access.allows(path, *p) == Outcome::Granted)
     }
 
     /// Serves one request path into an open `AttributeReports` array, resuming at `cursor`.
@@ -1126,12 +1368,11 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
         scratch: &mut [u8],
     ) -> Result<bool> {
         let path = resolved.path();
-        // The cluster's own answer first; the node's table where it has none. §7.10.3 requires
-        // a version per cluster instance, and a report without one is one the CHIP SDK discards.
-        let data_version = self.handler.data_version(resolved).or_else(|| {
-            self.versions
-                .map(|v| v.version(resolved.endpoint, resolved.cluster.id))
-        });
+        // §7.10.3 requires a version per cluster instance, and a report without one is one the
+        // CHIP SDK discards.
+        let data_version = self
+            .versions
+            .map(|v| v.version(resolved.endpoint, resolved.cluster.id));
 
         // §8.4.3.2 step 3.a, applied after the existence and access checks of step 2 — the
         // filter decides what to *send*, never what exists or who may see it.
@@ -1339,6 +1580,16 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
     ) -> Result<bool> {
         let concrete = path.endpoint.zip(path.cluster).zip(path.event);
         if let Some(((endpoint, cluster), event)) = concrete {
+            // View first, and existence second: a subject that may see nothing here is not told
+            // what there is.
+            let attribute_path = AttributePath::attribute(endpoint, cluster, 0);
+            if let Some(status) = self
+                .access
+                .allows(&attribute_path, Privilege::View)
+                .status()
+            {
+                return self.write_event_status(chunk, path, status);
+            }
             match self.node.resolve_event(endpoint, cluster, event) {
                 Err(missing) => {
                     let status = match missing {
@@ -1351,12 +1602,10 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
                 Ok(resolved) => {
                     // §8.4.3.3 step 4: the access check is the event's own, and a path the
                     // subject may not read is refused rather than silently empty.
-                    if let Some(required) = resolved.event.access.read {
-                        let attribute_path = AttributePath::attribute(endpoint, cluster, 0);
-                        if let Some(status) = self.access.allows(&attribute_path, required).status()
-                        {
-                            return self.write_event_status(chunk, path, status);
-                        }
+                    if let Some(required) = resolved.event.access.read
+                        && let Some(status) = self.access.allows(&attribute_path, required).status()
+                    {
+                        return self.write_event_status(chunk, path, status);
                     }
                 }
             }
@@ -1390,6 +1639,12 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
         // one report is usually small enough to encode in one or two octets.
         let mut previous: Option<crate::dm::events::Timestamp> = None;
         source.each_matching(path, ctx.fabric_index, floor, &mut |record| {
+            // §8.4.3.2 step 4.c.i, for a path that names more than one event: "If the outcome is
+            // either AccessDenied or AccessRestricted, then the path SHALL be discarded."
+            if concrete.is_none() && !self.may_read_event(record) {
+                next = record.number.saturating_add(1);
+                return true;
+            }
             let data = crate::im::EventData {
                 path: crate::im::EventPath {
                     node: None,
@@ -1421,6 +1676,16 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
         Ok(fitted)
     }
 
+    fn may_read_event(&self, record: &crate::dm::events::EventRecord) -> bool {
+        let path = AttributePath::attribute(record.endpoint, record.cluster, 0);
+        self.node
+            .resolve_event(record.endpoint, record.cluster, record.event)
+            .is_ok_and(|resolved| {
+                let required = resolved.event.access.read.unwrap_or(Privilege::View);
+                self.access.allows(&path, required) == Outcome::Granted
+            })
+    }
+
     /// The lowest event number §8.4.3.3 step 6.a.i lets this request see.
     ///
     /// Only entries that omit `Node` are applied. §10.6.6 says the tag "MAY be omitted if the
@@ -1429,7 +1694,7 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
     /// node cannot be checked here — the server does not know which of its fabrics' node ids
     /// the client meant — and the safe direction is to ignore it: an event sent twice is
     /// recoverable, one silently withheld is not.
-    fn event_floor(&self, ctx: &InteractionContext<'_>) -> u64 {
+    pub(crate) fn event_floor(&self, ctx: &InteractionContext<'_>) -> u64 {
         let Some(filters) = ctx.event_filters else {
             return 0;
         };
@@ -1557,6 +1822,7 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
             w.unsigned(Tag::Context(0), u64::from(id))?;
         }
         w.start_array(Tag::Context(1))?;
+        w.reserve(TRAILER);
 
         let start = cursor.path;
         let mut truncated = false;
@@ -1595,7 +1861,9 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
         // that stopped mid-attribute must resume there, and a `ReportData` whose second array
         // ran ahead of its first would deliver events for a state the client has not been sent.
         if !truncated {
+            w.reserve(0);
             w.end_container()?;
+            w.reserve(TRAILER);
             let mut opened = false;
             let mut event_chunk = Chunk {
                 w: &mut w,
@@ -1609,7 +1877,11 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
                     continue;
                 }
                 if !opened {
-                    event_chunk.w.start_array(Tag::Context(2))?;
+                    // The message may have room for its trailer and nothing else.
+                    if event_chunk.w.start_array(Tag::Context(2)).is_err() {
+                        truncated = true;
+                        break;
+                    }
                     opened = true;
                 }
                 cursor.event_path = index;
@@ -1626,9 +1898,10 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
                     break;
                 }
                 cursor.event_path = index.saturating_add(1);
-                cursor.event_from = 0;
+                cursor.event_from = cursor.event_base;
             }
             reports = event_chunk.reports;
+            w.reserve(0);
             if opened {
                 w.end_container()?;
             }
@@ -1645,6 +1918,7 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
             bail!(BufferTooSmall)
         }
 
+        w.reserve(0);
         if !events_closed {
             w.end_container()?;
         }
@@ -1782,6 +2056,9 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
             ),
             None => {
                 for resolved in self.node.expand(&path) {
+                    if !self.addressed(ctx, resolved.endpoint) {
+                        continue;
+                    }
                     let concrete = resolved.path();
                     let Some(descriptor) = resolved.cluster.attribute(resolved.attribute) else {
                         continue;
@@ -1802,15 +2079,15 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
                     // §7.15.3: an atomic attribute is writable only inside a claim. An
                     // expanded path is discarded rather than answered, per step 1c.
                     if descriptor.qualities.contains(AttributeQualities::ATOMIC)
-                        && !ctx.atomic.is_some_and(|claim| {
-                            claim.covers(resolved.endpoint, resolved.cluster.id, resolved.attribute)
-                        })
+                        && !self.handler.holds_claim(&resolved, ctx)
                     {
                         continue;
                     }
-                    let status = match self.handler.write(&resolved, data.data, op, ctx) {
-                        Ok(()) => Status::Success,
-                        Err(status) => status,
+                    // step b.vi's rule, which holds for every path that is written.
+                    let status = if self.is_stale(data, &resolved) {
+                        Status::DataVersionMismatch
+                    } else {
+                        self.write_value(&resolved, data.data, op, ctx)
                     };
                     if !self.write_response_status(w, &concrete, status, responses)? {
                         return Ok(false);
@@ -1879,9 +2156,7 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
         // Timed check, because an atomic attribute written outside a claim is wrong whatever
         // else is true of the request.
         if descriptor.qualities.contains(AttributeQualities::ATOMIC)
-            && !ctx
-                .atomic
-                .is_some_and(|claim| claim.covers(endpoint, cluster, attribute))
+            && !self.handler.holds_claim(&resolved, ctx)
         {
             return self.write_response_status(w, &path, Status::InvalidInState, responses);
         }
@@ -1899,37 +2174,83 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
 
         // step b.vi — the client's cached version is stale, so its write was computed
         // against data that has since changed.
-        if let (Some(expected), Some(actual)) =
-            (data.data_version, self.handler.data_version(&resolved))
-            && expected != actual
-        {
+        if self.is_stale(data, &resolved) {
             return self.write_response_status(w, &path, Status::DataVersionMismatch, responses);
         }
 
         // §8.7.3.3 — the write itself, and a SUCCESS status for it. `op` carries whether the
         // client meant to replace the attribute or to append one item to a list; §10.6.4.3.1
         // encodes that in the path, not in the data, so only this layer can tell the cluster.
-        let status = match self.handler.write(&resolved, data.data, op, ctx) {
+        let status = self.write_value(&resolved, data.data, op, ctx);
+        self.write_response_status(w, &path, status, responses)
+    }
+
+    /// Whether the client's write was computed against data that has since changed.
+    fn is_stale(&self, data: &AttributeData<'_>, resolved: &crate::dm::Resolved<'_>) -> bool {
+        data.data_version
+            .zip(self.versions)
+            .is_some_and(|(v, table)| v != table.version(resolved.endpoint, resolved.cluster.id))
+    }
+
+    fn write_value(
+        &self,
+        resolved: &crate::dm::Resolved<'_>,
+        data: &[u8],
+        op: WriteOp,
+        ctx: &InteractionContext<'_>,
+    ) -> Status {
+        match self.handler.write(resolved, data, op, ctx) {
             Ok(()) => {
                 // "A cluster data version SHALL be incremented if any attribute data changes."
-                // This is the half the server can see; a cluster that changes on its own calls
-                // `DataVersionSource::touch` itself.
                 if let Some(versions) = self.versions {
                     versions.touch(resolved.endpoint, resolved.cluster.id);
                 }
                 Status::Success
             }
             Err(status) => status,
-        };
-        self.write_response_status(w, &path, status, responses)
+        }
+    }
+
+    /// What is wrong with a Write Request as a whole, looked for before any of it is carried out.
+    ///
+    /// §8.9.2.7 admits a wildcard endpoint and nothing else. And a response has one status per
+    /// path and cannot be chunked, so a request with more paths than `room` has octets for is
+    /// refused rather than carried out in part.
+    pub fn check_write<'b>(
+        &self,
+        writes: impl IntoIterator<Item = Result<AttributeData<'b>>>,
+        room: usize,
+    ) -> Option<Status> {
+        /// An `AttributeStatusIB` at its longest.
+        const STATUS_LEN: usize = 36;
+        let mut paths = 0usize;
+        for data in writes {
+            let Ok(data) = data else {
+                return Some(Status::InvalidAction);
+            };
+            let path = data.path;
+            if path.cluster.is_none() || path.attribute.is_none() {
+                return Some(Status::InvalidAction);
+            }
+            paths = paths.saturating_add(if path.endpoint.is_some() {
+                1
+            } else {
+                self.node.expand(&path).count()
+            });
+        }
+        (paths.saturating_mul(STATUS_LEN) > room).then_some(Status::ResourceExhausted)
     }
 
     /// Serves a whole `WriteRequest` into a `WriteResponse` message.
+    ///
+    /// `action` is what earlier messages of the same chunked request were granted:
+    /// [`WriteAction::new`] for the first.
     pub fn serve_write<'b>(
         &self,
         writes: impl IntoIterator<Item = Result<AttributeData<'b>>>,
         ctx: &InteractionContext<'_>,
         more_chunked: bool,
+        action: &mut WriteAction,
         buf: &'b mut [u8],
     ) -> Result<(&'b [u8], ReadOutcome)> {
         // §10.7.6.2: "A Write Request action that is part of a Timed Write Interaction SHALL
@@ -1943,18 +2264,19 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
         let mut w = TlvWriter::new(buf);
         w.start_structure(Tag::Anonymous)?;
         w.start_array(Tag::Context(0))?;
+        w.reserve(TRAILER);
 
         let mut responses = 0usize;
         let mut truncated = false;
-        let mut action = WriteAction::new();
         for data in writes {
             let data = data?;
-            if !self.serve_write_path(&data, ctx, &mut action, &mut w, &mut responses)? {
+            if !self.serve_write_path(&data, ctx, action, &mut w, &mut responses)? {
                 truncated = true;
                 break;
             }
         }
 
+        w.reserve(0);
         w.end_container()?;
         w.unsigned(
             Tag::Context(crate::im::REVISION_TAG),
@@ -1997,6 +2319,9 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
             }
             None => {
                 for resolved in self.node.expand_commands(&path) {
+                    if !self.addressed(ctx, resolved.endpoint) {
+                        continue;
+                    }
                     let concrete = resolved.path();
                     let Some(required) = resolved.command.access.invoke else {
                         continue;
@@ -2138,6 +2463,12 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
             return Ok(false);
         }
         let path = resolved.path();
+        let ctx = &InteractionContext {
+            privilege: ctx
+                .privilege
+                .or_else(|| self.highest_privilege(&command_as_attribute_path(&path))),
+            ..*ctx
+        };
 
         // The response fields are built beside the message so that a command which refuses,
         // or runs out of room, leaves nothing half-written in the response. Note this runs
@@ -2235,7 +2566,7 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
         status: Status,
         responses: &mut usize,
     ) -> Result<bool> {
-        put_block(w, responses, self.limit, |w| {
+        put_block(w, responses, usize::MAX, |w| {
             AttributeStatus {
                 path: *path,
                 status: StatusIb::new(status),
@@ -2284,6 +2615,7 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
         // field has no effect" — but it is mandatory, so it is echoed.
         w.bool(Tag::Context(0), suppress_response)?;
         w.start_array(Tag::Context(1))?;
+        w.reserve(TRAILER);
 
         let mut responses = 0usize;
         let mut truncated = false;
@@ -2295,6 +2627,7 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
             }
         }
 
+        w.reserve(0);
         w.end_container()?;
         if truncated {
             w.bool(Tag::Context(2), true)?;
@@ -2383,7 +2716,7 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
             // have to set, so this refuses rather than promising a continuation. The series
             // it started is abandoned with it, or the next call here would resume a report
             // this one told the caller it never sent.
-            subscription.cursor = ReadCursor::START;
+            subscription.withdraw();
             bail!(ReportWouldChunk)
         }
         Ok((bytes, outcome))
@@ -2418,13 +2751,12 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
                 self.empty_report(id, buf)
             }
             ReportReason::Data => {
-                let (paths, events, from, cursor) = subscription.report_source();
-                // A cursor that finished its last series starts the next one, which is why no
-                // caller resets it: the two states a caller could confuse — "resume" and
-                // "begin" — are the same call.
-                if cursor.is_done() {
-                    *cursor = ReadCursor::START;
+                // Neither "resume" nor "begin" is the caller's to say: a cursor at rest begins
+                // a report, and that is when what it covers is settled.
+                if subscription.cursor.is_done() || subscription.cursor == ReadCursor::START {
+                    subscription.begin();
                 }
+                let (paths, events, from, cursor) = subscription.report_source();
                 // §8.5.3.4's bookmark: a *new* series starts at the first event the subscriber
                 // has not been sent; a resumed one keeps the position it stopped at. "New" is a
                 // cursor still at the start — which covers both a series that finished above
@@ -2434,7 +2766,7 @@ impl<A: AccessControl, H: ClusterHandler> Server<'_, A, H> {
                     cursor.set_event_from(from);
                 }
                 let served = self.serve_chunk_with_events(
-                    paths.iter().copied().map(Ok),
+                    paths.map(Ok),
                     events.iter().copied().map(Ok),
                     ctx,
                     Some(id),

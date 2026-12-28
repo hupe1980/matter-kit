@@ -297,6 +297,8 @@ pub struct Sender {
     queried: bool,
     /// The last block sent was a `BlockEOF`.
     finished: bool,
+    /// A block has been sent that the Receiver has not acknowledged, in Sender drive.
+    unacknowledged: bool,
     /// A `BlockAckEOF` closed the session (§11.22.2.8).
     complete: bool,
 }
@@ -312,6 +314,7 @@ impl Sender {
             counter: None,
             queried: false,
             finished: false,
+            unacknowledged: false,
             complete: false,
         }
     }
@@ -342,15 +345,19 @@ impl Sender {
 
     /// Whether a block may be sent right now.
     ///
-    /// In Sender drive, always, until the end. In Receiver drive, only while a `BlockQuery` is
-    /// outstanding — which is the whole point of the mode: a sleepy Receiver is not woken by
-    /// blocks it did not ask for.
+    /// In Sender drive, once the last block is acknowledged: a synchronous transfer has one
+    /// message in flight. In Receiver drive, only while a `BlockQuery` is outstanding — which is
+    /// the whole point of the mode: a sleepy Receiver is not woken by blocks it did not ask for.
     #[must_use]
     pub const fn may_send(&self) -> bool {
         if self.finished || self.complete {
             return false;
         }
-        self.params.control.sender_drive || self.queried
+        if self.params.control.sender_drive {
+            !self.unacknowledged
+        } else {
+            self.queried
+        }
     }
 
     /// The largest block that may be sent next: the negotiated size, or what is left of a
@@ -359,11 +366,16 @@ impl Sender {
     pub fn room(&self) -> usize {
         let block = usize::from(self.params.max_block_size);
         match self.params.length {
-            Some(length) => usize::try_from(length.saturating_sub(self.sent))
+            Some(length) => usize::try_from(length.saturating_sub(self.position()))
                 .unwrap_or(usize::MAX)
                 .min(block),
             None => block,
         }
+    }
+
+    /// How far into the agreed length the transfer is: what was sent, and what was skipped.
+    const fn position(&self) -> u64 {
+        self.cursor.saturating_sub(self.params.start_offset)
     }
 
     /// Takes a `BlockQuery` from a driving Receiver (§11.22.6.2).
@@ -413,17 +425,14 @@ impl Sender {
             .checked_add(len64)
             .ok_or(StatusCode::LengthTooLarge)?;
         if let Some(length) = self.params.length {
-            // The Sender committed to exactly this many octets: overrunning it, or stopping
-            // early, is the discrepancy §11.22.6.5 has the Receiver fail the transfer over.
-            if total > length || (eof && total != length) {
-                return Err(StatusCode::LengthMismatch);
-            }
+            check_length(length, self.position(), len64, eof)?;
         }
         let counter = self.next_counter();
         self.counter = Some(counter);
         self.sent = total;
         self.cursor = self.cursor.saturating_add(len64);
         self.queried = false;
+        self.unacknowledged = self.params.control.sender_drive;
         self.finished = eof;
         Ok(counter)
     }
@@ -444,6 +453,7 @@ impl Sender {
         if counter != last {
             return Err(StatusCode::BadBlockCounter);
         }
+        self.unacknowledged = false;
         self.complete = eof;
         Ok(())
     }
@@ -457,11 +467,24 @@ impl Sender {
     }
 }
 
+/// Whether a block of `len` octets at `position` keeps to the length both ends agreed: it may not
+/// run over it, and the last one has to reach it (§11.22.6.5). A `BlockQueryWithSkip` may have
+/// gone past the end, and then the last block is empty.
+fn check_length(agreed: u64, position: u64, len: u64, eof: bool) -> Rejected<()> {
+    let end = position.saturating_add(len);
+    if (len > 0 && end > agreed) || (eof && end < agreed) {
+        return Err(StatusCode::LengthMismatch);
+    }
+    Ok(())
+}
+
 /// The receiving half: what a Receiver may accept next, and what it owes the Sender.
 #[derive(Debug)]
 pub struct Receiver {
     params: Parameters,
     received: u64,
+    /// How many octets the queries have skipped.
+    skipped: u64,
     /// The counter of the last block taken, once one has been.
     counter: Option<u32>,
     /// The counter of the next query to send, in Receiver drive.
@@ -481,6 +504,7 @@ impl Receiver {
         Self {
             params,
             received: 0,
+            skipped: 0,
             counter: None,
             query: FIRST_COUNTER,
             pending: false,
@@ -507,11 +531,17 @@ impl Receiver {
         self.complete
     }
 
-    /// The Block Counter for the next `BlockQuery` or `BlockQueryWithSkip` (§11.22.6.2).
+    /// The Block Counter for the next `BlockQuery` (§11.22.6.2).
     ///
     /// A query "implies a BlockAck of the previous block if no BlockAck was explicitly sent",
     /// so asking for the next block also clears the outstanding acknowledgement.
     pub fn query(&mut self) -> Rejected<u32> {
+        self.query_with_skip(0)
+    }
+
+    /// The Block Counter for a `BlockQueryWithSkip` that passes over `bytes_to_skip` octets
+    /// (§11.22.6.3).
+    pub fn query_with_skip(&mut self, bytes_to_skip: u64) -> Rejected<u32> {
         if !self.params.control.receiver_drive || self.finished || self.complete {
             return Err(StatusCode::UnexpectedMessage);
         }
@@ -524,6 +554,7 @@ impl Receiver {
         self.pending = false;
         let counter = self.query;
         self.query = self.query.wrapping_add(1);
+        self.skipped = self.skipped.saturating_add(bytes_to_skip);
         Ok(counter)
     }
 
@@ -553,10 +584,9 @@ impl Receiver {
             .ok_or(StatusCode::LengthTooLarge)?;
         if let Some(length) = self.params.length {
             // §11.22.6.5: "the recipient SHALL verify that the pre-negotiated file size was
-            // transferred". Too much is as wrong as too little, and is caught a block earlier.
-            if total > length || (eof && total != length) {
-                return Err(StatusCode::LengthMismatch);
-            }
+            // transferred".
+            let position = self.received.saturating_add(self.skipped);
+            check_length(length, position, len64, eof)?;
         }
         self.received = total;
         self.counter = Some(counter);

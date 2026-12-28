@@ -22,10 +22,10 @@
 //!
 //! # Time
 //!
-//! [`verify_chain`] takes an `Option<u32>` for now, because §6.4.5.1 permits omitting the
+//! [`verify_chain`] takes the time as an `Option<u32>`, because §6.4.5.1 permits omitting the
 //! check: "For constrained or sleepy devices that lack accurate time, enforcement of an
-//! NOC's validity period MAY be omitted." Passing `None` is that choice, made explicitly,
-//! rather than a validity check that was quietly never written.
+//! NOC's validity period MAY be omitted." Passing `None` is
+//! that choice.
 
 use crate::cert::{CERT_DER_MAX, CertType, DnAttributeKind, MatterCertificate, der};
 use crate::crypto::verify;

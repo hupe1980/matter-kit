@@ -206,6 +206,8 @@ pub struct Mrp {
     pending_tx: Option<PendingTx>,
     /// The counter awaiting acknowledgement to the peer, if any.
     pending_ack: Option<PendingAck>,
+    /// One that a newer message took the place of, and that goes out on its own at once.
+    displaced_ack: Option<PendingAck>,
     /// When the peer was last heard from, for the `PeerActiveMode` rule of §4.12.5.
     last_heard: Option<Instant>,
 }
@@ -234,6 +236,7 @@ impl Mrp {
             params: params.clamped(),
             pending_tx: None,
             pending_ack: None,
+            displaced_ack: None,
             last_heard: None,
         }
     }
@@ -311,11 +314,34 @@ impl Mrp {
     /// receiver SHALL send an acknowledgment message to the sender for each instance of
     /// an authenticated, reliable message, **including duplicates**" — so a duplicate
     /// still schedules an acknowledgement; it is only the *payload* that is dropped.
-    pub fn on_reliable_received(&mut self, counter: u32, now: Instant, _duplicate: bool) {
+    ///
+    /// Two at once: "If a pending acknowledgement already exists for the Exchange … a standalone
+    /// acknowledgment SHALL be sent immediately for that pending message counter" (§4.12.5.2.2),
+    /// so [`poll_deadline`](Self::poll_deadline) is then due. A late duplicate of an older
+    /// message is the one sent alone, and the newer keeps its ride.
+    pub fn on_reliable_received(&mut self, counter: u32, now: Instant, duplicate: bool) {
         self.note_peer_activity(now);
-        self.pending_ack = Some(PendingAck {
+        let arrived = PendingAck {
             counter,
             deadline: now.saturating_add(MRP_STANDALONE_ACK_TIMEOUT),
+        };
+        let alone = match self.pending_ack {
+            Some(waiting) if waiting.counter != counter => {
+                if duplicate {
+                    counter
+                } else {
+                    self.pending_ack = Some(arrived);
+                    waiting.counter
+                }
+            }
+            _ => {
+                self.pending_ack = Some(arrived);
+                return;
+            }
+        };
+        self.displaced_ack = Some(PendingAck {
+            counter: alone,
+            deadline: now,
         });
     }
 
@@ -338,12 +364,14 @@ impl Mrp {
     /// The next instant at which [`Mrp::on_timeout`] has something to do.
     #[must_use]
     pub fn poll_deadline(&self) -> Option<Instant> {
-        match (self.pending_tx, self.pending_ack) {
-            (Some(tx), Some(ack)) => Some(min_instant(tx.deadline, ack.deadline)),
-            (Some(tx), None) => Some(tx.deadline),
-            (None, Some(ack)) => Some(ack.deadline),
-            (None, None) => None,
-        }
+        [
+            self.pending_tx.map(|tx| tx.deadline),
+            self.pending_ack.map(|ack| ack.deadline),
+            self.displaced_ack.map(|ack| ack.deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Handles a deadline that has passed.
@@ -354,6 +382,11 @@ impl Mrp {
     pub fn on_timeout(&mut self, now: Instant, randomness: u32) -> OnTimeout {
         // The standalone acknowledgement first: it is cheap, and the peer is waiting on it
         // before it will send anything this node could have piggybacked on.
+        if let Some(ack) = self.displaced_ack.take() {
+            return OnTimeout::SendStandaloneAck {
+                counter: ack.counter,
+            };
+        }
         if let Some(ack) = self.pending_ack
             && ack.deadline.is_elapsed_at(now)
         {
@@ -395,11 +428,8 @@ impl Mrp {
     pub fn close(&mut self) {
         self.pending_tx = None;
         self.pending_ack = None;
+        self.displaced_ack = None;
     }
-}
-
-const fn min_instant(a: Instant, b: Instant) -> Instant {
-    if a.as_micros() <= b.as_micros() { a } else { b }
 }
 
 #[cfg(test)]
@@ -616,6 +646,27 @@ mod tests {
         let mut mrp = Mrp::new(MrpParams::default());
         mrp.on_reliable_received(9, Instant::ZERO, true);
         assert_eq!(mrp.take_piggyback(), Some(9));
+    }
+
+    #[test]
+    fn a_second_message_sends_the_first_acknowledgement_at_once() {
+        let mut mrp = Mrp::new(MrpParams::default());
+        let t = Instant::ZERO.saturating_add(Duration::from_millis(5));
+        mrp.on_reliable_received(9, Instant::ZERO, false);
+        mrp.on_reliable_received(10, t, false);
+        assert_eq!(mrp.poll_deadline(), Some(t));
+        assert_eq!(
+            mrp.on_timeout(t, 0),
+            OnTimeout::SendStandaloneAck { counter: 9 }
+        );
+        assert_eq!(mrp.on_timeout(t, 0), OnTimeout::Nothing);
+        // A late copy of an old message leaves the newer one its ride.
+        mrp.on_reliable_received(9, t, true);
+        assert_eq!(
+            mrp.on_timeout(t, 0),
+            OnTimeout::SendStandaloneAck { counter: 9 }
+        );
+        assert_eq!(mrp.take_piggyback(), Some(10));
     }
 
     #[test]

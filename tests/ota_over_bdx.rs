@@ -24,13 +24,20 @@
     clippy::cast_sign_loss
 )]
 
+mod common;
+
 use matter_kit::bdx::{
     self, Block, Counter, Direction, Init, Limits, MessageType, Parameters, Receiver, SendAccept,
     Sender, StatusCode,
 };
 use matter_kit::clusters::ota_provider::{Answer, ImageUri, OtaProviderHooks, Query};
-use matter_kit::clusters::ota_requestor::{ChangeReasonEnum, Event, OtaRequestor, UpdateStateEnum};
+use matter_kit::clusters::ota_requestor::{
+    ChangeReasonEnum, DownloadErrorEvent, OtaRequestor, StateTransitionEvent, UpdateStateEnum,
+    VersionAppliedEvent,
+};
 use matter_kit::msg::NodeId;
+use matter_kit::platform::Instant;
+use matter_kit::tlv::Nullable;
 
 const PROVIDER_NODE: NodeId = NodeId(0x0011_2233_4455_6677);
 const NEW_VERSION: u32 = 2;
@@ -240,16 +247,13 @@ fn an_image_moves_from_the_provider_to_the_requestor() {
     requestor.transition(UpdateStateEnum::Idle, ChangeReasonEnum::Success, None);
     requestor.version_applied(software_version, 0x8000);
 
-    let events = requestor.take_events();
+    let events = common::events(&requestor, Instant::ZERO);
     let states: Vec<_> = events
         .iter()
-        .filter_map(|e| match e {
-            Event::StateTransition {
-                new_state,
-                target_software_version,
-                ..
-            } => Some((*new_state, *target_software_version)),
-            _ => None,
+        .filter(|event| event.is::<StateTransitionEvent>())
+        .map(|event| {
+            let transition = event.get::<StateTransitionEvent>();
+            (transition.new_state, transition.target_software_version.0)
         })
         .collect();
     assert_eq!(
@@ -263,11 +267,11 @@ fn an_image_moves_from_the_provider_to_the_requestor() {
         ]
     );
     assert_eq!(
-        events.last(),
-        Some(&Event::VersionApplied {
+        events.last().unwrap().get::<VersionAppliedEvent>(),
+        VersionAppliedEvent {
             software_version: NEW_VERSION,
             product_id: 0x8000,
-        })
+        }
     );
 }
 
@@ -326,15 +330,15 @@ fn a_failed_download_records_how_far_it_got() {
     );
     requestor.transition(UpdateStateEnum::Idle, ChangeReasonEnum::Failure, None);
 
-    let events = requestor.take_events();
+    let events = common::events(&requestor, Instant::ZERO);
     assert_eq!(
-        events.get(1),
-        Some(&Event::DownloadError {
+        events[1].get::<DownloadErrorEvent>(),
+        DownloadErrorEvent {
             software_version: NEW_VERSION,
             bytes_downloaded: 128,
-            progress_percent: Some(13),
-            platform_code: Some(-110),
-        })
+            progress_percent: Nullable(Some(13)),
+            platform_code: Nullable(Some(-110)),
+        }
     );
 }
 

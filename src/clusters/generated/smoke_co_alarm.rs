@@ -416,6 +416,413 @@ impl<'a> FromTlv<'a> for SensitivityEnum {
     }
 }
 
+/// The data of `SmokeAlarm` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmokeAlarmEvent {
+    /// `AlarmSeverityLevel`, field 0.
+    pub alarm_severity_level: AlarmStateEnum,
+}
+
+impl ToTlv for SmokeAlarmEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.alarm_severity_level.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for SmokeAlarmEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut alarm_severity_level = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => alarm_severity_level = Some(<AlarmStateEnum>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            alarm_severity_level: alarm_severity_level
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for SmokeAlarmEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `COAlarm` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct COAlarmEvent {
+    /// `AlarmSeverityLevel`, field 0.
+    pub alarm_severity_level: AlarmStateEnum,
+}
+
+impl ToTlv for COAlarmEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.alarm_severity_level.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for COAlarmEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut alarm_severity_level = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => alarm_severity_level = Some(<AlarmStateEnum>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            alarm_severity_level: alarm_severity_level
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for COAlarmEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `LowBattery` (event `0x02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LowBatteryEvent {
+    /// `AlarmSeverityLevel`, field 0.
+    pub alarm_severity_level: AlarmStateEnum,
+}
+
+impl ToTlv for LowBatteryEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.alarm_severity_level.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for LowBatteryEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut alarm_severity_level = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => alarm_severity_level = Some(<AlarmStateEnum>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            alarm_severity_level: alarm_severity_level
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for LowBatteryEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x02;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `HardwareFault` (event `0x03`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HardwareFaultEvent;
+
+impl ToTlv for HardwareFaultEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for HardwareFaultEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for HardwareFaultEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x03;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `EndOfService` (event `0x04`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndOfServiceEvent;
+
+impl ToTlv for EndOfServiceEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for EndOfServiceEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for EndOfServiceEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x04;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `SelfTestComplete` (event `0x05`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelfTestCompleteEvent;
+
+impl ToTlv for SelfTestCompleteEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for SelfTestCompleteEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for SelfTestCompleteEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x05;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `AlarmMuted` (event `0x06`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlarmMutedEvent;
+
+impl ToTlv for AlarmMutedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for AlarmMutedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for AlarmMutedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x06;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `MuteEnded` (event `0x07`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MuteEndedEvent;
+
+impl ToTlv for MuteEndedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for MuteEndedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for MuteEndedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x07;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `InterconnectSmokeAlarm` (event `0x08`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InterconnectSmokeAlarmEvent {
+    /// `AlarmSeverityLevel`, field 0.
+    pub alarm_severity_level: AlarmStateEnum,
+}
+
+impl ToTlv for InterconnectSmokeAlarmEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.alarm_severity_level.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for InterconnectSmokeAlarmEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut alarm_severity_level = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => alarm_severity_level = Some(<AlarmStateEnum>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            alarm_severity_level: alarm_severity_level
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for InterconnectSmokeAlarmEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x08;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `InterconnectCOAlarm` (event `0x09`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InterconnectCOAlarmEvent {
+    /// `AlarmSeverityLevel`, field 0.
+    pub alarm_severity_level: AlarmStateEnum,
+}
+
+impl ToTlv for InterconnectCOAlarmEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.alarm_severity_level.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for InterconnectCOAlarmEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut alarm_severity_level = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => alarm_severity_level = Some(<AlarmStateEnum>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            alarm_severity_level: alarm_severity_level
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for InterconnectCOAlarmEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x09;
+    const PRIORITY: EventPriority = EventPriority::Critical;
+}
+
+/// The data of `AllClear` (event `0x0A`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AllClearEvent;
+
+impl ToTlv for AllClearEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for AllClearEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        reader.skip_value(element)?;
+        Ok(Self)
+    }
+}
+
+impl crate::dm::events::Payload for AllClearEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x0A;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

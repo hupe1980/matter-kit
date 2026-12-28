@@ -51,6 +51,7 @@ use crate::im::{
     AttributeId, ClusterHandler, ClusterId, CommandId, EventId, InteractionContext, Status,
     StatusIb,
 };
+use crate::platform::Instant;
 use crate::tlv::{Tag, TlvWriter, ToTlv};
 
 use super::Cluster;
@@ -399,8 +400,7 @@ impl ThreadDriver for Unknown {}
 
 /// One of §11.14.8's events, as the Thread stack noticed it.
 ///
-/// The cluster collects these and the device drains them into its own event store, because
-/// the store belongs to the node and not to any one cluster.
+/// The driver gives them to the cluster, and the node records them at the cluster's next turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// §11.14.8.1 `ConnectionStatus`, on every transition between connected and not.
@@ -585,7 +585,7 @@ impl<'a, D: ThreadDriver, const E: usize> ThreadNetworkDiagnostics<'a, D, E> {
         }
     }
 
-    /// Records one of §11.14.8's events for the device to drain.
+    /// Raises one of §11.14.8's events at the cluster's next turn.
     ///
     /// Public because both of them are the *stack's* to notice.
     pub fn record(&self, event: Event) {
@@ -594,12 +594,6 @@ impl<'a, D: ThreadDriver, const E: usize> ThreadNetworkDiagnostics<'a, D, E> {
             events.remove(0);
         }
         let _ = events.push(event);
-    }
-
-    /// Takes the events recorded since the last call.
-    #[must_use]
-    pub fn take_events(&self) -> heapless::Vec<Event, E> {
-        core::mem::take(&mut self.events.borrow_mut())
     }
 
     const fn has(&self, bit: u32) -> bool {
@@ -652,6 +646,19 @@ fn list<T: ToTlv>(items: &[T], w: &mut TlvWriter<'_>, tag: Tag) -> Result<(), St
 }
 
 impl<D: ThreadDriver, const E: usize> ClusterHandler for ThreadNetworkDiagnostics<'_, D, E> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        turn.sample(ID);
+        for event in core::mem::take(&mut *self.events.borrow_mut()) {
+            turn.raise_with(ID, event.id(), event.priority(), None, |w| {
+                event.encode(w, Tag::Context(7))
+            });
+        }
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        (!self.events.borrow().is_empty()).then_some(Instant::ZERO)
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,
@@ -1338,7 +1345,7 @@ mod tests {
             current: heapless::Vec::from_slice(&[NetworkFaultEnum::LinkDown]).expect("fits"),
             previous: heapless::Vec::new(),
         });
-        let drained = stack.take_events();
+        let drained = core::mem::take(&mut *stack.events.borrow_mut());
         assert_eq!(drained.len(), 2);
         assert_eq!(drained[1].id(), NETWORK_FAULT_CHANGE);
         assert_eq!(
@@ -1358,7 +1365,6 @@ mod tests {
                 0x35, 0x07, 0x36, 0x00, 0x04, 0x01, 0x18, 0x36, 0x01, 0x18, 0x18
             ]
         );
-        assert!(stack.take_events().is_empty());
     }
 
     /// Core §2.13's provisional elements are off in the default build: a device that advertised

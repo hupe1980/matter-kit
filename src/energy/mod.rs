@@ -42,6 +42,10 @@
 //! "The Solar Power devices, if included, SHALL have separate endpoints, and include their own
 //! Power Source, Electrical Sensor, and Device Energy Management devices".
 //!
+//! The composed endpoint itself counts too, for the utility types it lists beside its own: DL
+//! Figures 18, 19, 21, 22 and 23 all put the Power Source, the Electrical Sensor and the Device
+//! Energy Management device on it.
+//!
 //! # How two components of one type are told apart
 //!
 //! By semantic tag, which is how DL §14.4.6.3 does it: Power Source namespace `Grid` and
@@ -65,7 +69,9 @@
 pub mod compositions;
 
 use crate::clusters::descriptor::SemanticTag;
-use crate::clusters::generated::{device_types as dt, namespaces::electrical_measurement as em};
+use crate::clusters::generated::{
+    device_types as dt, energy_evse, namespaces::electrical_measurement as em,
+};
 use crate::dm::{ClusterDescriptor, DeviceType, Endpoint};
 use crate::im::{AttributeId, ClusterId, EndpointId};
 
@@ -299,7 +305,8 @@ impl<'a> EnergyDevice<'a> {
         self.facts.id
     }
 
-    /// The component endpoints — the direct parts, each once.
+    /// The component endpoints — the direct parts, each once. The composed endpoint may carry
+    /// utility device types of its own, which the role methods look at and this does not list.
     pub fn components(&self) -> impl Iterator<Item = &'a EndpointFacts<'a>> + 'a {
         let composed = self.facts;
         let node = self.node;
@@ -328,8 +335,12 @@ impl<'a> EnergyDevice<'a> {
             })
     }
 
+    /// The components of one type, the composed endpoint included when it lists that type too.
     fn components_of(&self, device_type: u32) -> impl Iterator<Item = &'a EndpointFacts<'a>> + 'a {
-        self.components().filter(move |c| c.is(device_type))
+        let own = Kind::of(device_type).is_none().then_some(self.facts);
+        own.into_iter()
+            .chain(self.components())
+            .filter(move |c| c.is(device_type))
     }
 
     /// The single component of a type matching `pick`, or `None` if none or several do.
@@ -589,6 +600,11 @@ fn validate_device(device: &EnergyDevice<'_>, found: &mut impl FnMut(Defect)) {
                 .components_of(row.device_type)
                 .filter(move |c| match row.tag {
                     Some(tag) => c.tagged(tag),
+                    // A phase, a panel or a string is measured besides the whole device, not
+                    // instead of it.
+                    None if row.device_type == dt::ELECTRICAL_SENSOR.id => {
+                        matches!(SensorRole::of(c), SensorRole::Whole | SensorRole::Grid)
+                    }
                     None => true,
                 })
         };
@@ -617,11 +633,27 @@ fn validate_device(device: &EnergyDevice<'_>, found: &mut impl FnMut(Defect)) {
             });
             continue;
         }
+        if row.every {
+            for component in candidates() {
+                meets(component, row.needs, found);
+            }
+            continue;
+        }
         if candidates().any(|c| meets(c, row.needs, &mut |_| {})) {
             continue;
         }
         if let Some(first) = candidates().next() {
             meets(first, row.needs, found);
+        }
+    }
+    // DL §14.1.6.2: "If the EVSE supports the V2X feature then the Device Energy Management
+    // cluster ... SHALL support the PowerAdjustment (PA) feature."
+    let discharges = composed
+        .described(energy_evse::ID)
+        .is_some_and(|c| c.feature_map & energy_evse::feature::V2_X != 0);
+    if discharges {
+        for component in device.components_of(dt::DEVICE_ENERGY_MANAGEMENT.id) {
+            meets(component, &compositions::ADJUSTS_POWER, found);
         }
     }
 }

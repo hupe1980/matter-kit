@@ -113,7 +113,7 @@ fn invoke(command: u32) -> Vec<u8> {
 #[test]
 fn a_multicast_invoke_reaches_the_cluster_and_is_answered_with_silence() {
     let keys = keys();
-    let mut peers: PeerTable<4, 2> = PeerTable::new();
+    let mut peers: PeerTable<DefaultConfig> = PeerTable::new();
 
     // The switch sends one datagram to the group.
     let mut sender = Sender::new(SWITCH, 1, 1);
@@ -226,7 +226,7 @@ fn a_multicast_invoke_reaches_the_cluster_and_is_answered_with_silence() {
 #[test]
 fn a_group_with_no_grant_changes_nothing_and_still_says_nothing() {
     let keys = keys();
-    let mut peers: PeerTable<4, 2> = PeerTable::new();
+    let mut peers: PeerTable<DefaultConfig> = PeerTable::new();
     let mut sender = Sender::new(SWITCH, 1, 1);
     let key = keys.sending_key(F1, COMPRESSED, LIGHTS, None).unwrap();
     let header = ProtocolHeader {

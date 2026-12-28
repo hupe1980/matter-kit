@@ -22,19 +22,26 @@
     clippy::cast_sign_loss
 )]
 
+mod common;
+
 use core::cell::{Cell, RefCell};
 
 use matter_kit::clusters::energy_evse::{
-    self as evse, EnergyEvse, EnergyTransferStoppedReasonEnum, Event, EvseHooks, FaultStateEnum,
-    StateEnum, SupplyStateEnum, TargetDayOfWeekBitmap,
+    self as evse, ChargeLimits, EnergyEvse, EnergyTransferStoppedReasonEnum, EvseHooks,
+    FaultStateEnum, StateEnum, Supply, SupplyStateEnum, TargetDayOfWeekBitmap,
 };
 use matter_kit::clusters::generated;
+use matter_kit::clusters::generated::energy_evse::{
+    EVConnectedEvent, EVNotDetectedEvent, EnergyTransferStartedEvent, EnergyTransferStoppedEvent,
+    FaultEvent, RFIDEvent,
+};
 use matter_kit::dm::spec::Optional;
 use matter_kit::dm::{ClusterDescriptor, Endpoint, Node};
 use matter_kit::im::{
     AllowAll, ClusterHandler, CommandData, CommandPath, InteractionContext, InvokeResponse,
-    InvokeResponseMessage, Server, Status,
+    InvokeResponseMessage, Server, Status, WriteOp,
 };
+use matter_kit::platform::{Duration, Instant};
 use matter_kit::tlv::{ContainerKind, Tag, TlvReader, TlvWriter, Value};
 
 /// A wall box with a clock.
@@ -43,12 +50,15 @@ struct WallBox {
     state: Cell<StateEnum>,
     fault: Cell<FaultStateEnum>,
     utc: Cell<Option<u32>>,
-    user_maximum: Cell<i64>,
     diagnostics_ok: Cell<bool>,
-    charge_limits: RefCell<Vec<(i64, i64)>>,
-    discharge_limits: RefCell<Vec<i64>>,
-    disables: Cell<usize>,
-    target_changes: Cell<usize>,
+    /// Everything the equipment was told, in order.
+    told: RefCell<Vec<Supply>>,
+    /// Whether it does as it is told.
+    obeys: Cell<bool>,
+    cable: Cell<Option<i64>>,
+    session: Cell<u32>,
+    charged: Cell<i64>,
+    settings_changes: Cell<usize>,
 }
 
 impl Default for WallBox {
@@ -57,12 +67,13 @@ impl Default for WallBox {
             state: Cell::new(StateEnum::NotPluggedIn),
             fault: Cell::new(FaultStateEnum::NoError),
             utc: Cell::new(Some(1_000)),
-            user_maximum: Cell::new(0),
             diagnostics_ok: Cell::new(true),
-            charge_limits: RefCell::new(Vec::new()),
-            discharge_limits: RefCell::new(Vec::new()),
-            disables: Cell::new(0),
-            target_changes: Cell::new(0),
+            told: RefCell::new(Vec::new()),
+            obeys: Cell::new(true),
+            cable: Cell::new(None),
+            session: Cell::new(7),
+            charged: Cell::new(9_500_000),
+            settings_changes: Cell::new(0),
         }
     }
 }
@@ -84,12 +95,12 @@ impl EvseHooks for WallBox {
         32_000
     }
 
-    fn user_maximum_charge_current(&self) -> i64 {
-        self.user_maximum.get()
+    fn cable_limit(&self) -> Option<i64> {
+        self.cable.get()
     }
 
     fn session_id(&self) -> Option<u32> {
-        Some(7)
+        Some(self.session.get())
     }
 
     fn session_duration(&self) -> Option<u32> {
@@ -97,37 +108,28 @@ impl EvseHooks for WallBox {
     }
 
     fn session_energy_charged(&self) -> Option<i64> {
-        Some(9_500_000)
+        Some(self.charged.get())
     }
 
-    fn disable(&self) -> bool {
-        self.disables.set(self.disables.get() + 1);
-        true
-    }
-
-    fn enable_charging(&self, minimum_ma: i64, maximum_ma: i64) -> bool {
-        self.charge_limits
-            .borrow_mut()
-            .push((minimum_ma, maximum_ma));
-        true
-    }
-
-    fn enable_discharging(&self, maximum_ma: i64) -> bool {
-        self.discharge_limits.borrow_mut().push(maximum_ma);
-        true
+    fn apply(&self, supply: &Supply) -> bool {
+        if self.obeys.get() {
+            self.told.borrow_mut().push(*supply);
+        }
+        self.obeys.get()
     }
 
     fn start_diagnostics(&self) -> bool {
         self.diagnostics_ok.get()
     }
 
-    fn targets_changed(&self) {
-        self.target_changes.set(self.target_changes.get() + 1);
+    fn settings_changed(&self) {
+        self.settings_changes.set(self.settings_changes.get() + 1);
     }
 }
 
 const V2X: u32 = evse::feature::V2_X;
 const PREF: u32 = evse::feature::CHARGING_PREFERENCES;
+const SOC: u32 = evse::feature::SO_C_REPORTING;
 
 type Evse<'a> = EnergyEvse<'a, WallBox, 4>;
 
@@ -135,6 +137,32 @@ struct Device<'a> {
     node: Node<'a>,
     cluster: Evse<'a>,
 }
+
+impl Device<'_> {
+    /// Gives the cluster its turn, and hands back what it raised.
+    fn poll(&self) -> Vec<common::Event> {
+        common::events(&self.cluster, Instant::ZERO)
+    }
+
+    fn charging_enabled_until(&self) -> Option<u32> {
+        self.cluster.saved().charging_enabled_until
+    }
+}
+
+const CHARGING: Supply = Supply {
+    state: SupplyStateEnum::ChargingEnabled,
+    charge: Some(ChargeLimits {
+        minimum: 6_000,
+        maximum: 32_000,
+    }),
+    discharge: None,
+};
+
+const OFF: Supply = Supply {
+    state: SupplyStateEnum::Disabled,
+    charge: None,
+    discharge: None,
+};
 
 fn device(box_: &WallBox, feature_map: u32) -> Device<'_> {
     let conforming = Box::leak(Box::new(
@@ -278,6 +306,9 @@ fn set_targets(schedules: &[DayPlan]) -> Vec<u8> {
             w.unsigned(Tag::Context(0), u64::from(*minutes)).unwrap();
             if let Some(soc) = soc {
                 w.unsigned(Tag::Context(1), u64::from(*soc)).unwrap();
+            } else {
+                // §9.3.7.6: one of the two has to say how much.
+                w.signed(Tag::Context(2), 10_000_000).unwrap();
             }
             w.end_container().unwrap();
         }
@@ -313,6 +344,21 @@ fn read(device: &Device<'_>, attribute: u32) -> i64 {
         Value::Signed(value) => value,
         other => panic!("not a number: {other:?}"),
     }
+}
+
+fn write(device: &Device<'_>, attribute: u32, value: i64) -> Result<(), Status> {
+    let resolved = device
+        .node
+        .resolve(1, evse::ID, attribute)
+        .expect("attribute");
+    let mut buf = [0u8; 16];
+    let mut w = TlvWriter::new_in(&mut buf, ContainerKind::Structure);
+    w.signed(Tag::Context(2), value).unwrap();
+    let data = w.finish().unwrap();
+    let ctx = InteractionContext::new();
+    device
+        .cluster
+        .write(&resolved, data, WriteOp::Replace, &ctx)
 }
 
 const MONDAY: u8 = 0b0000_0010;
@@ -404,7 +450,7 @@ fn every_command_needs_a_timed_transaction() {
         InvokeResponse::Command(_) => panic!("an untimed command was executed"),
     }
     assert!(
-        wall.charge_limits.borrow().is_empty(),
+        wall.told.borrow().is_empty(),
         "an untimed EnableCharging reached the hardware"
     );
 }
@@ -418,7 +464,7 @@ fn an_evse_starts_disabled() {
     let wall = WallBox::default();
     let device = device(&wall, PREF | V2X);
     assert_eq!(device.cluster.supply_state(), SupplyStateEnum::Disabled);
-    assert_eq!(device.cluster.charging_enabled_until(), Some(0));
+    assert_eq!(device.charging_enabled_until(), Some(0));
 }
 
 #[test]
@@ -437,8 +483,8 @@ fn enabling_charging_stores_the_window_and_the_limits() {
         device.cluster.supply_state(),
         SupplyStateEnum::ChargingEnabled
     );
-    assert_eq!(device.cluster.charging_enabled_until(), Some(5_000));
-    assert_eq!(*wall.charge_limits.borrow(), vec![(6_000, 32_000)]);
+    assert_eq!(device.charging_enabled_until(), Some(5_000));
+    assert_eq!(*wall.told.borrow(), [CHARGING]);
     assert_eq!(read(&device, evse::MINIMUM_CHARGE_CURRENT), 6_000);
     assert_eq!(read(&device, evse::MAXIMUM_CHARGE_CURRENT), 32_000);
 }
@@ -459,7 +505,7 @@ fn a_null_window_enables_charging_indefinitely() {
         SupplyStateEnum::ChargingEnabled
     );
     wall.utc.set(Some(u32::MAX));
-    device.cluster.poll();
+    device.poll();
     assert_eq!(
         device.cluster.supply_state(),
         SupplyStateEnum::ChargingEnabled
@@ -504,7 +550,7 @@ fn a_charge_window_expiring_leaves_discharging_alone() {
     assert_eq!(device.cluster.supply_state(), SupplyStateEnum::Enabled);
 
     wall.utc.set(Some(2_500));
-    device.cluster.poll();
+    device.poll();
     assert_eq!(
         device.cluster.supply_state(),
         SupplyStateEnum::DischargingEnabled,
@@ -526,18 +572,19 @@ fn both_windows_expiring_disables_the_supply() {
         evse::ENABLE_DISCHARGING,
         Some(&enable_discharging(Some(3_000), 16_000)),
     );
-    wall.utc.set(Some(3_500));
     wall.state.set(StateEnum::PluggedInCharging);
-    device.cluster.poll();
+    device.poll();
+    wall.utc.set(Some(3_500));
+    assert!(device.poll().is_empty(), "nothing has stopped yet");
+    assert_eq!(wall.told.borrow().last(), Some(&OFF));
+    wall.state.set(StateEnum::PluggedInDemand);
+    let raised = device.poll();
     assert_eq!(device.cluster.supply_state(), SupplyStateEnum::Disabled);
     // Current was flowing, so a client reading the event log can see that it was the EVSE's
     // decision to stop rather than the car's.
-    assert_eq!(
-        device.cluster.take_events().as_slice(),
-        &[Event::EnergyTransferStopped(
-            EnergyTransferStoppedReasonEnum::EVSEStopped
-        )]
-    );
+    assert_eq!(raised.len(), 1);
+    let stopped: EnergyTransferStoppedEvent = raised[0].get();
+    assert_eq!(stopped.reason, EnergyTransferStoppedReasonEnum::EVSEStopped);
 }
 
 #[test]
@@ -553,21 +600,21 @@ fn disable_zeroes_both_windows_and_reports_the_stop() {
         Some(&enable_charging(None, 6_000, 32_000)),
     );
     wall.state.set(StateEnum::PluggedInCharging);
+    device.poll();
 
     assert_eq!(
         invoke(&device, evse::DISABLE, None),
         Answer::Status(Status::Success)
     );
     assert_eq!(device.cluster.supply_state(), SupplyStateEnum::Disabled);
-    assert_eq!(device.cluster.charging_enabled_until(), Some(0));
-    assert_eq!(device.cluster.discharging_enabled_until(), Some(0));
-    assert_eq!(wall.disables.get(), 1);
-    assert_eq!(
-        device.cluster.take_events().as_slice(),
-        &[Event::EnergyTransferStopped(
-            EnergyTransferStoppedReasonEnum::EVSEStopped
-        )]
-    );
+    assert_eq!(device.charging_enabled_until(), Some(0));
+    assert_eq!(device.cluster.saved().discharging_enabled_until, Some(0));
+    assert_eq!(*wall.told.borrow(), [CHARGING, OFF]);
+    wall.state.set(StateEnum::PluggedInDemand);
+    let raised = device.poll();
+    assert_eq!(raised.len(), 1);
+    let stopped: EnergyTransferStoppedEvent = raised[0].get();
+    assert_eq!(stopped.reason, EnergyTransferStoppedReasonEnum::EVSEStopped);
 }
 
 #[test]
@@ -581,7 +628,7 @@ fn disabling_an_already_disabled_evse_succeeds_and_reports_no_stop() {
         Answer::Status(Status::Success)
     );
     assert!(
-        device.cluster.take_events().is_empty(),
+        device.poll().is_empty(),
         "a stop was reported with nothing flowing"
     );
 }
@@ -593,9 +640,23 @@ fn the_enable_windows_survive_a_reboot() {
     // puts SupplyState back where the two windows say it belongs.
     let wall = WallBox::default();
     let device = device(&wall, PREF | V2X);
-    device.cluster.start(Some(9_000), None);
-    assert_eq!(device.cluster.supply_state(), SupplyStateEnum::Enabled);
-    assert_eq!(device.cluster.charging_enabled_until(), Some(9_000));
+    invoke(
+        &device,
+        evse::ENABLE_CHARGING,
+        Some(&enable_charging(Some(9_000), 6_000, 32_000)),
+    );
+    let saved = device.cluster.saved();
+    drop(device);
+    wall.told.take();
+
+    let device = self::device(&wall, PREF | V2X);
+    device.cluster.restore(saved);
+    assert_eq!(
+        device.cluster.supply_state(),
+        SupplyStateEnum::ChargingEnabled
+    );
+    assert_eq!(*wall.told.borrow(), [CHARGING], "and the equipment knows");
+    assert_eq!(device.charging_enabled_until(), Some(9_000));
 }
 
 // --- Faults and diagnostics --------------------------------------------------------------------
@@ -632,7 +693,7 @@ fn a_fault_outranks_everything_and_refuses_every_enable() {
         ),
         Answer::Status(Status::Failure)
     );
-    assert!(wall.charge_limits.borrow().is_empty());
+    assert!(wall.told.borrow().is_empty());
 
     // Once the operator clears it, the EVSE takes commands again.
     wall.fault.set(FaultStateEnum::NoError);
@@ -714,10 +775,15 @@ fn the_user_limit_can_only_lower_the_commanded_one() {
     );
     assert_eq!(read(&device, evse::MAXIMUM_CHARGE_CURRENT), 16_000);
 
-    wall.user_maximum.set(10_000);
+    assert_eq!(
+        read(&device, evse::USER_MAXIMUM_CHARGE_CURRENT),
+        32_000,
+        "the circuit's, until somebody sets it"
+    );
+    write(&device, evse::USER_MAXIMUM_CHARGE_CURRENT, 10_000).unwrap();
     assert_eq!(read(&device, evse::MAXIMUM_CHARGE_CURRENT), 10_000);
 
-    wall.user_maximum.set(32_000);
+    write(&device, evse::USER_MAXIMUM_CHARGE_CURRENT, 32_000).unwrap();
     assert_eq!(
         read(&device, evse::MAXIMUM_CHARGE_CURRENT),
         16_000,
@@ -755,7 +821,7 @@ fn a_negative_or_inverted_current_is_refused() {
         ),
         Answer::Status(Status::ConstraintError)
     );
-    assert!(wall.charge_limits.borrow().is_empty());
+    assert!(wall.told.borrow().is_empty());
 }
 
 // --- Charging targets -------------------------------------------------------------------------
@@ -763,7 +829,7 @@ fn a_negative_or_inverted_current_is_refused() {
 #[test]
 fn targets_are_stored_per_day_and_read_back() {
     let wall = WallBox::default();
-    let device = device(&wall, PREF | V2X);
+    let device = device(&wall, PREF | V2X | SOC);
     assert_eq!(
         invoke(
             &device,
@@ -775,7 +841,7 @@ fn targets_are_stored_per_day_and_read_back() {
         ),
         Answer::Status(Status::Success)
     );
-    assert_eq!(wall.target_changes.get(), 1);
+    assert_eq!(wall.settings_changes.get(), 1);
 
     // §9.3.9.7: one schedule per day that has targets, in day order; a day with none is
     // omitted, because an empty schedule is how `SetTargets` *clears* a day.
@@ -796,7 +862,7 @@ fn set_targets_replaces_one_day_and_leaves_the_others() {
     // remove both charging targets for Saturday and replace those with the updated charging
     // target but leave all other days unchanged."
     let wall = WallBox::default();
-    let device = device(&wall, PREF | V2X);
+    let device = device(&wall, PREF | V2X | SOC);
     invoke(
         &device,
         evse::SET_TARGETS,
@@ -823,7 +889,7 @@ fn an_empty_schedule_clears_that_days_targets() {
     // §9.3.9.5.2: "If a ChargingTargetSchedule is defined with no ChargingTargets then the
     // ChargingTargets are cleared for those days defined in the DayOfWeekForSequence."
     let wall = WallBox::default();
-    let device = device(&wall, PREF | V2X);
+    let device = device(&wall, PREF | V2X | SOC);
     invoke(
         &device,
         evse::SET_TARGETS,
@@ -852,7 +918,7 @@ fn a_day_in_two_schedules_is_refused() {
     // if they are not then the response SHALL be CONSTRAINT_ERROR." Two schedules claiming
     // Tuesday is a request with no single meaning.
     let wall = WallBox::default();
-    let device = device(&wall, PREF | V2X);
+    let device = device(&wall, PREF | V2X | SOC);
     assert_eq!(
         invoke(
             &device,
@@ -869,7 +935,7 @@ fn a_day_in_two_schedules_is_refused() {
         invoke(&device, evse::GET_TARGETS, None),
         Answer::Targets(vec![])
     );
-    assert_eq!(wall.target_changes.get(), 0);
+    assert_eq!(wall.settings_changes.get(), 0);
 }
 
 #[test]
@@ -877,7 +943,7 @@ fn a_target_outside_the_day_is_refused() {
     // §9.3.7.6's constraint is "max 1439" — one minute short of twenty-four hours, because
     // 1440 is midnight the *next* day and would silently mean "tomorrow".
     let wall = WallBox::default();
-    let device = device(&wall, PREF | V2X);
+    let device = device(&wall, PREF | V2X | SOC);
     assert_eq!(
         invoke(
             &device,
@@ -899,7 +965,7 @@ fn a_target_outside_the_day_is_refused() {
 #[test]
 fn a_target_soc_above_a_hundred_is_refused() {
     let wall = WallBox::default();
-    let device = device(&wall, PREF | V2X);
+    let device = device(&wall, PREF | V2X | SOC);
     assert_eq!(
         invoke(
             &device,
@@ -917,7 +983,7 @@ fn more_targets_than_the_device_holds_is_resource_exhausted() {
     // RESOURCE_EXHAUSTED" — a distinct answer from CONSTRAINT_ERROR, because the client's
     // request was well formed and the device simply cannot hold it.
     let wall = WallBox::default();
-    let device = device(&wall, PREF | V2X);
+    let device = device(&wall, PREF | V2X | SOC);
     let many: Vec<(u16, Option<u8>)> = (0..5).map(|n| (n * 60, Some(80))).collect();
     assert_eq!(
         invoke(
@@ -932,7 +998,7 @@ fn more_targets_than_the_device_holds_is_resource_exhausted() {
 #[test]
 fn clear_targets_empties_every_day() {
     let wall = WallBox::default();
-    let device = device(&wall, PREF | V2X);
+    let device = device(&wall, PREF | V2X | SOC);
     invoke(
         &device,
         evse::SET_TARGETS,
@@ -981,7 +1047,7 @@ fn an_evse_with_no_clock_never_expires_a_window_by_itself() {
         device.cluster.supply_state(),
         SupplyStateEnum::ChargingEnabled
     );
-    device.cluster.poll();
+    device.poll();
     assert_eq!(
         device.cluster.supply_state(),
         SupplyStateEnum::ChargingEnabled
@@ -994,4 +1060,143 @@ fn an_evse_with_no_clock_never_expires_a_window_by_itself() {
         Some(&enable_charging(Some(0), 6_000, 32_000)),
     );
     assert_eq!(device.cluster.supply_state(), SupplyStateEnum::Disabled);
+}
+
+// --- What the vehicle does -----------------------------------------------------------------------
+
+#[test]
+fn a_session_is_told_from_plug_in_to_unplug() {
+    let wall = WallBox::default();
+    let device = device(&wall, PREF | V2X);
+    assert!(device.poll().is_empty(), "the first look only learns");
+    invoke(
+        &device,
+        evse::ENABLE_CHARGING,
+        Some(&enable_charging(None, 6_000, 16_000)),
+    );
+    wall.session.set(8);
+    wall.charged.set(0);
+    wall.state.set(StateEnum::PluggedInDemand);
+    let raised = device.poll();
+    assert_eq!(raised.len(), 1);
+    assert_eq!(raised[0].get::<EVConnectedEvent>().session_id, 8);
+
+    wall.charged.set(100);
+    wall.state.set(StateEnum::PluggedInCharging);
+    let raised = device.poll();
+    let started: EnergyTransferStartedEvent = raised[0].get();
+    assert_eq!((started.session_id, started.maximum_current), (8, 16_000));
+
+    // Two looks at a running transfer: it is counted from its start all the same.
+    wall.charged.set(3_000);
+    assert!(device.poll().is_empty());
+    wall.charged.set(5_100);
+    wall.state.set(StateEnum::NotPluggedIn);
+    let raised = device.poll();
+    assert_eq!(raised.len(), 2);
+    let stopped: EnergyTransferStoppedEvent = raised[0].get();
+    assert_eq!(stopped.energy_transferred, 5_000);
+    assert_eq!(
+        stopped.reason,
+        EnergyTransferStoppedReasonEnum::EVStopped,
+        "the supply was still on"
+    );
+    let gone: EVNotDetectedEvent = raised[1].get();
+    assert_eq!((gone.session_id, gone.session_energy_charged), (8, 5_100));
+    assert!(device.poll().is_empty());
+}
+
+#[test]
+fn a_fault_is_raised_once_and_turns_the_equipment_off() {
+    let wall = WallBox::default();
+    let device = device(&wall, PREF | V2X);
+    invoke(
+        &device,
+        evse::ENABLE_CHARGING,
+        Some(&enable_charging(None, 6_000, 32_000)),
+    );
+    device.poll();
+    wall.fault.set(FaultStateEnum::GroundFault);
+    let raised = device.poll();
+    assert_eq!(raised.len(), 1);
+    let fault: FaultEvent = raised[0].get();
+    assert_eq!(fault.fault_state_previous_state, FaultStateEnum::NoError);
+    assert_eq!(fault.fault_state_current_state, FaultStateEnum::GroundFault);
+    let told = *wall.told.borrow().last().unwrap();
+    assert_eq!((told.charge, told.discharge), (None, None));
+    assert!(device.poll().is_empty());
+
+    // Cleared, the window the client opened is open again.
+    wall.fault.set(FaultStateEnum::NoError);
+    device.poll();
+    assert_eq!(wall.told.borrow().last(), Some(&CHARGING));
+}
+
+#[test]
+fn a_thinner_cable_lowers_the_current_at_once() {
+    let wall = WallBox::default();
+    let device = device(&wall, PREF | V2X);
+    invoke(
+        &device,
+        evse::ENABLE_CHARGING,
+        Some(&enable_charging(None, 6_000, 32_000)),
+    );
+    wall.cable.set(Some(13_000));
+    device.poll();
+    let charge = wall.told.borrow().last().unwrap().charge.unwrap();
+    assert_eq!(charge.maximum, 13_000);
+    assert_eq!(read(&device, evse::MAXIMUM_CHARGE_CURRENT), 13_000);
+}
+
+#[test]
+fn a_refusal_by_the_equipment_changes_nothing() {
+    let wall = WallBox::default();
+    let device = device(&wall, PREF | V2X);
+    wall.obeys.set(false);
+    let before = device.cluster.saved();
+    assert_eq!(
+        invoke(
+            &device,
+            evse::ENABLE_CHARGING,
+            Some(&enable_charging(None, 6_000, 32_000))
+        ),
+        Answer::Status(Status::Failure)
+    );
+    assert_eq!(device.cluster.saved(), before);
+    assert_eq!(wall.settings_changes.get(), 0);
+}
+
+#[test]
+fn a_card_is_reported_once_by_an_evse_that_reads_them() {
+    let wall = WallBox::default();
+    let device = device(&wall, evse::feature::RFID);
+    device.poll();
+    assert_eq!(device.cluster.next_turn(), None);
+    device.cluster.card_read(&[1, 2, 3, 4]);
+    assert!(
+        device.cluster.next_turn() <= Some(Instant::ZERO.saturating_add(Duration::from_secs(1)))
+            && device.cluster.next_turn().is_some(),
+        "a card does not wait for the next datagram"
+    );
+    let raised = device.poll();
+    assert_eq!(raised[0].get::<RFIDEvent<'_>>().uid, [1, 2, 3, 4]);
+    assert!(device.poll().is_empty());
+}
+
+#[test]
+fn a_level_the_evse_cannot_see_is_not_promised() {
+    // §9.3.7.6.2: without the SOC feature "the TargetSoC field may only take the values null or
+    // 100%".
+    let wall = WallBox::default();
+    let device = device(&wall, PREF);
+    for (soc, status) in [(80, Status::ConstraintError), (100, Status::Success)] {
+        assert_eq!(
+            invoke(
+                &device,
+                evse::SET_TARGETS,
+                Some(&set_targets(&[(MONDAY, vec![(360, Some(soc))])]))
+            ),
+            Answer::Status(status)
+        );
+    }
 }

@@ -155,6 +155,7 @@ fn a_controller_writing_a_list_item_by_item_keeps_every_item() {
             writes.iter().copied().map(Ok),
             &InteractionContext::default(),
             false,
+            &mut matter_kit::im::WriteAction::new(),
             &mut buf,
         )
         .expect("serve_write");
@@ -199,6 +200,7 @@ fn a_write_at_a_list_index_is_refused_rather_than_treated_as_a_replace() {
             [data].iter().copied().map(Ok),
             &InteractionContext::default(),
             false,
+            &mut matter_kit::im::WriteAction::new(),
             &mut buf,
         )
         .expect("serve_write");
@@ -243,6 +245,7 @@ fn a_replace_carrying_items_replaces_rather_than_appends() {
             [data].iter().copied().map(Ok),
             &InteractionContext::default(),
             false,
+            &mut matter_kit::im::WriteAction::new(),
             &mut buf,
         )
         .expect("serve_write");

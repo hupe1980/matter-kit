@@ -35,7 +35,7 @@
 //! claims `Lighting` serves `StartUpOnOff` and one that does not cannot accidentally
 //! advertise it.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use crate::clusters::generated::on_off as spec_on_off;
 use crate::dm::spec::{Conforming, Optional};
@@ -132,7 +132,9 @@ pub struct OnOff<'a, H: OnOffHooks> {
     hooks: &'a H,
     feature_map: u32,
     state: RefCell<State>,
-    start_up: Option<StartUpOnOffEnum>,
+    /// Whether the state moved since the last turn, whoever moved it.
+    changed: Cell<bool>,
+    start_up: Cell<Option<StartUpOnOffEnum>>,
 }
 
 impl<'a, H: OnOffHooks> OnOff<'a, H> {
@@ -157,7 +159,8 @@ impl<'a, H: OnOffHooks> OnOff<'a, H> {
                 off_wait_time: 0,
                 next_tick: None,
             }),
-            start_up,
+            changed: Cell::new(false),
+            start_up: Cell::new(start_up),
         }
     }
 
@@ -195,13 +198,22 @@ impl<'a, H: OnOffHooks> OnOff<'a, H> {
     /// So a device restarting for an update passes `None` for `start_up` when constructing, or
     /// simply does not call this.
     pub fn start(&self, previous: bool) {
-        let on = match self.start_up {
+        let on = match self.start_up.get() {
             None => previous,
             Some(StartUpOnOffEnum::Off) => false,
             Some(StartUpOnOffEnum::On) => true,
             Some(StartUpOnOffEnum::Toggle) => !previous,
         };
         self.set(on);
+    }
+
+    /// `StartUpOnOff` (§1.5.6.6), `None` for null.
+    ///
+    /// A client may write it, and it is non-volatile: a device keeps it and passes it to
+    /// [`OnOff::new`] the next time it starts.
+    #[must_use]
+    pub const fn start_up_on_off(&self) -> Option<StartUpOnOffEnum> {
+        self.start_up.get()
     }
 
     /// Whether the light is on.
@@ -237,6 +249,7 @@ impl<'a, H: OnOffHooks> OnOff<'a, H> {
             changed
         };
         if changed {
+            self.changed.set(true);
             self.hooks.set(on);
         }
     }
@@ -288,6 +301,7 @@ impl<'a, H: OnOffHooks> OnOff<'a, H> {
                     state.off_wait_time = state.off_wait_time.saturating_sub(1);
                     if state.off_wait_time == 0 {
                         // "the server SHALL terminate the update."
+                        self.changed.set(true);
                         state.next_tick = None;
                         break;
                     }
@@ -533,6 +547,21 @@ fn decode_effect(fields: &[u8]) -> Result<(EffectIdentifierEnum, u8), Status> {
 }
 
 impl<H: OnOffHooks> ClusterHandler for OnOff<'_, H> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        self.poll(turn.now());
+        // Set by a timer, by another cluster on this endpoint, or by the product itself.
+        if self.changed.replace(false) {
+            turn.changed(ID);
+        }
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        if self.changed.get() {
+            return Some(Instant::ZERO);
+        }
+        self.wake_at()
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,
@@ -550,7 +579,7 @@ impl<H: OnOffHooks> ClusterHandler for OnOff<'_, H> {
             OFF_WAIT_TIME if self.lighting() => {
                 full(w.unsigned(tag, u64::from(self.off_wait_time())))
             }
-            START_UP_ON_OFF if self.lighting() => match self.start_up {
+            START_UP_ON_OFF if self.lighting() => match self.start_up.get() {
                 // §1.5.6.6: null means "its previous value", which is a real answer rather
                 // than an absent one.
                 None => full(w.null(tag)),
@@ -590,7 +619,20 @@ impl<H: OnOffHooks> ClusterHandler for OnOff<'_, H> {
                 }
                 Ok(())
             }
-            START_UP_ON_OFF => Err(Status::UnsupportedWrite),
+            START_UP_ON_OFF => {
+                let value = if element.value == Value::Null {
+                    None
+                } else {
+                    let raw = element.unsigned().map_err(|_| Status::ConstraintError)?;
+                    let known = u8::try_from(raw)
+                        .ok()
+                        .and_then(StartUpOnOffEnum::from_value)
+                        .ok_or(Status::ConstraintError)?;
+                    Some(known)
+                };
+                self.start_up.set(value);
+                Ok(())
+            }
             _ => Err(Status::UnsupportedWrite),
         }
     }

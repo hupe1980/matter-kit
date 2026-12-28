@@ -26,6 +26,7 @@
 
 use heapless::Vec;
 
+use crate::config::Config;
 use crate::msg::{CounterKind, CounterWindow, FabricIndex, NodeId, Verdict};
 
 use super::keys::GroupKeySecurityPolicy;
@@ -72,50 +73,71 @@ pub struct PeerState {
     pub synchronized: bool,
 }
 
+/// How many entries every fabric is promised, over both counter spaces.
+pub const MIN_PEERS_PER_FABRIC: usize = MIN_DATA_PEERS_PER_FABRIC + MIN_CONTROL_PEERS_PER_FABRIC;
+
 /// The Group Peer State Table (§4.18.2).
 ///
-/// `D` bounds the data entries and `C` the control entries, across every fabric. §4.18.2's
-/// minima are per fabric, so a five-fabric node wants at least fifty and ten.
+/// `N` entries across every fabric and both counter spaces, sixty by default: §4.18.2's ten and
+/// two for each of five fabrics. What each fabric is promised is kept for it, so no fabric's
+/// senders can take another's place in a table that is never recycled; anything `N` has beyond
+/// the promises goes to whoever comes first.
 #[derive(Debug)]
-pub struct PeerTable<const D: usize, const C: usize> {
-    data: Vec<PeerState, D>,
-    control: Vec<PeerState, C>,
+pub struct PeerTable<C: Config, const N: usize = 60> {
+    peers: Vec<PeerState, N>,
+    _config: core::marker::PhantomData<C>,
 }
 
-impl<const D: usize, const C: usize> Default for PeerTable<D, C> {
+impl<C: Config, const N: usize> Default for PeerTable<C, N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const D: usize, const C: usize> PeerTable<D, C> {
+impl<C: Config, const N: usize> crate::config::Capacity for PeerTable<C, N> {
+    const TOTAL: usize = N;
+    const PER_FABRIC: usize = MIN_PEERS_PER_FABRIC;
+}
+
+impl<C: Config, const N: usize> PeerTable<C, N> {
+    /// Compile-time proof that every fabric gets what §4.18.2 promises it.
+    pub const CHECK: () = {
+        let () = crate::config::AssertValid::<C>::CHECK;
+        assert!(
+            N >= MIN_PEERS_PER_FABRIC * C::FABRICS,
+            "PeerTable: Core §4.18.2 promises ten data and two control entries to every fabric, \
+             so N must be FABRICS × 12"
+        );
+    };
+
     /// An empty table.
     #[must_use]
     pub const fn new() -> Self {
+        let () = Self::CHECK;
         Self {
-            data: Vec::new(),
-            control: Vec::new(),
+            peers: Vec::new(),
+            _config: core::marker::PhantomData,
         }
     }
 
-    /// How many peers are tracked in each counter space.
+    /// How many peers are tracked, over both counter spaces.
     #[must_use]
-    pub fn len(&self) -> (usize, usize) {
-        (self.data.len(), self.control.len())
+    pub fn len(&self) -> usize {
+        self.peers.len()
     }
 
     /// Whether nothing is tracked yet.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty() && self.control.is_empty()
+        self.peers.is_empty()
     }
 
     /// One peer's state, if it is tracked.
     #[must_use]
     pub fn peer(&self, fabric: FabricIndex, node: NodeId, control: bool) -> Option<&PeerState> {
-        self.space(control)
+        self.peers
             .iter()
-            .find(|p| p.fabric_index == fabric && p.node == node)
+            .find(|p| p.fabric_index == fabric && p.node == node && p.control == control)
     }
 
     /// §4.18.4: judges an authenticated group message.
@@ -156,7 +178,7 @@ impl<const D: usize, const C: usize> PeerTable<D, C> {
             window: CounterWindow::primed_at(CounterKind::Rollover, counter),
             synchronized: trust_first,
         };
-        if self.push(state, control).is_err() {
+        if self.push(state).is_err() {
             // §4.16.1: the table may not be recycled, so a full one refuses rather than evicting
             // a peer whose traffic could then be replayed.
             return Admitted::Untracked;
@@ -188,12 +210,7 @@ impl<const D: usize, const C: usize> PeerTable<D, C> {
     /// This is not the recycling §4.16.1 forbids: the fabric itself is gone, so there is no peer
     /// left whose messages could be replayed into it.
     pub fn remove_fabric(&mut self, fabric: FabricIndex) {
-        self.data.retain(|p| p.fabric_index != fabric);
-        self.control.retain(|p| p.fabric_index != fabric);
-    }
-
-    fn space(&self, control: bool) -> &[PeerState] {
-        if control { &self.control } else { &self.data }
+        self.peers.retain(|p| p.fabric_index != fabric);
     }
 
     fn find_mut(
@@ -202,22 +219,37 @@ impl<const D: usize, const C: usize> PeerTable<D, C> {
         node: NodeId,
         control: bool,
     ) -> Option<&mut PeerState> {
-        let space: &mut [PeerState] = if control {
-            &mut self.control
-        } else {
-            &mut self.data
-        };
-        space
+        self.peers
             .iter_mut()
-            .find(|p| p.fabric_index == fabric && p.node == node)
+            .find(|p| p.fabric_index == fabric && p.node == node && p.control == control)
     }
 
-    fn push(&mut self, state: PeerState, control: bool) -> core::result::Result<(), ()> {
-        if control {
-            self.control.push(state).map_err(|_| ())
-        } else {
-            self.data.push(state).map_err(|_| ())
+    fn push(&mut self, state: PeerState) -> core::result::Result<(), ()> {
+        let promised = |control| {
+            if control {
+                MIN_CONTROL_PEERS_PER_FABRIC
+            } else {
+                MIN_DATA_PEERS_PER_FABRIC
+            }
+        };
+        let place = |p: &PeerState| (p.fabric_index, p.control);
+        let held = |of: (FabricIndex, bool)| self.peers.iter().filter(|p| place(p) == of).count();
+        if held(place(&state)) >= promised(state.control) {
+            // Beyond its promise, so only into room nobody was promised.
+            let mut beyond = 0usize;
+            for (i, peer) in self.peers.iter().enumerate() {
+                let first = self.peers.iter().position(|p| place(p) == place(peer)) == Some(i);
+                if first {
+                    let over = held(place(peer)).saturating_sub(promised(peer.control));
+                    beyond = beyond.saturating_add(over);
+                }
+            }
+            let spare = N.saturating_sub(MIN_PEERS_PER_FABRIC.saturating_mul(C::FABRICS));
+            if beyond >= spare {
+                return Err(());
+            }
         }
+        self.peers.push(state).map_err(|_| ())
     }
 }
 
@@ -227,9 +259,8 @@ mod tests {
 
     const F1: FabricIndex = FabricIndex(1);
     const A: NodeId = NodeId(0x1111);
-    const B: NodeId = NodeId(0x2222);
 
-    type Table = PeerTable<2, 1>;
+    type Table = PeerTable<crate::DefaultConfig>;
 
     #[test]
     fn trust_first_accepts_whatever_arrives_first() {
@@ -288,12 +319,41 @@ mod tests {
         // §4.16.1: "that record SHALL NOT be deleted or recycled until the node reboots … Any
         // message from a source that cannot be tracked SHALL be dropped." Evicting would let an
         // attacker push a real peer out and then replay its traffic.
-        let mut table = PeerTable::<1, 1>::new();
+        let mut table = Table::new();
         let policy = GroupKeySecurityPolicy::TrustFirst;
-        assert_eq!(table.admit(F1, A, false, 1, policy), Admitted::Process);
-        assert_eq!(table.admit(F1, B, false, 1, policy), Admitted::Untracked);
-        // And the peer that was already there is untouched.
-        assert_eq!(table.admit(F1, A, false, 2, policy), Admitted::Process);
+        for sender in 1..=10 {
+            let sender = NodeId(sender);
+            assert_eq!(table.admit(F1, sender, false, 1, policy), Admitted::Process);
+        }
+        assert_eq!(
+            table.admit(F1, NodeId(11), false, 1, policy),
+            Admitted::Untracked
+        );
+        // And the peers that were already there are untouched.
+        assert_eq!(
+            table.admit(F1, NodeId(1), false, 2, policy),
+            Admitted::Process
+        );
+    }
+
+    #[test]
+    fn one_fabrics_senders_leave_the_others_theirs() {
+        // §4.18.2: "at least 10 entries per supported fabric".
+        let policy = GroupKeySecurityPolicy::TrustFirst;
+        let mut table = PeerTable::<crate::DefaultConfig, 63>::new();
+        let mut admitted = |fabric: u8, senders: core::ops::Range<u64>| {
+            senders
+                .filter(|s| {
+                    table.admit(FabricIndex(fabric), NodeId(*s), false, 1, policy)
+                        == Admitted::Process
+                })
+                .count()
+        };
+        // Ten of its own and the three nobody was promised.
+        assert_eq!(admitted(1, 1..50), 13);
+        for fabric in 2..=5 {
+            assert_eq!(admitted(fabric, 1..50), 10);
+        }
     }
 
     #[test]

@@ -876,6 +876,120 @@ impl<'a> FromTlv<'a> for ActivateTextTrackFields<'a> {
     }
 }
 
+/// The data of `StateChanged` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StateChangedEvent<'a> {
+    /// `CurrentState`, field 0.
+    pub current_state: PlaybackStateEnum,
+    /// `StartTime`, field 1.
+    pub start_time: Option<u64>,
+    /// `Duration`, field 2.
+    pub duration: Option<u64>,
+    /// `SampledPosition`, field 3.
+    pub sampled_position: Option<PlaybackPositionStruct>,
+    /// `PlaybackSpeed`, field 4.
+    pub playback_speed: Option<f32>,
+    /// `SeekRangeEnd`, field 5.
+    pub seek_range_end: Option<u64>,
+    /// `SeekRangeStart`, field 6.
+    pub seek_range_start: Option<u64>,
+    /// `Data`, field 7.
+    pub data: Option<&'a [u8]>,
+    /// `AudioAdvanceUnmuted`, field 8.
+    pub audio_advance_unmuted: Option<bool>,
+}
+
+impl<'a> ToTlv for StateChangedEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.current_state.to_tlv(w, Tag::Context(0))?;
+        if let Some(value) = &self.start_time {
+            value.to_tlv(w, Tag::Context(1))?;
+        }
+        if let Some(value) = &self.duration {
+            value.to_tlv(w, Tag::Context(2))?;
+        }
+        if let Some(value) = &self.sampled_position {
+            value.to_tlv(w, Tag::Context(3))?;
+        }
+        if let Some(value) = &self.playback_speed {
+            value.to_tlv(w, Tag::Context(4))?;
+        }
+        if let Some(value) = &self.seek_range_end {
+            value.to_tlv(w, Tag::Context(5))?;
+        }
+        if let Some(value) = &self.seek_range_start {
+            value.to_tlv(w, Tag::Context(6))?;
+        }
+        if let Some(value) = &self.data {
+            value.to_tlv(w, Tag::Context(7))?;
+        }
+        if let Some(value) = &self.audio_advance_unmuted {
+            value.to_tlv(w, Tag::Context(8))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for StateChangedEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut current_state = None;
+        let mut start_time = None;
+        let mut duration = None;
+        let mut sampled_position = None;
+        let mut playback_speed = None;
+        let mut seek_range_end = None;
+        let mut seek_range_start = None;
+        let mut data = None;
+        let mut audio_advance_unmuted = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => current_state = Some(<PlaybackStateEnum>::from_tlv(reader, &field)?),
+                Some(1) => start_time = Some(<u64>::from_tlv(reader, &field)?),
+                Some(2) => duration = Some(<u64>::from_tlv(reader, &field)?),
+                Some(3) => {
+                    sampled_position = Some(<PlaybackPositionStruct>::from_tlv(reader, &field)?)
+                }
+                Some(4) => playback_speed = Some(<f32>::from_tlv(reader, &field)?),
+                Some(5) => seek_range_end = Some(<u64>::from_tlv(reader, &field)?),
+                Some(6) => seek_range_start = Some(<u64>::from_tlv(reader, &field)?),
+                Some(7) => data = Some(<&'a [u8]>::from_tlv(reader, &field)?),
+                Some(8) => audio_advance_unmuted = Some(<bool>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            current_state: current_state.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            start_time,
+            duration,
+            sampled_position,
+            playback_speed,
+            seek_range_end,
+            seek_range_start,
+            data,
+            audio_advance_unmuted,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for StateChangedEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

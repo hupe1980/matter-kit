@@ -14,11 +14,12 @@ use crate::im::Status;
 use crate::msg::{FabricIndex, GroupId};
 use crate::platform::Instant;
 
-/// A Group Key Set ID (§11.2.5.4). `0` is the IPK's, which §11.2.7.1 forbids writing.
+/// A Group Key Set ID (§11.2.5.4). `0` is the IPK's.
 pub type KeySetId = u16;
 
-/// §11.2.7.1: "if the GroupKeySetID is 0 … the server SHALL respond with INVALID_COMMAND" —
-/// key set 0 is the Identity Protection Key's, installed by `AddNOC` and owned by the fabric.
+/// Key set 0, the Identity Protection Key's: installed by `AddNOC`, rotated with `KeySetWrite`,
+/// and used "exclusively … for Certificate Authenticated Session Establishment" (§4.14.2.6.1), so
+/// no group maps to it and no group message is opened with it.
 pub const IPK_KEY_SET: KeySetId = 0;
 
 /// §4.17.3.2: "there SHALL be at least 1 and at most 3 epoch keys in rotation".
@@ -165,11 +166,20 @@ impl GroupKeySet {
 /// from [`Config`], and [`GroupKeys::CHECK`] refuses at compile time a `K` or `M` too small to
 /// give every fabric its share — which is the only way those two attributes can be the promise
 /// the specification says they are rather than a pair of numbers typed beside the table.
-#[derive(Debug)]
 pub struct GroupKeys<C: Config, const K: usize = 15, const M: usize = 20> {
     sets: Vec<GroupKeySet, K>,
     map: Vec<(FabricIndex, GroupId, KeySetId), M>,
     _config: core::marker::PhantomData<C>,
+}
+
+// By hand, because the derive would ask `C` for a `Debug` it has no use for.
+impl<C: Config, const K: usize, const M: usize> core::fmt::Debug for GroupKeys<C, K, M> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GroupKeys")
+            .field("sets", &self.sets)
+            .field("map", &self.map)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An operational key a message can be sent or received under.
@@ -323,9 +333,7 @@ impl<C: Config, const K: usize, const M: usize> GroupKeys<C, K, M> {
     ) -> core::result::Result<(), Status> {
         // §11.2.6.1: "an entry in this list SHALL only be added if the GroupKeySetID exists",
         // and a map to nothing is a group that can neither send nor receive.
-        if self.key_set(fabric, key_set).is_none() {
-            return Err(Status::NotFound);
-        }
+        self.mappable(fabric, key_set)?;
         if let Some(entry) = self
             .map
             .iter_mut()
@@ -352,9 +360,7 @@ impl<C: Config, const K: usize, const M: usize> GroupKeys<C, K, M> {
             return Err(Status::ResourceExhausted);
         }
         for (_, key_set) in entries {
-            if self.key_set(fabric, *key_set).is_none() {
-                return Err(Status::NotFound);
-            }
+            self.mappable(fabric, *key_set)?;
         }
         self.map.retain(|(f, _, _)| *f != fabric);
         for (group, key_set) in entries {
@@ -363,6 +369,55 @@ impl<C: Config, const K: usize, const M: usize> GroupKeys<C, K, M> {
                 .map_err(|_| Status::ResourceExhausted)?;
         }
         Ok(())
+    }
+
+    /// Whether a group may be mapped to a key set. §11.2.5.3: "A GroupKeyMapStruct SHALL NOT
+    /// accept GroupKeySetID of 0, which is reserved for the IPK."
+    fn mappable(&self, fabric: FabricIndex, key_set: KeySetId) -> core::result::Result<(), Status> {
+        if key_set == IPK_KEY_SET {
+            return Err(Status::ConstraintError);
+        }
+        if self.key_set(fabric, key_set).is_none() {
+            return Err(Status::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Whether `fabric` has mapped `group` to any key set.
+    #[must_use]
+    pub fn is_mapped(&self, fabric: FabricIndex, group: GroupId) -> bool {
+        self.map.iter().any(|(f, g, _)| *f == fabric && *g == group)
+    }
+
+    /// Whether `group` is keyed by `key_set` — what a message to it has to have been sent under.
+    #[must_use]
+    pub fn maps(&self, fabric: FabricIndex, group: GroupId, key_set: KeySetId) -> bool {
+        self.map.contains(&(fabric, group, key_set))
+    }
+
+    /// The Identity Protection Keys a peer may have used to reach this node (§4.14.2.3.5): the
+    /// operational key of every epoch installed in key set 0.
+    #[must_use]
+    pub fn ipks(
+        &self,
+        fabric: FabricIndex,
+        compressed: CompressedFabricId,
+    ) -> Vec<SymmetricKey, MAX_EPOCH_KEYS> {
+        self.key_set(fabric, IPK_KEY_SET)
+            .into_iter()
+            .flat_map(|set| set.epoch_keys.iter())
+            .filter(|epoch| epoch.is_enabled())
+            .filter_map(|epoch| operational_group_key(&epoch.key, compressed).ok())
+            .collect()
+    }
+
+    /// The Identity Protection Key to *start* a session with. §4.14.2.6.1: "the originator SHALL
+    /// use the operational group key with the second newest EpochStartTime, if one exists,
+    /// otherwise it SHALL use the single operational group key available."
+    #[must_use]
+    pub fn ipk(&self, fabric: FabricIndex, compressed: CompressedFabricId) -> Option<SymmetricKey> {
+        let epoch = self.key_set(fabric, IPK_KEY_SET)?.current(None)?;
+        operational_group_key(&epoch.key, compressed).ok()
     }
 
     /// Forgets everything one fabric installed — what `RemoveFabric` must do.
@@ -415,7 +470,7 @@ impl<C: Config, const K: usize, const M: usize> GroupKeys<C, K, M> {
         session_id: u16,
     ) -> Vec<OperationalKey, N> {
         let mut out = Vec::new();
-        for set in &self.sets {
+        for set in self.sets.iter().filter(|s| s.id != IPK_KEY_SET) {
             let Some(compressed) = compressed(set.fabric_index) else {
                 continue;
             };

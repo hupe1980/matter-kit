@@ -1994,6 +1994,488 @@ impl<'a> FromTlv<'a> for RemoveThermostatSuggestionFields {
     }
 }
 
+/// The data of `SystemModeChange` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SystemModeChangeEvent {
+    /// `PreviousSystemMode`, field 0.
+    pub previous_system_mode: Option<SystemModeEnum>,
+    /// `CurrentSystemMode`, field 1.
+    pub current_system_mode: SystemModeEnum,
+}
+
+impl ToTlv for SystemModeChangeEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        if let Some(value) = &self.previous_system_mode {
+            value.to_tlv(w, Tag::Context(0))?;
+        }
+        self.current_system_mode.to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for SystemModeChangeEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut previous_system_mode = None;
+        let mut current_system_mode = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => previous_system_mode = Some(<SystemModeEnum>::from_tlv(reader, &field)?),
+                Some(1) => current_system_mode = Some(<SystemModeEnum>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            previous_system_mode,
+            current_system_mode: current_system_mode
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for SystemModeChangeEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `LocalTemperatureChange` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalTemperatureChangeEvent {
+    /// `CurrentLocalTemperature`, field 0.
+    pub current_local_temperature: Nullable<i16>,
+}
+
+impl ToTlv for LocalTemperatureChangeEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.current_local_temperature.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for LocalTemperatureChangeEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut current_local_temperature = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    current_local_temperature = Some(<Nullable<i16>>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            current_local_temperature: current_local_temperature
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for LocalTemperatureChangeEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `OccupancyChange` (event `0x02`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OccupancyChangeEvent {
+    /// `PreviousOccupancy`, field 0.
+    pub previous_occupancy: Option<OccupancyBitmap>,
+    /// `CurrentOccupancy`, field 1.
+    pub current_occupancy: OccupancyBitmap,
+}
+
+impl ToTlv for OccupancyChangeEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        if let Some(value) = &self.previous_occupancy {
+            value.to_tlv(w, Tag::Context(0))?;
+        }
+        self.current_occupancy.to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for OccupancyChangeEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut previous_occupancy = None;
+        let mut current_occupancy = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => previous_occupancy = Some(<OccupancyBitmap>::from_tlv(reader, &field)?),
+                Some(1) => current_occupancy = Some(<OccupancyBitmap>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            previous_occupancy,
+            current_occupancy: current_occupancy
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for OccupancyChangeEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x02;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `SetpointChange` (event `0x03`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SetpointChangeEvent {
+    /// `SystemMode`, field 0.
+    pub system_mode: SystemModeEnum,
+    /// `Occupancy`, field 1.
+    pub occupancy: Option<OccupancyBitmap>,
+    /// `PreviousSetpoint`, field 2.
+    pub previous_setpoint: Option<i16>,
+    /// `CurrentSetpoint`, field 3.
+    pub current_setpoint: i16,
+}
+
+impl ToTlv for SetpointChangeEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.system_mode.to_tlv(w, Tag::Context(0))?;
+        if let Some(value) = &self.occupancy {
+            value.to_tlv(w, Tag::Context(1))?;
+        }
+        if let Some(value) = &self.previous_setpoint {
+            value.to_tlv(w, Tag::Context(2))?;
+        }
+        self.current_setpoint.to_tlv(w, Tag::Context(3))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for SetpointChangeEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut system_mode = None;
+        let mut occupancy = None;
+        let mut previous_setpoint = None;
+        let mut current_setpoint = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => system_mode = Some(<SystemModeEnum>::from_tlv(reader, &field)?),
+                Some(1) => occupancy = Some(<OccupancyBitmap>::from_tlv(reader, &field)?),
+                Some(2) => previous_setpoint = Some(<i16>::from_tlv(reader, &field)?),
+                Some(3) => current_setpoint = Some(<i16>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            system_mode: system_mode.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            occupancy,
+            previous_setpoint,
+            current_setpoint: current_setpoint
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for SetpointChangeEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x03;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `RunningStateChange` (event `0x04`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunningStateChangeEvent {
+    /// `PreviousRunningState`, field 0.
+    pub previous_running_state: Option<RelayStateBitmap>,
+    /// `CurrentRunningState`, field 1.
+    pub current_running_state: RelayStateBitmap,
+}
+
+impl ToTlv for RunningStateChangeEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        if let Some(value) = &self.previous_running_state {
+            value.to_tlv(w, Tag::Context(0))?;
+        }
+        self.current_running_state.to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for RunningStateChangeEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut previous_running_state = None;
+        let mut current_running_state = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    previous_running_state = Some(<RelayStateBitmap>::from_tlv(reader, &field)?)
+                }
+                Some(1) => {
+                    current_running_state = Some(<RelayStateBitmap>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            previous_running_state,
+            current_running_state: current_running_state
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for RunningStateChangeEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x04;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `RunningModeChange` (event `0x05`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunningModeChangeEvent {
+    /// `PreviousRunningMode`, field 0.
+    pub previous_running_mode: Option<ThermostatRunningModeEnum>,
+    /// `CurrentRunningMode`, field 1.
+    pub current_running_mode: ThermostatRunningModeEnum,
+}
+
+impl ToTlv for RunningModeChangeEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        if let Some(value) = &self.previous_running_mode {
+            value.to_tlv(w, Tag::Context(0))?;
+        }
+        self.current_running_mode.to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for RunningModeChangeEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut previous_running_mode = None;
+        let mut current_running_mode = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    previous_running_mode =
+                        Some(<ThermostatRunningModeEnum>::from_tlv(reader, &field)?)
+                }
+                Some(1) => {
+                    current_running_mode =
+                        Some(<ThermostatRunningModeEnum>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            previous_running_mode,
+            current_running_mode: current_running_mode
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for RunningModeChangeEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x05;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `ActiveScheduleChange` (event `0x06`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveScheduleChangeEvent<'a> {
+    /// `PreviousScheduleHandle`, field 0.
+    pub previous_schedule_handle: Option<Nullable<&'a [u8]>>,
+    /// `CurrentScheduleHandle`, field 1.
+    pub current_schedule_handle: Nullable<&'a [u8]>,
+}
+
+impl<'a> ToTlv for ActiveScheduleChangeEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        if let Some(value) = &self.previous_schedule_handle {
+            value.to_tlv(w, Tag::Context(0))?;
+        }
+        self.current_schedule_handle.to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for ActiveScheduleChangeEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut previous_schedule_handle = None;
+        let mut current_schedule_handle = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    previous_schedule_handle = Some(<Nullable<&'a [u8]>>::from_tlv(reader, &field)?)
+                }
+                Some(1) => {
+                    current_schedule_handle = Some(<Nullable<&'a [u8]>>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            previous_schedule_handle,
+            current_schedule_handle: current_schedule_handle
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for ActiveScheduleChangeEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x06;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `ActivePresetChange` (event `0x07`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActivePresetChangeEvent<'a> {
+    /// `PreviousPresetHandle`, field 0.
+    pub previous_preset_handle: Option<Nullable<&'a [u8]>>,
+    /// `CurrentPresetHandle`, field 1.
+    pub current_preset_handle: Nullable<&'a [u8]>,
+}
+
+impl<'a> ToTlv for ActivePresetChangeEvent<'a> {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        if let Some(value) = &self.previous_preset_handle {
+            value.to_tlv(w, Tag::Context(0))?;
+        }
+        self.current_preset_handle.to_tlv(w, Tag::Context(1))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for ActivePresetChangeEvent<'a> {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut previous_preset_handle = None;
+        let mut current_preset_handle = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => {
+                    previous_preset_handle = Some(<Nullable<&'a [u8]>>::from_tlv(reader, &field)?)
+                }
+                Some(1) => {
+                    current_preset_handle = Some(<Nullable<&'a [u8]>>::from_tlv(reader, &field)?)
+                }
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            previous_preset_handle,
+            current_preset_handle: current_preset_handle
+                .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for ActivePresetChangeEvent<'_> {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x07;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

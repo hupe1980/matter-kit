@@ -34,7 +34,9 @@ use matter_kit::cert::{
     SignatureAlgorithm, der,
 };
 use matter_kit::crypto::{GROUP_SIZE_BYTES, KeyPurpose, KeyStore, SoftKeyStore, SymmetricKey};
-use matter_kit::fabric::{Credentials, Fabric, FabricIdentity};
+use matter_kit::fabric::{
+    Credentials, Fabric, FabricIdentity, compressed_fabric_id, operational_group_key,
+};
 use matter_kit::msg::{FabricIndex, NodeId, NonceSource, SessionId, VendorId};
 use matter_kit::platform::Rng;
 use matter_kit::platform::sim::SimRng;
@@ -220,7 +222,6 @@ fn peers() -> Peers {
             root_public_key: root.public_key,
             admin_vendor_id: VendorId(0xFFF1),
         },
-        &SymmetricKey::new(IPK_EPOCH),
         device_handle,
         Credentials::new(NOC, RCAC)
             .expect("fits")
@@ -252,7 +253,6 @@ fn peers() -> Peers {
             root_public_key: root.public_key,
             admin_vendor_id: VendorId(0xFFF1),
         },
-        &SymmetricKey::new(IPK_EPOCH),
         commissioner_handle,
         Credentials::new(
             commissioner_noc
@@ -276,6 +276,13 @@ fn peers() -> Peers {
     }
 }
 
+/// The fabric's operational Identity Protection Key.
+fn ipk() -> SymmetricKey {
+    let root = MatterCertificate::decode(RCAC).expect("rcac");
+    let compressed = compressed_fabric_id(&root.public_key, FABRIC_ID).expect("compressed");
+    operational_group_key(&SymmetricKey::new(IPK_EPOCH), compressed).expect("derive")
+}
+
 /// 32 octets of deterministic "randomness", so a failure is reproducible.
 fn randomness(rng: &SimRng) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -297,6 +304,7 @@ fn run_case(peers: &mut Peers, seed: u64) -> (CaseOutcome, CaseOutcome) {
     let len1 = initiator
         .start(
             &peers.commissioner,
+            &ipk(),
             DEVICE_NODE_ID,
             &mut peers.commissioner_keys,
             &randomness(&rng),
@@ -315,6 +323,7 @@ fn run_case(peers: &mut Peers, seed: u64) -> (CaseOutcome, CaseOutcome) {
         .handle_sigma1(
             &sigma1,
             &peers.device,
+            &ipk(),
             NOC,
             Some(ICAC),
             &mut peers.device_keys,
@@ -426,6 +435,7 @@ fn a_sigma1_for_another_node_is_refused() {
     let len1 = initiator
         .start(
             &peers.commissioner,
+            &ipk(),
             NodeId(0xDEDE_DEDE_0001_00FF), // not this device
             &mut peers.commissioner_keys,
             &randomness(&rng),
@@ -441,6 +451,7 @@ fn a_sigma1_for_another_node_is_refused() {
             .handle_sigma1(
                 &sigma1,
                 &peers.device,
+                &ipk(),
                 NOC,
                 Some(ICAC),
                 &mut peers.device_keys,
@@ -471,6 +482,7 @@ fn a_tampered_sigma1_breaks_the_sigma2_the_initiator_expects() {
     let len1 = initiator
         .start(
             &peers.commissioner,
+            &ipk(),
             DEVICE_NODE_ID,
             &mut peers.commissioner_keys,
             &randomness(&rng),
@@ -497,6 +509,7 @@ fn a_tampered_sigma1_breaks_the_sigma2_the_initiator_expects() {
         .handle_sigma1(
             &sigma1b,
             &peers.device,
+            &ipk(),
             NOC,
             Some(ICAC),
             &mut peers.device_keys,
@@ -542,6 +555,7 @@ fn an_expired_chain_is_refused_at_sigma2() {
     let len1 = initiator
         .start(
             &peers.commissioner,
+            &ipk(),
             DEVICE_NODE_ID,
             &mut peers.commissioner_keys,
             &randomness(&rng),
@@ -556,6 +570,7 @@ fn an_expired_chain_is_refused_at_sigma2() {
         .handle_sigma1(
             &sigma1,
             &peers.device,
+            &ipk(),
             NOC,
             Some(ICAC),
             &mut peers.device_keys,
@@ -600,6 +615,7 @@ fn a_resumption_reaches_the_same_peer_with_no_signatures() {
     let len1 = initiator
         .start_resumption(
             &peers.commissioner,
+            &ipk(),
             DEVICE_NODE_ID,
             &initiator_first.resumption,
             &mut peers.commissioner_keys,
@@ -654,6 +670,7 @@ fn a_resumption_with_the_wrong_secret_is_refused_and_the_responder_can_retry() {
     let len1 = initiator
         .start_resumption(
             &peers.commissioner,
+            &ipk(),
             DEVICE_NODE_ID,
             &initiator_first.resumption,
             &mut peers.commissioner_keys,
@@ -683,6 +700,7 @@ fn a_resumption_with_the_wrong_secret_is_refused_and_the_responder_can_retry() {
         .handle_sigma1(
             &sigma1,
             &peers.device,
+            &ipk(),
             NOC,
             Some(ICAC),
             &mut peers.device_keys,
@@ -759,6 +777,7 @@ fn the_initiator_refuses_a_responder_that_is_not_the_node_it_addressed() {
     let len1 = initiator
         .start(
             &peers.commissioner,
+            &ipk(),
             DEVICE_NODE_ID,
             &mut peers.commissioner_keys,
             &randomness(&rng),
@@ -776,6 +795,7 @@ fn the_initiator_refuses_a_responder_that_is_not_the_node_it_addressed() {
         .handle_sigma1(
             &sigma1,
             &peers.device,
+            &ipk(),
             &impostor_noc[..impostor_noc_len],
             Some(ICAC),
             &mut impostor_keys,
@@ -831,6 +851,7 @@ fn a_failed_exchange_does_not_strand_ephemeral_keys() {
         let len1 = initiator
             .start(
                 &peers.commissioner,
+                &ipk(),
                 DEVICE_NODE_ID,
                 &mut peers.commissioner_keys,
                 &randomness(&rng),
@@ -845,6 +866,7 @@ fn a_failed_exchange_does_not_strand_ephemeral_keys() {
             .handle_sigma1(
                 &sigma1,
                 &peers.device,
+                &ipk(),
                 NOC,
                 Some(ICAC),
                 &mut peers.device_keys,
@@ -896,6 +918,7 @@ fn a_failed_exchange_does_not_strand_ephemeral_keys() {
     initiator
         .start(
             &peers.commissioner,
+            &ipk(),
             DEVICE_NODE_ID,
             &mut peers.commissioner_keys,
             &randomness(&rng),

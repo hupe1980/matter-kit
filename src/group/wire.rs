@@ -172,15 +172,15 @@ pub enum Received<'a> {
 pub fn receive<
     'b,
     Cfg: crate::config::Config,
+    Pc: crate::config::Config,
     const K: usize,
     const M: usize,
-    const D: usize,
-    const C: usize,
+    const P: usize,
 >(
     buf: &'b mut [u8],
     from: PeerAddr,
     keys: &GroupKeys<Cfg, K, M>,
-    peers: &mut PeerTable<D, C>,
+    peers: &mut PeerTable<Pc, P>,
     compressed: impl Fn(FabricIndex) -> Option<crate::fabric::CompressedFabricId>,
     scratch: &mut [u8],
 ) -> Result<Received<'b>> {
@@ -210,6 +210,14 @@ pub fn receive<
         // untouched ciphertext.
         buf.copy_from_slice(original);
         if let Ok((header, range)) = unprotect(buf, &session_keys, NonceSource::Group) {
+            // The id is no proof and neither is the MIC: it says the sender holds *a* key of this
+            // fabric. Only the map says it is the one this group is commanded with, and without
+            // that a member of one group could speak to every other.
+            if let Destination::Group(group) = header.destination
+                && !keys.maps(candidate.fabric_index, group, candidate.key_set)
+            {
+                continue;
+            }
             authenticated = Some((candidate, header, range));
             break;
         }

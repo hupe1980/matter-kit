@@ -15,8 +15,8 @@
 //!   commissioner walks away. A device that took a NOC with no fail-safe armed would keep a
 //!   fabric nobody finished joining.
 //! * **Attestation** comes before the CSR (§5.5 steps 10–11) because the CSR is signed by the
-//!   *same* DAC key the attestation proved possession of. Asking for a CSR first would mean
-//!   verifying a signature against a key nothing had vouched for.
+//!   *same* DAC key the attestation proved possession of. A device that fails it stops there:
+//!   nothing is issued until [`Commissioner::accept_unattested`](crate::commissioning::commissioner::Commissioner::accept_unattested) says to go on.
 //! * The **root** is installed before the NOC (§11.18.6.8), and in the same fail-safe period, or
 //!   the device would be asked to trust a chain whose anchor it does not have.
 //!
@@ -32,18 +32,19 @@
 //! commissioner that guessed would be guessing about somebody's house. [`Commissioner::pause`](crate::commissioning::commissioner::Commissioner::pause)
 //! is where a caller does it, between the credentials and CASE.
 
-use crate::attestation::chain::verify_dac_chain;
 use crate::attestation::x509::X509Certificate;
 use crate::attestation::{
-    ATTESTATION_NONCE_LEN, AttestationElements, CSR_NONCE_LEN, Csr, NocsrElements,
-    verify_attestation, verify_nocsr,
+    ATTESTATION_NONCE_LEN, AttestationElements, AttestationFailure, CSR_NONCE_LEN, Csr,
+    NocsrElements, TrustStore, verify_attestation, verify_device, verify_nocsr,
 };
 use crate::ca::{CertAuthority, Identity, Validity};
 use crate::cert::CERT_TLV_MAX;
-use crate::clusters::generated::{general_commissioning, operational_credentials};
+use crate::clusters::generated::{
+    basic_information, general_commissioning, operational_credentials,
+};
 use crate::crypto::{KeyStore, PublicKey, Signature, SymmetricKey};
 use crate::error::{Error, ErrorCode, Result};
-use crate::im::{ClusterId, CommandId, EndpointId};
+use crate::im::{AttributeId, ClusterId, CommandId, EndpointId};
 use crate::msg::{NodeId, VendorId};
 use crate::tlv::{ContainerKind, Tag, TlvWriter, ToTlv};
 
@@ -67,12 +68,16 @@ pub enum Stage {
     ArmFailSafe,
     /// §5.5 step 8 — regulatory information, for a device with a Wi-Fi or Thread radio.
     SetRegulatoryConfig,
+    /// Read what product the device says it is, for the Certification Declaration to match.
+    ReadProduct,
     /// §5.5 step 10 — fetch the Device Attestation Certificate.
     RequestDac,
     /// ...and the Product Attestation Intermediate that issued it.
     RequestPai,
     /// Prove the device holds the DAC's private key.
     RequestAttestation,
+    /// The device is not attested. Nothing more is sent until the caller decides.
+    AttestationFailed,
     /// §5.5 step 11 — ask for an operational key and a CSR over it.
     RequestCsr,
     /// §5.5 step 13 — install the fabric's root.
@@ -104,6 +109,18 @@ pub enum Step<'a> {
         /// The encoded `CommandFields`, or empty for a command that takes none.
         fields: &'a [u8],
     },
+    /// Read these attributes and pass the answers to [`Commissioner::on_product`].
+    Read {
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The cluster.
+        cluster: ClusterId,
+        /// The attributes.
+        attributes: &'static [AttributeId],
+    },
+    /// The device failed §6.2.3's attestation, for this reason. Warn whoever is commissioning
+    /// it, then call [`Commissioner::accept_unattested`] or let the fail-safe expire.
+    AttestationFailed(AttestationFailure),
     /// The PASE phase is finished. Configure the operational network if the device needs it,
     /// discover the node, and establish CASE — then call [`Commissioner::on_operational`].
     ///
@@ -118,38 +135,39 @@ pub enum Step<'a> {
 }
 
 /// What the commissioner decided about the device's attestation (§6.2.3).
-///
-/// §5.5 step 10 is explicit that failing it is *not* automatically fatal: "the Commissioner MAY
-/// choose to either continue to the Commissioning, or terminate it, depending on
-/// implementation-dependent policies", and SHOULD warn the user. So the outcome is reported and
-/// the policy belongs to whoever is driving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attestation {
-    /// The chain verified against a trusted PAA and the signatures held.
+    /// Every check of §6.2.3.1 passed against the commissioner's own [`TrustStore`].
     Trusted,
-    /// Something did not check out. `reason` is what.
-    Failed(ErrorCode),
+    /// One did not.
+    Failed(AttestationFailure),
 }
 
 /// What a commissioner needs to know before it starts.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Plan {
     /// The identity the node will have.
     pub identity: Identity,
-    /// §11.18.6.9's `CaseAdminSubject` — the subject that gets Administer over CASE.
+    /// §11.18.6.8's `CaseAdminSubject` — the subject that gets Administer over CASE.
     ///
-    /// Usually the commissioner's own node id, and §11.18.6.9 requires it to be an operational
+    /// Usually the commissioner's own node id, and §11.18.6.8 requires it to be an operational
     /// node id or a CAT: "a CASE Authenticated Tag or an Operational Node ID". The single ACL
     /// entry `AddNOC` creates is the only way in until somebody writes more, so getting this
     /// wrong locks the fabric out of its own device.
     pub case_admin_subject: u64,
-    /// §11.18.6.9's `AdminVendorId` — "a value for which the Vendor Schema in DCL contains the
+    /// §11.18.6.8's `AdminVendorId` — "a value for which the Vendor Schema in DCL contains the
     /// name and other information of the Commissioner's manufacturer" (§5.5 step 13).
     pub admin_vendor_id: VendorId,
     /// How long the fail-safe should run (§5.5 step 7).
     pub fail_safe_seconds: u16,
     /// The certificate validity to issue.
     pub validity: Validity,
+    /// The fabric's Identity Protection Key, as an epoch key: §11.18.6.8's `IPKValue`.
+    ///
+    /// Sixteen octets drawn at random *once per fabric* and kept with its CA. Every node of the
+    /// fabric gets the same one, and the commissioner derives from it the key its own CASE
+    /// handshakes use, so a value that was not kept is a fabric nobody can reach.
+    pub ipk: SymmetricKey,
     /// Whether the device needs §5.5 step 8's regulatory configuration.
     ///
     /// "If the Commissionee has at least one instance of the Network Commissioning cluster on
@@ -168,6 +186,7 @@ impl Plan {
         case_admin_subject: u64,
         admin_vendor_id: VendorId,
         validity: Validity,
+        ipk: SymmetricKey,
     ) -> Self {
         Self {
             identity,
@@ -179,6 +198,7 @@ impl Plan {
             // a quarter of an hour.
             fail_safe_seconds: 900,
             validity,
+            ipk,
             needs_regulatory_config: false,
             regulatory_location: general_commissioning::RegulatoryLocationTypeEnum::IndoorOutdoor,
         }
@@ -186,7 +206,7 @@ impl Plan {
 
     /// The same plan, sending §5.5 step 8's regulatory configuration.
     #[must_use]
-    pub const fn with_regulatory_config(
+    pub fn with_regulatory_config(
         mut self,
         location: general_commissioning::RegulatoryLocationTypeEnum,
     ) -> Self {
@@ -197,7 +217,7 @@ impl Plan {
 
     /// The same plan with a different fail-safe duration.
     #[must_use]
-    pub const fn with_fail_safe(mut self, seconds: u16) -> Self {
+    pub fn with_fail_safe(mut self, seconds: u16) -> Self {
         self.fail_safe_seconds = seconds;
         self
     }
@@ -208,9 +228,12 @@ impl Plan {
 /// Sans-I/O: [`Commissioner::step`] says what to send and [`Commissioner::on_response`] takes
 /// what came back. The buffers are the commissioner's, so nothing here allocates.
 #[derive(Debug)]
-pub struct Commissioner {
+pub struct Commissioner<'a, T: TrustStore> {
     stage: Stage,
     plan: Plan,
+    trust: &'a T,
+    /// The `VendorID` and `ProductID` the device reports.
+    product: (VendorId, u16),
     /// The PASE session's `AttestationChallenge` — §11.18.4.7 and §11.18.6.5 both sign over it,
     /// which is what binds an attestation to *this* session rather than a recording of another.
     challenge: SymmetricKey,
@@ -225,16 +248,20 @@ pub struct Commissioner {
     fields: heapless::Vec<u8, 1024>,
 }
 
-impl Commissioner {
+impl<'a, T: TrustStore> Commissioner<'a, T> {
     /// A commissioner about to run §5.5's initial phase over an established PASE session.
     ///
     /// `challenge` is that session's `AttestationChallenge` (§4.14.2.6.2) — the third key it
     /// derived. `attestation_nonce` and `csr_nonce` are 32 octets each from the caller's own
     /// [`Rng`](crate::platform::Rng): §11.18.6.1 and §11.18.6.5 make the device echo them back
     /// inside the signed structure, which is what stops a recorded response being replayed.
+    ///
+    /// `trust` is what the device's attestation is checked against; see
+    /// [`TrustAnchors`](crate::attestation::TrustAnchors).
     #[must_use]
     pub fn new(
         plan: Plan,
+        trust: &'a T,
         challenge: SymmetricKey,
         attestation_nonce: [u8; ATTESTATION_NONCE_LEN],
         csr_nonce: [u8; CSR_NONCE_LEN],
@@ -242,6 +269,8 @@ impl Commissioner {
         Self {
             stage: Stage::ArmFailSafe,
             plan,
+            trust,
+            product: (VendorId(0), 0),
             challenge,
             attestation_nonce,
             csr_nonce,
@@ -311,6 +340,18 @@ impl Commissioner {
                     general_commissioning::command::SET_REGULATORY_CONFIG,
                 ))
             }
+            Stage::ReadProduct => Ok(Step::Read {
+                endpoint: ROOT_ENDPOINT,
+                cluster: basic_information::ID,
+                attributes: &[
+                    basic_information::attribute::VENDOR_ID,
+                    basic_information::attribute::PRODUCT_ID,
+                ],
+            }),
+            Stage::AttestationFailed => match self.attestation {
+                Some(Attestation::Failed(failure)) => Ok(Step::AttestationFailed(failure)),
+                _ => Err(Error::new(ErrorCode::InvalidState)),
+            },
             Stage::RequestDac => {
                 self.encode(&operational_credentials::CertificateChainRequestFields {
                     certificate_type:
@@ -410,15 +451,11 @@ impl Commissioner {
             &public_key,
             self.plan.validity,
         )?;
-        // §11.18.6.9's `IPKValue` is the fabric's Identity Protection Key — the epoch key that
-        // makes operational discovery unlinkable and group messages authenticable. It is
-        // derived from the CA's own signature over the fabric id, so every administrator on the
-        // fabric computes the same one without ever sending it in the clear.
-        let ipk = self.ipk(ca, keys)?;
+        let ipk = self.plan.ipk.clone();
         self.encode(&operational_credentials::AddNOCFields {
             noc_value: noc,
             icac_value: icac,
-            ipk_value: &ipk,
+            ipk_value: ipk.as_bytes(),
             case_admin_subject: self.plan.case_admin_subject,
             admin_vendor_id: self.plan.admin_vendor_id,
         })?;
@@ -426,25 +463,6 @@ impl Commissioner {
             operational_credentials::ID,
             operational_credentials::command::ADD_NOC,
         ))
-    }
-
-    /// The fabric's Identity Protection Key (§4.15.2, §11.18.6.9).
-    ///
-    /// Derived rather than random so that every administrator on the fabric arrives at the same
-    /// value from the root key alone. A random IPK would have to be *transported* between
-    /// administrators, and §4.15.2's whole point is that it is a shared secret nobody needs to
-    /// send.
-    fn ipk<K: KeyStore>(&self, ca: &CertAuthority, keys: &K) -> Result<[u8; 16]> {
-        let mut material = [0u8; 8];
-        material.copy_from_slice(&self.plan.identity.fabric_id.0.to_be_bytes());
-        let signature = keys.sign(ca.key(), &material)?;
-        let digest = crate::crypto::hash(signature.as_bytes());
-        let mut ipk = [0u8; 16];
-        let head = digest
-            .get(..16)
-            .ok_or_else(|| Error::new(ErrorCode::InvalidState))?;
-        ipk.copy_from_slice(head);
-        Ok(ipk)
     }
 
     /// Takes the response to the command [`Commissioner::step`] handed out.
@@ -459,12 +477,12 @@ impl Commissioner {
                 self.stage = if self.plan.needs_regulatory_config {
                     Stage::SetRegulatoryConfig
                 } else {
-                    Stage::RequestDac
+                    Stage::ReadProduct
                 };
             }
             Stage::SetRegulatoryConfig => {
                 self.check_commissioning_error(fields)?;
-                self.stage = Stage::RequestDac;
+                self.stage = Stage::ReadProduct;
             }
             Stage::RequestDac => {
                 let certificate = Self::certificate(fields)?;
@@ -479,8 +497,12 @@ impl Commissioner {
                 self.stage = Stage::RequestAttestation;
             }
             Stage::RequestAttestation => {
-                self.check_attestation(fields)?;
-                self.stage = Stage::RequestCsr;
+                let outcome = self.check_attestation(fields)?;
+                self.attestation = Some(outcome);
+                self.stage = match outcome {
+                    Attestation::Trusted => Stage::RequestCsr,
+                    Attestation::Failed(_) => Stage::AttestationFailed,
+                };
             }
             Stage::RequestCsr => {
                 self.check_csr(fields)?;
@@ -498,15 +520,45 @@ impl Commissioner {
             }
             Stage::AddNoc => {
                 Self::check_noc_status(fields)?;
+                // The last command carried the IPK.
+                self.fields.fill(0);
+                self.fields.clear();
                 self.stage = Stage::Operational;
             }
-            Stage::Operational => return Err(Error::new(ErrorCode::InvalidState)),
+            // Not commands: `on_product`, `accept_unattested` and `on_operational` move these.
+            Stage::ReadProduct | Stage::AttestationFailed | Stage::Operational => {
+                return Err(Error::new(ErrorCode::InvalidState));
+            }
             Stage::CommissioningComplete => {
                 self.check_commissioning_error(fields)?;
                 self.stage = Stage::Done;
             }
             Stage::Done => return Err(Error::new(ErrorCode::InvalidState)),
         }
+        Ok(())
+    }
+
+    /// Takes the `VendorID` and `ProductID` [`Step::Read`] asked for.
+    pub fn on_product(&mut self, vendor_id: VendorId, product_id: u16) -> Result<()> {
+        if self.stage != Stage::ReadProduct {
+            return Err(Error::new(ErrorCode::InvalidState));
+        }
+        self.product = (vendor_id, product_id);
+        self.stage = Stage::RequestDac;
+        Ok(())
+    }
+
+    /// Goes on with a device that failed attestation.
+    ///
+    /// §5.5 step 10 leaves this to the commissioner's policy, and suggests a person decides: "the
+    /// Commissioner SHOULD warn the user that the Commissionee is not a fully trusted device, and
+    /// MAY give the user the choice to authorize or deny the commissioning".
+    /// [`Commissioner::attestation`] keeps saying it failed.
+    pub fn accept_unattested(&mut self) -> Result<()> {
+        if self.stage != Stage::AttestationFailed {
+            return Err(Error::new(ErrorCode::InvalidState));
+        }
+        self.stage = Stage::RequestCsr;
         Ok(())
     }
 
@@ -534,7 +586,7 @@ impl Commissioner {
     }
 
     /// Encodes a command's fields into the commissioner's buffer.
-    fn encode<T: ToTlv>(&mut self, fields: &T) -> Result<()> {
+    fn encode<F: ToTlv>(&mut self, fields: &F) -> Result<()> {
         let mut buf = [0u8; 1024];
         let mut writer = TlvWriter::new_in(&mut buf, ContainerKind::Structure);
         fields.to_tlv(&mut writer, Tag::Context(1))?;
@@ -579,65 +631,43 @@ impl Commissioner {
         Ok(decoded.certificate)
     }
 
-    /// §6.2.3's Device Attestation Procedure, as far as a commissioner with no DCL can run it.
+    /// §6.2.3's Device Attestation Procedure.
     ///
-    /// The PAA is the one thing that cannot come from the device — §6.2.3 requires it from the
-    /// commissioner's own trust store — so [`Commissioner::verify_attestation_against`] takes it
-    /// and this records what happened. §5.5 step 10 makes the *decision* the caller's: a failure
-    /// here is reported, not fatal, because a development device with an uncertified PAA is a
-    /// case the specification explicitly wants to be commissionable with a warning.
-    fn check_attestation(&mut self, fields: Option<&[u8]>) -> Result<()> {
+    /// An error is a response that is not one. A device that answers properly and fails is an
+    /// [`Attestation::Failed`].
+    fn check_attestation(&self, fields: Option<&[u8]>) -> Result<Attestation> {
         let decoded: operational_credentials::AttestationResponseFields<'_> =
             decode(fields.ok_or_else(|| Error::new(ErrorCode::InvalidState))?)?;
         let signature = Signature::from_slice(decoded.attestation_signature)?;
-        let outcome = (|| -> Result<()> {
-            let dac = X509Certificate::parse(&self.dac)?;
-            // §11.18.6.2: the signature is over the elements *and* the session's challenge, so
-            // a recording from another session does not verify here.
-            if !verify_attestation(
-                &dac.public_key,
-                decoded.attestation_elements,
-                &self.challenge,
-                &signature,
-            )? {
-                return Err(Error::new(ErrorCode::AttestationFailed));
-            }
-            // §11.18.6.1: "the Commissioner SHALL verify that the AttestationNonce ... matches
-            // the one it sent". Without this a device could replay any prior attestation.
-            let elements = AttestationElements::decode(decoded.attestation_elements)?;
-            if elements.attestation_nonce != self.attestation_nonce {
-                return Err(Error::new(ErrorCode::AttestationFailed));
-            }
-            Ok(())
-        })();
-        self.attestation = Some(match outcome {
-            Ok(()) => Attestation::Trusted,
-            Err(error) => Attestation::Failed(error.code()),
-        });
-        Ok(())
-    }
-
-    /// Completes §6.2.3 with a PAA from the commissioner's trust store.
-    ///
-    /// Call this after [`Stage::RequestAttestation`] and before deciding whether to go on.
-    /// §6.2.3's chain check needs a root the *commissioner* trusts, which is the whole point:
-    /// a device that supplied its own would be attesting to itself.
-    pub fn verify_attestation_against(&mut self, paa_der: &[u8]) -> Result<Attestation> {
-        let outcome = (|| -> Result<()> {
-            let dac = X509Certificate::parse(&self.dac)?;
-            let pai = X509Certificate::parse(&self.pai)?;
-            let paa = X509Certificate::parse(paa_der)?;
-            verify_dac_chain(&dac, &pai, &paa)?;
-            Ok(())
-        })();
-        let result = match (self.attestation, outcome) {
-            // A chain that verifies does not rescue a signature that did not.
-            (Some(Attestation::Failed(reason)), _) => Attestation::Failed(reason),
-            (_, Err(error)) => Attestation::Failed(error.code()),
-            (_, Ok(())) => Attestation::Trusted,
+        let Ok(dac) = X509Certificate::parse(&self.dac) else {
+            return Ok(Attestation::Failed(AttestationFailure::Certificates));
         };
-        self.attestation = Some(result);
-        Ok(result)
+        // §11.18.4.7: the signature is over the elements *and* the session's challenge, so a
+        // recording from another session does not verify here.
+        if !verify_attestation(
+            &dac.public_key,
+            decoded.attestation_elements,
+            &self.challenge,
+            &signature,
+        )? {
+            return Ok(Attestation::Failed(AttestationFailure::Signature));
+        }
+        let elements = AttestationElements::decode(decoded.attestation_elements)?;
+        if elements.attestation_nonce != self.attestation_nonce {
+            return Ok(Attestation::Failed(AttestationFailure::Nonce));
+        }
+        Ok(
+            match verify_device(
+                self.trust,
+                &self.dac,
+                &self.pai,
+                elements.certification_declaration,
+                self.product,
+            ) {
+                Ok(_) => Attestation::Trusted,
+                Err(failure) => Attestation::Failed(failure),
+            },
+        )
     }
 
     /// §11.18.6.6's `CSRResponse`.

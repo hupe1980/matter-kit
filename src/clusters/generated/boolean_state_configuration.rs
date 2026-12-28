@@ -275,6 +275,110 @@ impl<'a> FromTlv<'a> for EnableDisableAlarmFields {
     }
 }
 
+/// The data of `AlarmsStateChanged` (event `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlarmsStateChangedEvent {
+    /// `AlarmsActive`, field 0.
+    pub alarms_active: AlarmModeBitmap,
+    /// `AlarmsSuppressed`, field 1.
+    pub alarms_suppressed: Option<AlarmModeBitmap>,
+}
+
+impl ToTlv for AlarmsStateChangedEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.alarms_active.to_tlv(w, Tag::Context(0))?;
+        if let Some(value) = &self.alarms_suppressed {
+            value.to_tlv(w, Tag::Context(1))?;
+        }
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for AlarmsStateChangedEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut alarms_active = None;
+        let mut alarms_suppressed = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => alarms_active = Some(<AlarmModeBitmap>::from_tlv(reader, &field)?),
+                Some(1) => alarms_suppressed = Some(<AlarmModeBitmap>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            alarms_active: alarms_active.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            alarms_suppressed,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for AlarmsStateChangedEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x00;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
+/// The data of `SensorFault` (event `0x01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SensorFaultEvent {
+    /// `SensorFault`, field 0.
+    pub sensor_fault: SensorFaultBitmap,
+}
+
+impl ToTlv for SensorFaultEvent {
+    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
+        w.start_structure(tag)?;
+        self.sensor_fault.to_tlv(w, Tag::Context(0))?;
+        w.end_container()
+    }
+}
+
+impl<'a> FromTlv<'a> for SensorFaultEvent {
+    fn from_tlv(reader: &mut TlvReader<'a>, element: &Element<'a>) -> Result<Self> {
+        if element.value.container() != Some(ContainerKind::Structure) {
+            return Err(crate::Error::new(crate::ErrorCode::TlvWrongType));
+        }
+        let mut sensor_fault = None;
+        loop {
+            let Some(field) = reader.next_element()? else {
+                return Err(crate::Error::new(crate::ErrorCode::TlvTruncated));
+            };
+            if field.value == Value::EndOfContainer {
+                break;
+            }
+            match field.tag.context() {
+                Some(0) => sensor_fault = Some(<SensorFaultBitmap>::from_tlv(reader, &field)?),
+                // A field this revision does not define. §7.19.2: a receiver
+                // ignores what it does not know rather than refusing the whole
+                // structure, which is what lets a newer peer talk to an older one.
+                _ => reader.skip_value(&field)?,
+            }
+        }
+        Ok(Self {
+            sensor_fault: sensor_fault.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+        })
+    }
+}
+
+impl crate::dm::events::Payload for SensorFaultEvent {
+    const CLUSTER: ClusterId = ID;
+    const EVENT: EventId = 0x01;
+    const PRIORITY: EventPriority = EventPriority::Info;
+}
+
 /// Every attribute the specification defines, with its conformance.
 pub const ATTRIBUTES: &[Attribute] = &[
     Attribute {

@@ -41,17 +41,69 @@ impl Role {
     }
 }
 
+/// The session an exchange lives on, and for the unsecured session which peer's.
+///
+/// Every peer without a session yet shares session id 0, and each picks its own exchange ids, so
+/// the id alone would let one stranger's message land on another's exchange. §4.13.2.1 keeps one
+/// Unsecured Session Context per peer; this names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Link {
+    /// The session.
+    pub session: SessionId,
+    /// Which Unsecured Session Context, on session 0. Zero for a secure session.
+    pub context: u8,
+}
+
+impl From<SessionId> for Link {
+    fn from(session: SessionId) -> Self {
+        Self {
+            session,
+            context: 0,
+        }
+    }
+}
+
 /// What identifies an exchange within a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExchangeKey {
     /// The session it lives on.
     pub session: SessionId,
+    /// Which Unsecured Session Context it belongs to, on session 0 ([`Link`]).
+    pub context: u8,
     /// The 16-bit exchange id.
     pub id: ExchangeId,
     /// Which end this node is. Part of the key, not a property: the peer may be using the
     /// same id for an exchange of its own.
     pub role: Role,
 }
+
+impl ExchangeKey {
+    /// The key of exchange `id` on `link`.
+    #[must_use]
+    pub const fn new(link: Link, id: ExchangeId, role: Role) -> Self {
+        Self {
+            session: link.session,
+            context: link.context,
+            id,
+            role,
+        }
+    }
+
+    /// The session, and the peer on it, this exchange belongs to.
+    #[must_use]
+    pub const fn link(&self) -> Link {
+        Link {
+            session: self.session,
+            context: self.context,
+        }
+    }
+}
+
+/// How many exchanges peers without a session may hold together.
+///
+/// Anybody on the link can open one, so they get a share of the table and not the table. A
+/// handshake uses one.
+pub const UNSECURED_EXCHANGES: usize = 8;
 
 /// One open exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +138,8 @@ pub struct Exchange {
     /// its sender an acknowledgement, or the sender retransmits it five times. Holding a real
     /// exchange open to do that is what lets a stranger fill the table.
     pub ephemeral: bool,
+    /// Whether a handshake is running on it, so that it is not reclaimed for a stranger.
+    pub held: bool,
 }
 
 impl Exchange {
@@ -100,6 +154,7 @@ impl Exchange {
             opened: now,
             last_activity: now,
             ephemeral: false,
+            held: false,
         }
     }
 
@@ -243,18 +298,15 @@ impl<C: Config, const N: usize> ExchangeTable<C, N> {
     /// Opens an exchange this node initiates, choosing an unused id.
     pub fn open_initiator(
         &mut self,
-        session: SessionId,
+        link: impl Into<Link>,
         protocol: ProtocolId,
         params: MrpParams,
         peer: Option<Peer>,
         now: Instant,
     ) -> Result<ExchangeKey> {
-        let id = self.allocate_id(session)?;
-        let key = ExchangeKey {
-            session,
-            id,
-            role: Role::Initiator,
-        };
+        let link = link.into();
+        let id = self.allocate_id(link)?;
+        let key = ExchangeKey::new(link, id, Role::Initiator);
         let exchange = Exchange::new(key, protocol, params, now);
         self.insert(match peer {
             Some(peer) => exchange.to_peer(peer),
@@ -270,17 +322,14 @@ impl<C: Config, const N: usize> ExchangeTable<C, N> {
     /// one would let it hijack the first.
     pub fn open_responder(
         &mut self,
-        session: SessionId,
+        link: impl Into<Link>,
         id: ExchangeId,
         protocol: ProtocolId,
         params: MrpParams,
         now: Instant,
     ) -> Result<ExchangeKey> {
-        let key = ExchangeKey {
-            session,
-            id,
-            role: Role::Responder,
-        };
+        let link = link.into();
+        let key = ExchangeKey::new(link, id, Role::Responder);
         if self.find(key).is_some() {
             return Err(Error::new(ErrorCode::InvalidState));
         }
@@ -292,17 +341,14 @@ impl<C: Config, const N: usize> ExchangeTable<C, N> {
     /// acknowledgement and is closed as soon as it has.
     pub fn open_ephemeral(
         &mut self,
-        session: SessionId,
+        link: impl Into<Link>,
         id: ExchangeId,
         protocol: ProtocolId,
         params: MrpParams,
         now: Instant,
     ) -> Result<ExchangeKey> {
-        let key = ExchangeKey {
-            session,
-            id,
-            role: Role::Responder,
-        };
+        let link = link.into();
+        let key = ExchangeKey::new(link, id, Role::Responder);
         if let Some(existing) = self.find(key) {
             return Ok(existing.key);
         }
@@ -319,7 +365,29 @@ impl<C: Config, const N: usize> ExchangeTable<C, N> {
         if self.open.is_full() {
             self.reap(now, EXCHANGE_IDLE_TIMEOUT);
         }
+        if exchange.key.session == SessionId::UNSECURED {
+            self.make_unsecured_room();
+        }
         self.insert(exchange)
+    }
+
+    /// Closes the longest-idle unsecured exchange a stranger opened, when they hold their share.
+    fn make_unsecured_room(&mut self) {
+        let strangers = |e: &&Exchange| {
+            e.key.session == SessionId::UNSECURED && e.key.role == Role::Responder && !e.held
+        };
+        if self.open.iter().filter(strangers).count() < UNSECURED_EXCHANGES {
+            return;
+        }
+        let oldest = self
+            .open
+            .iter()
+            .filter(strangers)
+            .min_by_key(|e| e.last_activity)
+            .map(|e| e.key);
+        if let Some(key) = oldest {
+            self.close(key);
+        }
     }
 
     fn insert(&mut self, exchange: Exchange) -> Result<()> {
@@ -336,7 +404,8 @@ impl<C: Config, const N: usize> ExchangeTable<C, N> {
     /// reclaim it is one an attacker reclaims on its behalf.
     pub fn reap(&mut self, now: Instant, idle: Duration) -> usize {
         let before = self.open.len();
-        self.open.retain(|e| !e.is_abandoned(now, idle));
+        // A handshake has a deadline of its own.
+        self.open.retain(|e| e.held || !e.is_abandoned(now, idle));
         before.saturating_sub(self.open.len())
     }
 
@@ -345,22 +414,18 @@ impl<C: Config, const N: usize> ExchangeTable<C, N> {
     pub fn reap_deadline(&self, idle: Duration) -> Option<Instant> {
         self.open
             .iter()
-            .filter(|e| !e.mrp.is_awaiting_ack())
+            .filter(|e| !e.held && !e.mrp.is_awaiting_ack())
             .map(|e| e.last_activity.saturating_add(idle))
             .min()
     }
 
-    fn allocate_id(&mut self, session: SessionId) -> Result<ExchangeId> {
+    fn allocate_id(&mut self, link: Link) -> Result<ExchangeId> {
         // Try every id once before giving up, so a table that is merely fragmented still
         // finds one.
         for _ in 0..=u16::MAX {
             let id = ExchangeId(self.next_id);
             self.next_id = self.next_id.wrapping_add(1);
-            let key = ExchangeKey {
-                session,
-                id,
-                role: Role::Initiator,
-            };
+            let key = ExchangeKey::new(link, id, Role::Initiator);
             if self.find(key).is_none() {
                 return Ok(id);
             }
@@ -387,7 +452,7 @@ impl<C: Config, const N: usize> ExchangeTable<C, N> {
     #[must_use]
     pub fn find_for_message(
         &self,
-        session: SessionId,
+        link: impl Into<Link>,
         id: ExchangeId,
         from_initiator: bool,
     ) -> Option<&Exchange> {
@@ -396,7 +461,7 @@ impl<C: Config, const N: usize> ExchangeTable<C, N> {
         } else {
             Role::Initiator
         };
-        self.find(ExchangeKey { session, id, role })
+        self.find(ExchangeKey::new(link.into(), id, role))
     }
 
     /// Closes an exchange, returning whether it was open.
@@ -416,6 +481,11 @@ impl<C: Config, const N: usize> ExchangeTable<C, N> {
         let before = self.open.len();
         self.open.retain(|e| e.key.session != session);
         before.saturating_sub(self.open.len())
+    }
+
+    /// Closes every exchange of one unsecured peer.
+    pub fn close_link(&mut self, link: Link) {
+        self.open.retain(|e| e.key.link() != link);
     }
 
     /// The earliest deadline across every open exchange, which is when the caller's run

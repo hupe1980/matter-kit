@@ -16,9 +16,12 @@
     clippy::cast_sign_loss
 )]
 
+mod common;
+
 use matter_kit::clusters::bridged_device_basic_information::{
-    self as bdbi, BridgedDevice, BridgedDeviceBasicInformation, Event,
+    self as bdbi, BridgedDevice, BridgedDeviceBasicInformation,
 };
+use matter_kit::clusters::generated::bridged_device_basic_information as bdbi_spec;
 use matter_kit::clusters::generated::device_types::{AGGREGATOR, BRIDGED_NODE};
 use matter_kit::clusters::on_off::{OnOff, OnOffHooks};
 use matter_kit::clusters::{At, Descriptor, Endpoints, descriptor, validate_endpoint};
@@ -371,6 +374,16 @@ fn a_bridged_node_needs_this_cluster_and_nothing_else() {
     assert!(defects.is_empty(), "{defects:?}");
 }
 
+fn reachable_changes(cluster: &BridgedDeviceBasicInformation<'_>) -> Vec<bool> {
+    common::events(cluster, Instant::ZERO)
+        .iter()
+        .map(|e| {
+            e.get::<bdbi_spec::ReachableChangedEvent>()
+                .reachable_new_value
+        })
+        .collect()
+}
+
 #[test]
 fn reachable_changed_fires_on_the_change_and_not_on_the_poll() {
     // §9.13.7.1 is generated "when the Reachable attribute changes". A bridge that re-polls
@@ -378,26 +391,23 @@ fn reachable_changed_fires_on_the_change_and_not_on_the_poll() {
     // event store is a fixed ring, and a chatty record pushes out everything else in it.
     let cluster = BridgedDeviceBasicInformation::new(KNOWN, true);
     assert!(cluster.reachable());
-    assert!(cluster.take_events().is_empty());
+    assert!(common::events(&cluster, Instant::ZERO).is_empty());
 
     cluster.set_reachable(true);
-    assert!(cluster.take_events().is_empty(), "no change, no event");
+    assert!(
+        common::events(&cluster, Instant::ZERO).is_empty(),
+        "no change, no event"
+    );
 
     cluster.set_reachable(false);
-    assert_eq!(
-        cluster.take_events().as_slice(),
-        &[Event::ReachableChanged(false)]
-    );
+    assert_eq!(reachable_changes(&cluster), [false]);
     assert!(!cluster.reachable());
 
     // Draining means a record is reported once.
-    assert!(cluster.take_events().is_empty());
+    assert!(common::events(&cluster, Instant::ZERO).is_empty());
 
     cluster.set_reachable(true);
-    assert_eq!(
-        cluster.take_events().as_slice(),
-        &[Event::ReachableChanged(true)]
-    );
+    assert_eq!(reachable_changes(&cluster), [true]);
 }
 
 #[test]
@@ -457,19 +467,26 @@ fn a_keep_active_request_lapses_and_is_satisfied_only_once() {
     cluster.poll(at(5_000));
     assert!(cluster.pending_active().is_none());
     cluster.became_active();
-    assert!(cluster.take_events().is_empty(), "a lapsed request woke it");
+    assert!(
+        common::events(&cluster, Instant::ZERO).is_empty(),
+        "a lapsed request woke it"
+    );
 
     // And a live one is satisfied exactly once: "The server SHALL only keep the bridged device
     // active once for a request."
     keep_active(&node, &cluster, 30_000, 5_000, at(10_000));
     cluster.became_active();
+    let woken = common::events(&cluster, at(10_000));
+    assert_eq!(woken.len(), 1);
     assert_eq!(
-        cluster.take_events().as_slice(),
-        &[Event::ActiveChanged(30_000)]
+        woken[0]
+            .get::<bdbi_spec::ActiveChangedEvent>()
+            .promised_active_duration,
+        30_000
     );
     assert!(cluster.pending_active().is_none());
     cluster.became_active();
-    assert!(cluster.take_events().is_empty());
+    assert!(common::events(&cluster, Instant::ZERO).is_empty());
 }
 
 fn keep_active(

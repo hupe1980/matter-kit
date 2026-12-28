@@ -2,10 +2,9 @@
 
 use heapless::Vec;
 
-use super::interactions::PendingSubscribe;
 use super::{
-    AccessList, ChangeLog, Device, EventLog, GroupKeyStore, Notice, REPORT_LIMIT, Runtime,
-    SUBSCRIPTION_PATHS,
+    AccessList, ChangeLog, Device, EventLog, Flight, GroupKeyStore, Notice, REPORT_LIMIT, Runtime,
+    SUBSCRIPTION_PATHS, random,
 };
 use crate::acl::SubjectDescriptor;
 use crate::clusters::groupcast::{GroupcastTestResultEnum, TestEvent, TestMode};
@@ -14,12 +13,13 @@ use crate::crypto::{KeyStore, SymmetricKey};
 use crate::error::{Error, ErrorCode, Result};
 use crate::exchange::ExchangeKey;
 use crate::im::{
-    AttributePath, ClusterHandler, EventPath, InteractionContext, NewSubscription, ReadCursor,
-    ReportReason, Request, Served, Server, Status, StatusResponse, SubscribeResponse,
-    SubscriptionPolicy, opcode,
+    ArrayIter, AttributePath, ClusterHandler, CommandData, EventPath, InteractionContext,
+    InvokeRequest, NewSubscription, ReadCursor, ReportReason, Request, Served, Server, Status,
+    StatusResponse, SubscribeResponse, SubscriptionPolicy, opcode,
 };
-use crate::msg::{FabricIndex, NodeIdKind, ProtocolId};
+use crate::msg::{FabricIndex, NodeIdKind, ProtocolId, SessionId};
 use crate::platform::{Duration, Instant, PeerAddr, Rng};
+use crate::session::SessionKind;
 
 /// How long a subscription whose report could not be built waits before the next attempt.
 const REPORT_RETRY: Duration = Duration::from_secs(1);
@@ -34,6 +34,60 @@ struct Asker {
     /// the PASE channel leaves a CASE session with none, so a `CSRRequest` over CASE — the
     /// UpdateNOC rotation — is refused outright.
     challenge: Option<SymmetricKey>,
+    kind: Option<SessionKind>,
+}
+
+/// How soon a command that had no answer yet is served again.
+const COMMAND_RETRY: Duration = Duration::from_millis(100);
+
+/// Whether the runtime can serve this request again later: one concrete command, not Timed. The
+/// others in a batch would run twice, and a Timed window is used up by its first message.
+fn may_wait(op: u8, body: &[u8]) -> bool {
+    let Ok(request) = InvokeRequest::decode(body) else {
+        return false;
+    };
+    let one = |mut commands: ArrayIter<'_, CommandData<'_>>| {
+        let concrete = commands
+            .next()
+            .is_some_and(|c| c.is_ok_and(|c| c.path.endpoint.is_some()));
+        concrete && commands.next().is_none()
+    };
+    op == opcode::INVOKE_REQUEST && !request.timed_request && request.commands().is_ok_and(one)
+}
+
+impl Asker {
+    /// The facts an action is served with, all of them the session's.
+    ///
+    /// In one place, because every field is load-bearing and a second copy forgets one:
+    ///
+    /// - the **session**: §11.18.6.7 scopes CSR state to the session that requested it — "If
+    ///   no context or memory exists of a prior CSRRequest command having been invoked in the
+    ///   same secure session" — so without it one administrator's `AddNOC` consumes another's
+    ///   `CSRRequest`;
+    /// - its **kind**: §11.10.7.6 refuses `CommissioningComplete` "received outside a CASE
+    ///   session (e.g., over Group messaging, or PASE session after AddNOC)";
+    /// - the **accessing fabric**: §8.8.2.3 step b.v makes every fabric-scoped command
+    ///   `UNSUPPORTED_ACCESS` without one, so a node that never sets it commissions and then
+    ///   refuses `CommissioningComplete`;
+    /// - the **peer node id**: §9.10.9.1's "Exactly one of AdminNodeID and AdminPasscodeID
+    ///   SHALL be set, depending on whether the change occurred via a CASE or PASE session";
+    /// - the **attestation challenge**: what `AttestationRequest` signs over (§6.2.3).
+    fn context(&self, session: SessionId, now: Instant) -> InteractionContext<'_> {
+        let mut ctx = InteractionContext::new().at(now).on_session(session);
+        if let Some(kind) = self.kind {
+            ctx = ctx.over(kind);
+        }
+        if let Some(fabric) = self.fabric {
+            ctx = ctx.with_fabric(fabric);
+        }
+        if let Some(challenge) = &self.challenge {
+            ctx = ctx.with_attestation_challenge(challenge);
+        }
+        if let Some(peer) = self.peer.filter(|id| id.kind() == NodeIdKind::Operational) {
+            ctx = ctx.from_peer(peer);
+        }
+        ctx
+    }
 }
 
 impl<
@@ -44,7 +98,8 @@ impl<
     const R: usize,
     const Q: usize,
     const B: usize,
-> Runtime<C, S, X, I, R, Q, B>
+    const P: usize,
+> Runtime<C, S, X, I, R, Q, B, P>
 {
     /// §6.6.6.3 derives the subject from **session metadata**, never from the message: "the id in
     /// a message header is whatever the sender wrote, while the id in a session context is what
@@ -55,7 +110,7 @@ impl<
     fn asker<K, G, H, Ac, Gk, Ev, V, const F: usize>(
         &self,
         device: &Device<'_, C, K, G, H, Ac, Gk, Ev, V, F>,
-        exchange: ExchangeKey,
+        session: SessionId,
         now: Instant,
     ) -> Asker
     where
@@ -67,12 +122,13 @@ impl<
         Ev: EventLog,
         V: ChangeLog,
     {
-        let Some(session) = self.stack.sessions().find(exchange.session) else {
+        let Some(session) = self.stack.sessions().find(session) else {
             return Asker {
                 subject: SubjectDescriptor::unauthenticated(),
                 fabric: None,
                 peer: None,
                 challenge: None,
+                kind: None,
             };
         };
         let pending = device
@@ -86,6 +142,7 @@ impl<
             fabric: Some(session.fabric_index).filter(|i| i.0 != 0),
             peer: Some(session.peer_node_id),
             challenge: Some(session.keys.attestation_challenge.clone()),
+            kind: Some(session.kind),
         }
     }
 
@@ -109,59 +166,46 @@ impl<
         Ev: EventLog,
         V: ChangeLog,
     {
-        let asker = self.asker(device, exchange, now);
-        // Every field here is load-bearing:
-        //
-        // - the **session**: §11.18.6.7 scopes CSR state to the session that requested it — "If
-        //   no context or memory exists of a prior CSRRequest command having been invoked in the
-        //   same secure session" — so without it one administrator's `AddNOC` consumes another's
-        //   `CSRRequest`;
-        // - the **accessing fabric**: §8.8.2.3 step b.v makes every fabric-scoped command
-        //   `UNSUPPORTED_ACCESS` without one, so a node that never sets it commissions and then
-        //   refuses `CommissioningComplete`;
-        // - the **peer node id**: §9.10.9.1's "Exactly one of AdminNodeID and AdminPasscodeID
-        //   SHALL be set, depending on whether the change occurred via a CASE or PASE session";
-        // - the **attestation challenge**: what `AttestationRequest` signs over (§6.2.3).
-        let mut ctx = InteractionContext::new()
-            .at(now)
-            .on_session(exchange.session);
-        if let Some(fabric) = asker.fabric {
-            ctx = ctx.with_fabric(fabric);
-        }
-        if let Some(challenge) = &asker.challenge {
-            ctx = ctx.with_attestation_challenge(challenge);
-        }
-        if let Some(peer) = asker.peer.filter(|id| id.kind() == NodeIdKind::Operational) {
-            ctx = ctx.from_peer(peer);
-        }
+        let asker = self.asker(device, exchange.session, now);
+        let ctx = asker
+            .context(exchange.session, now)
+            .under(self.im.load(asker.fabric));
+        let deferred = core::cell::Cell::new(false);
 
         let access = device.access_control.access(device.node, &asker.subject);
         let server = Server::new(device.node, &access, device.handler, REPORT_LIMIT)
             .with_data_versions(device.versions)
             .with_events(device.events.source());
 
+        // A `StatusResponse` answers a report this node sent, or asks for the next chunk of a
+        // read (§10.2.3), and this exchange's state says which. One that is not a success ends
+        // the series either way.
+        let answered = (op == opcode::STATUS_RESPONSE)
+            .then(|| StatusResponse::decode(body).is_ok_and(|r| r.status == Status::Success));
+        if let Some(succeeded) = answered
+            && let Some(at) = self.im.flights.iter().position(|f| f.exchange == exchange)
+        {
+            let flight = self.im.flights.swap_remove(at);
+            if !succeeded {
+                self.end_subscription(flight.id);
+                return Ok(None);
+            }
+            return self.report_answered(&server, &ctx, flight, now);
+        }
         let interaction = self
             .im
             .interactions
             .get(exchange, now)
             .ok_or(Error::new(ErrorCode::NoSpace))?;
-
-        // A `StatusResponse` is one of three things, and this exchange's state says which: the
-        // client asking for the next chunk of a read (§10.2.3), acknowledging a priming report
-        // (§8.5.2), or closing a series. A non-success status ends the series either way.
-        if op == opcode::STATUS_RESPONSE {
-            let succeeded = StatusResponse::decode(body).is_ok_and(|r| r.status == Status::Success);
-            if !succeeded {
-                interaction.pending_read.clear();
-                interaction.pending_subscribe = None;
-                return Ok(None);
-            }
-            if let Some(pending) = interaction.pending_subscribe.take() {
-                return self.priming_acknowledged(&server, &ctx, exchange, pending, now);
-            }
-            if interaction.pending_read.is_empty() {
-                return Ok(None);
-            }
+        if answered.is_some() && interaction.retry_at.is_some() {
+            return Ok(None);
+        }
+        interaction.retry_at = None;
+        if answered == Some(false) {
+            interaction.pending_read.clear();
+        }
+        if answered.is_some() && interaction.pending_read.is_empty() {
+            return Ok(None);
         }
 
         // The continuation is served from the request this node already has. Copied out, because
@@ -170,12 +214,14 @@ impl<
         let (op, body) = if op == opcode::STATUS_RESPONSE {
             (opcode::READ_REQUEST, &continuation[..])
         } else {
-            // A *new* read starts a new series, whatever was pending on this exchange.
-            if op == opcode::READ_REQUEST {
-                interaction.read_cursor = ReadCursor::START;
-                interaction.pending_read.clear();
-            }
+            // A *new* request starts afresh, whatever was pending on this exchange.
+            interaction.read_cursor = ReadCursor::START;
+            interaction.pending_read.clear();
             (op, body)
+        };
+        let ctx = InteractionContext {
+            deferral: may_wait(op, body).then_some(&deferred),
+            ..ctx
         };
         let request = Request {
             opcode: op,
@@ -192,6 +238,10 @@ impl<
             &mut self.buf.scratch,
             &mut self.buf.payload,
         )?;
+        if deferred.get() && interaction.pending_read.extend_from_slice(body).is_ok() {
+            interaction.retry_at = Some(now.saturating_add(COMMAND_RETRY));
+            return Ok(None);
+        }
         match served {
             Served::Reply {
                 opcode: reply,
@@ -238,6 +288,17 @@ impl<
                     subscribe.min_interval_floor_s,
                     subscribe.max_interval_ceiling_s,
                 );
+                // §8.5.2: "The EventFilters and DataVersionFilters fields in the Subscribe Request
+                // are one time parameters for the priming of the subscription." The event
+                // filters say where its bookmark starts. The data version filters go into the
+                // first priming message's context and are not kept: should it take another, a
+                // cluster the subscriber already holds is sent again, which costs a few octets.
+                let mut priming = ctx;
+                priming.fabric_filtered = subscribe.fabric_filtered;
+                priming.data_version_filters = subscribe.data_version_filters_raw();
+                priming.event_filters = subscribe.event_filters_raw();
+                let min_event_number = server.event_floor(&priming);
+                priming.event_filters = None;
                 let new = NewSubscription {
                     session: Some(exchange.session),
                     fabric_index: asker.fabric,
@@ -248,7 +309,7 @@ impl<
                     max_interval_s,
                     paths: &paths,
                     event_paths: &event_paths,
-                    min_event_number: 0,
+                    min_event_number,
                 };
                 let id = match self.im.subscriptions.subscribe(&new, now) {
                     Ok(id) => id,
@@ -260,73 +321,128 @@ impl<
                 // §8.5.3.4: the priming report carries "all the attribute and event data that the
                 // subscription requested", not a delta — so the subscription starts re-primed.
                 subscription.reprime();
-                // §8.5.2: "The EventFilters and DataVersionFilters fields in the Subscribe Request
-                // are one time parameters for the priming of the subscription." One time — so they
-                // go into this report's context and are *not* stored on the subscription.
-                let mut priming = ctx;
-                if let Some(filters) = subscribe.data_version_filters_raw() {
-                    priming = priming.with_data_version_filters(filters);
-                }
-                if let Some(filters) = subscribe.event_filters_raw() {
-                    priming = priming.with_event_filters(filters);
-                }
-                let (bytes, outcome) = server.report_chunk(
+                let primed = server.report_chunk(
                     subscription,
                     ReportReason::Data,
                     &priming,
                     &mut self.buf.scratch,
                     &mut self.buf.payload,
-                )?;
-                let len = bytes.len();
-                if let Some(interaction) = self.im.interactions.get(exchange, now) {
-                    interaction.pending_subscribe = Some(PendingSubscribe {
-                        id,
-                        max_interval_s,
-                        more_chunks: outcome.truncated,
-                    });
-                }
+                );
+                let (len, more) = match primed {
+                    Ok((bytes, outcome)) => (bytes.len(), outcome.truncated),
+                    Err(e) => {
+                        self.im.subscriptions.remove(id);
+                        return Err(e);
+                    }
+                };
+                let _ = self.im.flights.push(Flight {
+                    id,
+                    exchange,
+                    begun: now,
+                    more,
+                    answered: true,
+                    grant: Some(max_interval_s),
+                });
                 self.notify(Notice::Subscribed { id, max_interval_s });
                 Ok(Some((opcode::REPORT_DATA, len)))
             }
         }
     }
 
-    /// The subscriber acknowledged a priming chunk: send the next, or the grant.
-    fn priming_acknowledged<A: crate::im::AccessControl, H: ClusterHandler>(
+    /// The subscriber has a message of a report: send the next, or finish.
+    fn report_answered<A: crate::im::AccessControl, H: ClusterHandler>(
         &mut self,
         server: &Server<'_, A, H>,
         ctx: &InteractionContext<'_>,
-        exchange: ExchangeKey,
-        pending: PendingSubscribe,
+        flight: Flight,
         now: Instant,
     ) -> Result<Option<(u8, usize)>> {
-        let Some(subscription) = self.im.subscriptions.find_mut(pending.id) else {
+        let Some(subscription) = self.im.subscriptions.find_mut(flight.id) else {
             return Ok(None);
         };
-        if pending.more_chunks {
-            let (bytes, outcome) = server.report_chunk(
+        if flight.more {
+            let mut ctx = *ctx;
+            ctx.fabric_filtered = subscription.fabric_filtered;
+            let next = server.report_chunk(
                 subscription,
                 ReportReason::Data,
-                ctx,
+                &ctx,
                 &mut self.buf.scratch,
                 &mut self.buf.payload,
-            )?;
-            let len = bytes.len();
-            if let Some(interaction) = self.im.interactions.get(exchange, now) {
-                interaction.pending_subscribe = Some(PendingSubscribe {
-                    more_chunks: outcome.truncated,
-                    ..pending
-                });
-            }
-            return Ok(Some((opcode::REPORT_DATA, len)));
+            );
+            return match next {
+                Ok((bytes, outcome)) => {
+                    let len = bytes.len();
+                    let _ = self.im.flights.push(Flight {
+                        more: outcome.truncated,
+                        ..flight
+                    });
+                    Ok(Some((opcode::REPORT_DATA, len)))
+                }
+                Err(e) => {
+                    self.report_lost(flight);
+                    Err(e)
+                }
+            };
         }
-        // Reported as of now: the next report is measured from the grant.
+        let Some(max_interval_s) = flight.grant else {
+            subscription.reported(flight.begun);
+            return Ok(None);
+        };
+        // §8.5.3.4: the intervals take effect "upon subscription activation", which is now.
         subscription.reported(now);
-        let len = SubscribeResponse::new(pending.id, pending.max_interval_s)
+        let len = SubscribeResponse::new(flight.id, max_interval_s)
             .encode(&mut self.buf.payload)?
             .len();
-        self.notify(Notice::Granted { id: pending.id });
+        self.im.established = self.im.established.saturating_add(1);
+        self.notify(Notice::Granted { id: flight.id });
         Ok(Some((opcode::SUBSCRIBE_RESPONSE, len)))
+    }
+
+    /// An acknowledgement arrived, which is all the answer an empty report asks for.
+    pub(super) fn empty_report_delivered(&mut self, exchange: ExchangeKey) {
+        if self.stack.is_awaiting_ack(exchange) {
+            return;
+        }
+        let delivered = |f: &Flight| f.exchange == exchange && !f.answered;
+        if let Some(at) = self.im.flights.iter().position(delivered) {
+            let flight = self.im.flights.swap_remove(at);
+            if let Some(subscription) = self.im.subscriptions.find_mut(flight.id) {
+                subscription.reported(flight.begun);
+            }
+        }
+    }
+
+    /// Finds the reports whose exchange has been closed under them: given up on by MRP, or
+    /// acknowledged and then never answered.
+    pub(super) fn lost_reports(&mut self) {
+        while let Some(at) = self
+            .im
+            .flights
+            .iter()
+            .position(|f| self.stack.exchanges().find(f.exchange).is_none())
+        {
+            let flight = self.im.flights.swap_remove(at);
+            self.report_lost(flight);
+        }
+    }
+
+    fn report_lost(&mut self, flight: Flight) {
+        let gone = match self.im.subscriptions.find_mut(flight.id) {
+            // A subscription that was never granted is not one.
+            Some(_) if flight.grant.is_some() => true,
+            Some(subscription) => subscription.undelivered(),
+            None => return,
+        };
+        if gone {
+            self.end_subscription(flight.id);
+        }
+    }
+
+    fn end_subscription(&mut self, id: u32) {
+        self.im.subscriptions.remove(id);
+        self.im.backoff.retain(|(of, _)| *of != id);
+        self.notify(Notice::SubscriptionEnded { id });
     }
 
     /// §4.16.3: a group datagram belongs to no session, so `Messaging` hands it back rather than
@@ -380,7 +496,7 @@ impl<
                         group: Some(context.group),
                         ..TestEvent::new(GroupcastTestResultEnum::MessageReplay)
                     });
-                    self.audit(device, now);
+                    self.turn(device, now);
                 }
                 return;
             }
@@ -392,22 +508,36 @@ impl<
                     _ => GroupcastTestResultEnum::GeneralError,
                 }));
                 self.notify(Notice::Dropped(e));
-                self.audit(device, now);
+                self.turn(device, now);
                 return;
             }
         };
         if message.protocol.protocol != ProtocolId::INTERACTION_MODEL {
             return;
         }
+        self.im.received = self.im.received.saturating_add(1);
         let group = message.context.group;
         let subject = SubjectDescriptor::group(message.context.fabric_index, group);
         let access = device.access_control.access(device.node, &subject);
+        let fabric = message.context.fabric_index;
+        let member = |group, endpoint| {
+            let mut found = false;
+            let mut look = |f, g, e| found |= f == fabric && g == group && e == endpoint;
+            if let Some(groups) = device.memberships {
+                groups.memberships(&mut look);
+            }
+            if let Some(groupcast) = device.groupcast {
+                groupcast.memberships(&mut look);
+            }
+            found
+        };
         let server = Server::new(device.node, &access, device.handler, REPORT_LIMIT)
             .with_data_versions(device.versions)
-            .with_events(device.events.source());
+            .with_events(device.events.source())
+            .with_groups(&member);
         let ctx = InteractionContext::new()
             .at(now)
-            .with_fabric(message.context.fabric_index)
+            .with_fabric(fabric)
             .with_group(group);
         let request = Request {
             opcode: message.protocol.opcode,
@@ -471,11 +601,9 @@ impl<
     ///
     /// A subscription reports when something it covers changed and `MinInterval` has passed, or
     /// when `MaxInterval` is about to — the keep-alive that stops a quiet node being declared
-    /// dead. It does not report while its own priming report is still going out: §8.5.2 makes it
-    /// active only once the `SubscribeResponse` has been sent, and a report before that clears
-    /// the re-prime flag mid-series, so the subscriber is left holding whatever the first chunk
-    /// happened to contain. And it does not report while its last report is unacknowledged:
-    /// MRP owns delivery, and a second exchange per tick is how a node fills its exchange table.
+    /// dead. It does not report while one of its reports is on its way, the priming one included:
+    /// §8.5.2 makes it active only once the `SubscribeResponse` has been sent, and a second
+    /// exchange per tick is how a node fills its exchange table.
     pub(super) fn reports<K, G, H, Ac, Gk, Ev, V, const F: usize>(
         &mut self,
         device: &Device<'_, C, K, G, H, Ac, Gk, Ev, V, F>,
@@ -495,14 +623,13 @@ impl<
             .subscriptions
             .due(now)
             .filter(|(s, _)| {
-                !self.im.interactions.priming(s.id)
-                    && !self.im.reporting.iter().any(|(id, _)| *id == s.id)
+                !self.im.flights.iter().any(|f| f.id == s.id)
                     && !self.im.backoff.iter().any(|(id, _)| *id == s.id)
             })
             .map(|(s, reason)| (s.id, reason))
             .collect();
         for (id, reason) in due {
-            if self.im.reporting.is_full() {
+            if self.im.flights.is_full() {
                 break;
             }
             if let Err(error) = self.report(device, id, reason, now) {
@@ -528,63 +655,82 @@ impl<
         Ev: EventLog,
         V: ChangeLog,
     {
-        let Some(subscription) = self.im.subscriptions.find_mut(id) else {
-            return Ok(());
-        };
-        let session = subscription
-            .session
+        let session = self
+            .im
+            .subscriptions
+            .find(id)
+            .and_then(|s| s.session)
             .ok_or(Error::new(ErrorCode::NoSession))?;
-        // §6.6.6.3 again: a report is served to the *subscriber*, so it is filtered by the
-        // subscriber's standing, which the subscription recorded when CASE proved it.
-        let subject = match (subscription.fabric_index, subscription.peer_node_id) {
-            (Some(fabric), Some(node)) if node.kind() == NodeIdKind::Operational => {
-                SubjectDescriptor::case(fabric, node)
-            }
-            _ => match self.stack.sessions().find(session) {
-                Some(s) => SubjectDescriptor::from_session(s, None),
-                None => SubjectDescriptor::unauthenticated(),
-            },
-        };
-        let access = device.access_control.access(device.node, &subject);
+        // §6.6.6.3 again: a report is served to the *subscriber*, with the standing its session
+        // proved, CASE Authenticated Tags included.
+        let asker = self.asker(device, session, now);
+        let access = device.access_control.access(device.node, &asker.subject);
         let server = Server::new(device.node, &access, device.handler, REPORT_LIMIT)
             .with_data_versions(device.versions)
             .with_events(device.events.source());
-        let mut ctx = InteractionContext::new().at(now).on_session(session);
-        if let Some(fabric) = subscription.fabric_index {
-            ctx = ctx.with_fabric(fabric);
-        }
-        let len = server
+        let load = self.im.load(asker.fabric);
+        let Some(subscription) = self.im.subscriptions.find_mut(id) else {
+            return Ok(());
+        };
+        let mut ctx = asker.context(session, now).under(load);
+        // §8.5.3: "The FabricFiltered parameter from the Subscribe Request SHALL remain in
+        // effect for all data reported".
+        ctx.fabric_filtered = subscription.fabric_filtered;
+        let built = server
             .report_chunk(
                 subscription,
                 reason,
                 &ctx,
                 &mut self.buf.scratch,
                 &mut self.buf.payload,
-            )?
-            .0
-            .len();
+            )
+            .map(|(bytes, outcome)| (bytes.len(), outcome.truncated));
+        let sent = built.and_then(|(len, more)| {
+            let exchange = self.send_report(session, len, random(device), now)?;
+            Ok((exchange, more))
+        });
+        match sent {
+            Ok((exchange, more)) => {
+                let _ = self.im.flights.push(Flight {
+                    id,
+                    exchange,
+                    begun: now,
+                    more,
+                    answered: matches!(reason, ReportReason::Data),
+                    grant: None,
+                });
+                Ok(())
+            }
+            Err(e) => {
+                // Nothing went out, so what the report covered is still owed.
+                if let Some(subscription) = self.im.subscriptions.find_mut(id) {
+                    subscription.withdraw();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Sends the report in the payload buffer on an exchange of its own.
+    fn send_report(
+        &mut self,
+        session: SessionId,
+        len: usize,
+        randomness: u32,
+        now: Instant,
+    ) -> Result<ExchangeKey> {
         let exchange = self
             .stack
             .open(session, ProtocolId::INTERACTION_MODEL, now)?;
-        let randomness = device.credentials.rng.borrow().next_u32().unwrap_or(0);
         let before = self.outbox.len();
-        if let Err(e) = self.frame(exchange, opcode::REPORT_DATA, len, randomness, now) {
-            // Nothing went out, so nothing is owed on this exchange — and the subscription is
-            // *not* marked reported, or the change that prompted this would be forgotten.
-            self.stack.close(exchange);
-            return Err(e);
+        let sent = self.frame(exchange, opcode::REPORT_DATA, len, true, randomness, now);
+        if sent.is_ok() && self.outbox.len() > before {
+            return Ok(exchange);
         }
-        if self.outbox.len() == before {
-            self.stack.close(exchange);
-            self.resend.forget(exchange);
-            return Err(Error::new(ErrorCode::NoSpace));
-        }
-        let _ = self.im.reporting.push((id, exchange));
-        if let Some(subscription) = self.im.subscriptions.find_mut(id) {
-            // Reported as far as this node is concerned: MRP owns delivery from here.
-            subscription.reported(now);
-        }
-        Ok(())
+        self.stack.close(exchange);
+        self.resend.forget(exchange);
+        sent?;
+        Err(Error::new(ErrorCode::NoSpace))
     }
 }
 

@@ -145,6 +145,5 @@ pre code { background: none; border: 0; padding: 0; }
 
 // The landing page's questions: closed by default, one line each until opened.
 .faq { padding-block: 2rem; }
-.faq details { border-bottom: 1px solid var(--border); padding-block: .75rem; }
-.faq summary { cursor: pointer; font-weight: 600; }
-.faq details p { color: var(--fg-muted); margin: .5rem 0 0; max-width: 70ch; }
+.faq h3 { margin: 1.5rem 0 0; font-size: 1rem; }
+.faq p { color: var(--fg-muted); margin: .5rem 0 0; max-width: 70ch; }

@@ -20,7 +20,7 @@ pub const SYNC_REQ_JITTER_MS: u32 = 500;
 
 /// §4.18.5: how long a synchronisation exchange may stay open. On expiry "any message waiting
 /// on synchronization associated with the exchange SHALL be discarded".
-pub const SYNC_TIMEOUT_MS: u32 = 2000;
+pub const SYNC_TIMEOUT_MS: u32 = 400;
 
 /// `MsgCounterSyncReq` (§4.18.3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

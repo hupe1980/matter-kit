@@ -1,73 +1,42 @@
 +++
 title = "Controllers"
-description = "Commissioning a device from this crate: the certificate authority, the §5.5 flow, and a client that watches what it commissioned."
+description = "Write a Matter controller in Rust: issue certificates, commission devices, verify attestation, watch subscriptions, serve OTA updates and share state between threads."
 weight = 7
+
+[extra]
+seo_title = "Write a Matter controller or commissioner in Rust"
 +++
 
-A controller is the other half of Matter. A device answers; a controller decides what to ask,
-and before it can ask anything it has to put the device on a fabric — which means issuing it an
-identity, checking the one it already has, and getting both onto the device inside a fail-safe
-window.
+matter-kit has the parts of a controller: a certificate authority, the commissioning sequence, and
+the client side of the interaction model. They do no I/O, so you connect them to your sockets and
+storage.
+[`tests/commissioner.rs`](https://github.com/hupe1980/matter-kit/blob/main/tests/commissioner.rs) is
+a complete run against a device.
 
-Four pieces, and each is the counterpart of something on the device side:
-
-| Controller | Device |
+| Part | Does |
 |---|---|
-| `ca::CertAuthority` | `clusters::operational_credentials` |
-| `commissioning::commissioner::Commissioner` | `clusters::general_commissioning` + the above |
-| `im::client` | `im::server` + `im::subscription` |
-| `attestation::factory` | the DAC a factory burned in |
+| `ca::CertAuthority` | Issues root, intermediate and node certificates |
+| `commissioning::commissioner::Commissioner` | Says what to send next while commissioning |
+| `im::client` | Puts chunked answers together and watches subscriptions |
+| `attestation` | Checks that a device is genuine |
 
-They were written from §5.5, §6.5 and §11.18 separately from the device halves, which is what
-makes `tests/commissioner.rs` worth having: it runs one against the other, and the places the
-two readings disagree are the places a bug lives.
-
-## The fabric's certificate authority
-
-Every Matter fabric is rooted in one self-signed certificate, and §6.4.5.3 is blunt about what
-its authority rests on:
-
-> Trust in the Root CA is established by provenance, not by the self-signature.
-
-So a root is trusted because a commissioner installed it. The CA's real work is the other two
-certificates:
+## How do I create a fabric?
 
 ```rust,ignore
-use matter_kit::ca::{CertAuthority, Identity, Validity};
-
 let ca = CertAuthority::new(root_key, 0xCAFE).for_fabric(fabric_id);
-let mut buf = [0u8; matter_kit::cert::CERT_TLV_MAX];
 let root = ca.self_signed_root(&keys, &mut buf, Validity::years(now, 10))?;
-
-let mut buf = [0u8; matter_kit::cert::CERT_TLV_MAX];
-let noc = ca.issue_noc(&keys, &mut buf, &identity, &device_key, Validity::years(now, 1))?;
 ```
 
-**The subject is the authority's to choose.** §11.18 gives the device's half: it generates a key
-and signs a CSR. The CSR carries a public key and nothing else the CA is obliged to believe —
-the commissioner decides the node id, the fabric id and the CATs. A CA that echoed a subject the
-device proposed would let a device name itself, and a device that can name itself can name
-itself as somebody else.
+Keep three things: the root key, the fabric id, and the **identity protection key**, 16 random
+octets that every node of the fabric gets. Without that key you cannot reach your devices.
 
-Nothing here takes a private key. `CertAuthority` holds a `KeyHandle` and signs through the
-`KeyStore`, so a deployment with the fabric root in a secure element runs the same code as one
-with it in RAM — and the first is the one that matters, because this key *is* the fabric.
+The key stays in the `KeyStore`, which can be a secure element.
 
-`CertAuthority::intermediate` builds an ICAC's authority. §6.4.5.1 permits exactly one level —
-"an Intermediate Certificate Authority whose ICA certificate is directly issued by such a Root
-CA" — so an intermediate may issue NOCs and nothing else, and asking it for another ICAC is an
-error rather than a longer chain.
-
-## The commissioning flow
-
-§5.5 lists seventeen steps for the initial phase and four for the setup phase. `Commissioner`
-is that sequence as a state machine: it says what to send and takes what comes back, and the
-caller keeps the sockets, the clock and the keys.
+## How do I commission a device?
 
 ```rust,ignore
-use matter_kit::commissioning::commissioner::{Commissioner, Plan, Stage, Step};
-
-let mut commissioner = Commissioner::new(plan, challenge, attestation_nonce, csr_nonce);
+let plan = Plan::new(identity, my_node_id, my_vendor_id, validity, fabric_ipk);
+let mut commissioner = Commissioner::new(plan, &trust, challenge, attestation_nonce, csr_nonce);
 loop {
     let step = match commissioner.stage() {
         Stage::AddTrustedRoot => commissioner.add_root(&ca, &keys)?,
@@ -79,125 +48,72 @@ loop {
             let response = send(cluster, command, fields).await?;
             commissioner.on_response(response.as_deref())?;
         }
-        Step::Operational { node_id } => { /* network, discovery, CASE */ }
+        Step::Read { cluster, attributes, .. } => {
+            let (vendor, product) = read(cluster, attributes).await?;
+            commissioner.on_product(vendor, product)?;
+        }
+        Step::AttestationFailed(reason) => {
+            if !ask_the_user(reason) { break }   // the fail-safe undoes the rest
+            commissioner.accept_unattested()?;
+        }
+        Step::Operational { node_id } => {
+            /* send network credentials, find the node, open CASE */
+            commissioner.on_operational()?;
+        }
         Step::Done => break,
     }
 }
 ```
 
-The order is not a convenience. Every step depends on one before it, and several of the
-dependencies are security properties rather than data flow:
+## Which devices are trusted?
 
-- **The fail-safe is armed first** (§5.5 step 7), because everything after it is undone if the
-  commissioner walks away. A device that took a NOC with no fail-safe armed would keep a fabric
-  nobody finished joining.
-- **Attestation comes before the CSR** (steps 10–11), because the CSR is signed by the *same*
-  DAC key the attestation proved possession of. Asking for a CSR first would mean verifying a
-  signature against a key nothing had vouched for.
-- **The root goes in before the NOC**, and in the same fail-safe period (§11.18.6.8), or the
-  device is asked to trust a chain whose anchor it does not have.
-
-`Stage::Operational` is a deliberate pause. §5.5 steps 14–16 — the ACL, the Wi-Fi credentials,
-the Thread dataset — are the caller's, because none of them is derivable: a commissioner that
-guessed an SSID would be guessing about somebody's house.
-
-### Attestation is reported, not enforced
-
-§5.5 step 10 is explicit that failing §6.2.3 is not automatically fatal:
-
-> the Commissioner MAY choose to either continue to the Commissioning, or terminate it,
-> depending on implementation-dependent policies
-
-and SHOULD warn the user. So `Commissioner` checks the signature and the nonce, and
-`verify_attestation_against` checks the chain against a PAA *the commissioner* trusts — a device
-supplying its own would be attesting to itself — and both report an `Attestation` rather than
-ending the flow. The policy is the caller's, which is where the specification puts it.
-
-A development device with an uncertified PAA is a case §5.5 explicitly wants commissionable,
-with a warning.
-
-## A development attestation chain
-
-You cannot bring a device up without a DAC, and you cannot get a real one before certification.
-`attestation::factory` builds the development counterpart:
-
-```text
-PAA  self-signed, CA, path length 1      "Matter Development PAA"
- └── PAI  CA, path length 0, Mvid        "Matter Development PAI, Mvid:FFF1"
-      └── DAC  not a CA, Mvid + Mpid     "Matter Development DAC, Mvid:FFF1 Mpid:8000"
-```
-
-`0xFFF1`–`0xFFF4` are the vendor ids the CSA reserves for exactly this, and the builder refuses
-anything else: a development chain claiming a real vendor's id is a forgery however
-well-intentioned, and §6.2.2 gives a commissioner no way to tell the two apart except the id.
-
-The VID and PID go in the Common Name, which is §6.2.2.2's *fallback* form — uppercase
-hexadecimal, exactly four characters. §6.2.2.2's own example calls `Mvid:fff1` invalid, so a
-factory that wrote lowercase would produce certificates its own verifier rejects.
-
-## Watching what you commissioned
-
-The client half of the interaction model is in `im::client`. Chunk reassembly was already there;
-what a controller adds is the twin of a subscription.
+You decide with a `TrustStore`. `TrustAnchors` is one made of slices:
 
 ```rust,ignore
-use matter_kit::im::client::Subscription;
-use matter_kit::im::encode_subscribe_request;
-
-let request = encode_subscribe_request(&mut buf, paths, [], 5, 60, true, true)?;
-// ...and when the SubscribeResponse comes back:
-let mut held = Subscription::new(&response, now);
+let trust = TrustAnchors {
+    paas: &[paa_der],                                          // accepted roots
+    declaration_signers: &[(signer_key_id, signer_public_key)], // who may certify
+    development: false,
+};
 ```
 
-**The publisher chooses the interval.** §8.5.3.2 lets the server answer with a `MaxInterval` that
-is not the ceiling that was asked for, so `Subscription` records what it was *told*. A subscriber
-that assumed otherwise would declare a live subscription dead, tear it down and build another,
-for ever — on a battery device, until the battery ran out.
+A device that fails stops at `Step::AttestationFailed`, before it gets a certificate. The crate does
+not download roots or revocation lists from the Distributed Compliance Ledger. To refuse revoked
+devices, implement `TrustStore::is_revoked` with a list of your own.
 
-**A keep-alive is proof of life.** §8.5.3: when nothing has changed by the maximum interval "the
-publisher SHALL send an empty ReportData message", and its only job is to say the subscription is
-still there. A subscriber that counted only *data* reports would tear down every subscription to
-a device that simply is not changing, which is most devices, most of the time.
+For development devices, trust their own root and
+`attestation::factory::EXAMPLE_DECLARATION_SIGNER`, and set `development`.
 
-**And the deadline is not exact.** §8.5.4 says a subscriber "SHALL consider the subscription to
-have expired" without saying when to start counting past the interval. Timing out at exactly
-`MaxInterval` would tear down a working subscription on the first MRP retransmission, and over a
-sleepy Thread network the first retransmission is not unusual.
+## How do I create development certificates?
 
-## Fabric Synchronization and OTA
+`attestation::factory::DevelopmentAttestation` makes the chain and the Certification Declaration in
+one call. It accepts only the test vendor ids `0xFFF1` to `0xFFF4`.
 
-Two ecosystems, and a householder with a light in one that they want in the other. The usual
-answer is to commission it twice. `clusters::commissioner_control` (§11.26) is the other answer:
-the ecosystems arrange it between themselves, and the *roles reverse* — the server of the cluster
-ends up as the commissioner and the client opens the window.
+## How do I know that a subscription is alive?
 
-The flow is deliberately three steps with a pause:
+```rust,ignore
+let mut held = Subscription::new(&response, now);
+held.heard(&report, now);          // for every report, empty ones too
+if held.is_expired(now) { /* subscribe again */ }
+```
 
-> This is required to be a separate step in order to provide the server time for interacting with
-> a user before informing the client that the CommissionNode operation may be successful.
+The device chooses the interval, so `Subscription` uses the one in its answer. It allows some extra
+time for retransmissions.
 
-So `RequestCommissioningApproval` always answers `SUCCESS` — it is a question — and the real
-answer arrives later as a `CommissioningRequestResult` event. Both commands are CASE-only,
-because the whole flow turns on matching a later `CommissionNode` to the *same node on the same
-fabric*.
+## How do I update firmware?
 
-`clusters::ota_provider` (§11.20.6) hands out firmware. A `QueryImageResponse` carries a URI, not
-bytes — the transfer itself is BDX, which arrives with M6 — and `DelayedActionTime` is the whole
-flow-control mechanism: it is how a provider stops a hundred devices downloading, or rebooting,
-at the same moment.
+`clusters::ota_provider` answers a device's question for a new image with a link and a time.
+[BDX](@/docs/large-data.md) carries the image. Use the delay in the answer to keep many devices from
+downloading at once.
 
 ## Threads
 
-The core is single-threaded by construction: one event loop, one `RefCell` per piece of state, no
-atomics an MCU would have to pay for. A controller on a multi-threaded runtime is not, and the
-`sync-mutex` feature is the seam — `sync::Shared<T>` is a `RefCell` without it and a
-`std::sync::RwLock` with it. An `RwLock` rather than a `Mutex` so that both builds obey the same
-rule: any number of shared borrows at once, or one exclusive borrow. Code that compiled under
-one and deadlocked under the other would make the feature a behavioural change rather than a
-threading one.
+State is held in `sync::Shared`. By default that is a `RefCell`; with the `sync-mutex` feature it is an
+`RwLock`, so that it can be shared between threads.
 
-The rule that comes with it is not optional: **never hold a borrow across an `await`.** Take it,
-use it, drop it before the next suspension point. A second *exclusive* borrow while one is live
-panics at the mistake with a `RefCell` and deadlocks somewhere else with an `RwLock`, which is
-why the device clusters keep their `RefCell`s — a device is single-threaded anyway, and the
-single-threaded build is the one that finds the bug.
+Never hold a borrow across an `await`.
+
+## Sharing devices with another ecosystem
+
+`clusters::commissioner_control` serves Fabric Synchronization (§11.26): another controller asks for
+approval, the user decides, and the device is commissioned into both fabrics.

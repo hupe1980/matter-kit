@@ -50,8 +50,8 @@ use heapless::Vec;
 
 use crate::config::{AssertValid, Config};
 use crate::error::{Error, ErrorCode};
-use crate::im::path::{AttributePath, EventPath};
-use crate::im::{ClusterId, EndpointId};
+use crate::im::path::{AttributePath, EventPath, WildcardPathFlags};
+use crate::im::{AttributeId, ClusterId, EndpointId};
 use crate::msg::{FabricIndex, NodeId, SessionId};
 use crate::platform::{Duration, Instant};
 
@@ -104,7 +104,40 @@ impl SubscriptionPolicy {
     }
 }
 
-/// One attribute path that has changed since the last report.
+/// What a changed path needs to say, in a third of an [`AttributePath`]: a node has thirty of these
+/// sets with the defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Changed {
+    endpoint: Option<EndpointId>,
+    cluster: Option<ClusterId>,
+    attribute: Option<AttributeId>,
+    flags: WildcardPathFlags,
+}
+
+impl From<AttributePath> for Changed {
+    fn from(path: AttributePath) -> Self {
+        Self {
+            endpoint: path.endpoint,
+            cluster: path.cluster,
+            attribute: path.attribute,
+            flags: path.wildcard_path_flags.unwrap_or_default(),
+        }
+    }
+}
+
+impl From<Changed> for AttributePath {
+    fn from(changed: Changed) -> Self {
+        Self {
+            endpoint: changed.endpoint,
+            cluster: changed.cluster,
+            attribute: changed.attribute,
+            wildcard_path_flags: (!changed.flags.is_empty()).then_some(changed.flags),
+            ..Self::default()
+        }
+    }
+}
+
+/// The attribute paths that have changed since the last report.
 ///
 /// A fixed-capacity set, because a subscription's report must be bounded and a device cannot
 /// allocate. When it fills, the subscription stops tracking individual paths and re-primes on
@@ -112,7 +145,7 @@ impl SubscriptionPolicy {
 /// subscription".
 #[derive(Debug, Clone)]
 pub struct DirtySet<const N: usize> {
-    paths: Vec<AttributePath, N>,
+    paths: Vec<Changed, N>,
     /// Whether so much changed that the next report has to carry everything.
     overflowed: bool,
 }
@@ -139,6 +172,7 @@ impl<const N: usize> DirtySet<N> {
     /// with its latest value — §8.5 asks for "the attribute data that has changed", not a
     /// history of it.
     pub fn insert(&mut self, path: AttributePath) {
+        let path = Changed::from(path);
         if self.overflowed || self.paths.contains(&path) {
             return;
         }
@@ -151,10 +185,9 @@ impl<const N: usize> DirtySet<N> {
         }
     }
 
-    /// The changed paths, or empty when the set has overflowed.
-    #[must_use]
-    pub fn paths(&self) -> &[AttributePath] {
-        &self.paths
+    /// The changed paths, or none when the set has overflowed.
+    pub fn paths(&self) -> impl ExactSizeIterator<Item = AttributePath> + '_ {
+        self.paths.iter().copied().map(AttributePath::from)
     }
 
     /// Whether anything has changed.
@@ -236,8 +269,19 @@ pub struct Subscription<const P: usize> {
     /// Separate from the attribute paths because they behave differently: an attribute change
     /// dirties a set that a report drains, while an event is *queued* and delivered in order.
     pub event_paths: Vec<EventPath, P>,
-    /// What has changed since.
+    /// What has changed since the report being sent was begun, or since the last one.
     pub dirty: DirtySet<DIRTY_PATHS>,
+    /// What the report being sent covers, until the subscriber has acknowledged all of it.
+    ///
+    /// Apart from `dirty`, because a report is a series that takes time, and what changes
+    /// meanwhile belongs in the next one.
+    sending: DirtySet<DIRTY_PATHS>,
+    /// Whether an event this subscription covers has been queued and not yet reported, urgent or
+    /// not. §8.5: "queued events SHALL be delivered in a Report transaction generated at the
+    /// maximum interval".
+    events_waiting: bool,
+    /// How many reports in a row went unanswered.
+    failures: u8,
     /// The event number the next report starts from.
     ///
     /// §8.5.3.4: "Subsequent ReportData actions, as part of the subscription, SHALL include
@@ -298,6 +342,45 @@ impl<const P: usize> Subscription<P> {
         self.cursor = crate::im::server::ReadCursor::START;
     }
 
+    /// Starts a report: what has changed so far is what it covers.
+    pub(crate) fn begin(&mut self) {
+        // One that was begun and never confirmed is still owed.
+        self.withdraw();
+        self.sending = core::mem::take(&mut self.dirty);
+        self.urgent = false;
+        self.events_waiting = false;
+    }
+
+    /// Takes back a report that did not arrive: what it carried is due again.
+    ///
+    /// §8.5 has the publisher "re-synchronize the subscription in the next Report Data
+    /// transaction by ... Including all deltas since the last successful Report Data
+    /// transaction".
+    pub(crate) fn withdraw(&mut self) {
+        let lost = core::mem::take(&mut self.sending);
+        if lost.must_reprime() {
+            self.dirty.reprime();
+        }
+        for path in lost.paths() {
+            self.dirty.insert(path);
+        }
+        // The bookmark has not moved, so the events it carried are still ahead of it.
+        self.events_waiting |= self.reported_through > self.next_event_number;
+        self.reported_through = 0;
+        self.cursor = crate::im::server::ReadCursor::START;
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    /// Records that a report was never answered. Returns whether to give the subscriber up.
+    ///
+    /// Once is a bad moment on the network. Twice in a row, each after every retransmission, is
+    /// a subscriber that has gone, and its subscription holds a place a live one could have.
+    pub(crate) fn undelivered(&mut self) -> bool {
+        self.withdraw();
+        self.failures = self.failures.saturating_add(1);
+        self.failures >= 2
+    }
+
     /// The paths this subscription's next report draws from, and where it is up to.
     ///
     /// One call, because the two are a matched pair: the cursor indexes *this* list, and
@@ -305,14 +388,14 @@ impl<const P: usize> Subscription<P> {
     pub(crate) fn report_source(
         &mut self,
     ) -> (
-        &[AttributePath],
+        impl Iterator<Item = AttributePath> + '_,
         &[EventPath],
         u64,
         &mut crate::im::server::ReadCursor,
     ) {
         let Self {
             paths,
-            dirty,
+            sending,
             cursor,
             event_paths,
             next_event_number,
@@ -320,11 +403,12 @@ impl<const P: usize> Subscription<P> {
         } = self;
         // §8.5.3.4: a re-primed subscription reports everything it subscribed to; otherwise
         // it reports only what changed.
-        let source = if dirty.must_reprime() {
-            paths.as_slice()
+        let all = if sending.must_reprime() {
+            paths.len()
         } else {
-            dirty.paths()
+            0
         };
+        let source = paths.iter().copied().take(all).chain(sending.paths());
         (source, event_paths.as_slice(), *next_event_number, cursor)
     }
 
@@ -363,7 +447,7 @@ impl<const P: usize> Subscription<P> {
         if now >= self.latest_report() {
             // The keep-alive deadline binds even when nothing changed — and when something
             // did, this is still a data report.
-            return Some(if self.has_pending() {
+            return Some(if self.has_pending() || self.events_waiting {
                 ReportReason::Data
             } else {
                 ReportReason::KeepAlive
@@ -389,7 +473,9 @@ impl<const P: usize> Subscription<P> {
         }
     }
 
-    /// Records that a report went out, resetting both timers and everything pending.
+    /// Records that the subscriber has the whole of the report begun last, and that it was sent
+    /// at `now`, which is what both intervals run from. What changed since it was begun is
+    /// still owed.
     ///
     /// The event bookmark comes from the report the server built, not from the caller.
     /// [`Server::report_chunk`](crate::im::Server::report_chunk) leaves
@@ -403,11 +489,11 @@ impl<const P: usize> Subscription<P> {
     /// history on every report, for the life of the subscription.
     pub fn reported(&mut self, now: Instant) {
         self.last_report = now;
-        self.dirty.clear();
+        self.sending.clear();
+        self.failures = 0;
         // The next report is a new series over a different path list, so it starts at the
         // beginning rather than wherever this one ended.
         self.cursor = crate::im::server::ReadCursor::START;
-        self.urgent = false;
         self.next_event_number = self.next_event_number.max(self.reported_through);
         // Consumed: the next series accumulates its own, and a report that carries no events
         // must not re-apply the last one's.
@@ -452,11 +538,12 @@ impl<const P: usize> Subscription<P> {
     /// not automatically trigger a Report transaction."
     pub fn note_event(&mut self, endpoint: u16, cluster: u32, event: u32) -> bool {
         match self.event_urgency(endpoint, cluster, event) {
-            Some(true) => {
-                self.urgent = true;
-                true
+            Some(urgent) => {
+                self.events_waiting = true;
+                self.urgent |= urgent;
+                urgent
             }
-            _ => false,
+            None => false,
         }
     }
 
@@ -688,15 +775,25 @@ impl<C: Config, const N: usize, const P: usize> SubscriptionTable<C, N, P> {
         }
     }
 
-    /// Ends every subscription belonging to one session — §8.5.2.3's `KeepSubscriptions`.
+    /// Ends every subscription of one subscriber — §8.5.2.3's `KeepSubscriptions`.
     ///
     /// > If KeepSubscriptions is FALSE, all existing or pending subscriptions on the publisher
     /// > for this subscriber SHALL be terminated.
     ///
     /// Returns how many went. A subscriber that re-subscribes without the flag is saying "I
-    /// have restarted, forget what you knew about me" — and a publisher that kept the old
-    /// subscriptions would report to a twin that no longer exists until the maximum interval
-    /// ran out on each.
+    /// have restarted, forget what you knew about me" — which it says on a *new* session, so the
+    /// subscriber is the node CASE proved, and a session only where there is no such node (PASE).
+    fn remove_for_subscriber(&mut self, request: &NewSubscription<'_>) -> usize {
+        let node = request.fabric_index.zip(request.peer_node_id);
+        let before = self.subscriptions.len();
+        self.subscriptions.retain(|s| match node {
+            Some(node) => s.fabric_index.zip(s.peer_node_id) != Some(node),
+            None => s.session != request.session,
+        });
+        before.saturating_sub(self.subscriptions.len())
+    }
+
+    /// Ends every subscription reporting on one session, which has gone.
     pub fn remove_for_session(&mut self, session: Option<SessionId>) -> usize {
         let before = self.subscriptions.len();
         self.subscriptions.retain(|s| s.session != session);
@@ -718,8 +815,23 @@ impl<C: Config, const N: usize, const P: usize> SubscriptionTable<C, N, P> {
     /// whatever report happens next; §8.5 is explicit that non-urgent queueing "does not
     /// automatically trigger a Report transaction".
     pub fn note_event(&mut self, endpoint: u16, cluster: u32, event: u32) -> usize {
+        self.note_event_of(None, endpoint, cluster, event)
+    }
+
+    /// The same for an event that belongs to one fabric (§7.14.4): the subscribers on the others
+    /// will not be sent it, so nothing is due to them.
+    pub fn note_event_of(
+        &mut self,
+        fabric: Option<FabricIndex>,
+        endpoint: u16,
+        cluster: u32,
+        event: u32,
+    ) -> usize {
         let mut urgent = 0usize;
         for subscription in &mut self.subscriptions {
+            if fabric.is_some() && subscription.fabric_index != fabric {
+                continue;
+            }
             if subscription.note_event(endpoint, cluster, event) {
                 urgent = urgent.saturating_add(1);
             }
@@ -745,13 +857,6 @@ impl<C: Config, const N: usize, const P: usize> SubscriptionTable<C, N, P> {
             }
         }
         dirtied
-    }
-
-    /// Marks every subscription for a full re-prime — what a lost acknowledgement calls for.
-    pub fn reprime_all(&mut self) {
-        for subscription in &mut self.subscriptions {
-            subscription.dirty.reprime();
-        }
     }
 
     /// The earliest moment any subscription needs attention, if there are any.
@@ -787,7 +892,7 @@ impl<C: Config, const N: usize, const P: usize> SubscriptionTable<C, N, P> {
     /// Creates a subscription, allocating an id.
     ///
     /// `keep_subscriptions` is the request's flag: when false, every existing subscription
-    /// for this session goes first (§8.5.2.3). That happens *before* the capacity check, so a
+    /// of this subscriber goes first (§8.5.2.3). That happens *before* the capacity check, so a
     /// subscriber re-subscribing at the table's limit succeeds rather than being refused with
     /// its own stale subscriptions in the way.
     pub fn subscribe(
@@ -796,7 +901,7 @@ impl<C: Config, const N: usize, const P: usize> SubscriptionTable<C, N, P> {
         now: Instant,
     ) -> core::result::Result<u32, SubscribeError> {
         if !request.keep_subscriptions {
-            self.remove_for_session(request.session);
+            self.remove_for_subscriber(request);
         }
         // §8.5.2.2: "At least one attribute or event SHALL be indicated in the action." An
         // event-only subscription is perfectly ordinary — a door lock reporting `LockOperation`
@@ -840,6 +945,9 @@ impl<C: Config, const N: usize, const P: usize> SubscriptionTable<C, N, P> {
             // both timers start from it.
             last_report: now,
             dirty: DirtySet::new(),
+            sending: DirtySet::new(),
+            events_waiting: false,
+            failures: 0,
             // `EventFilters` is "a one time parameter for the priming of the subscription",
             // so the subscriber's minimum event number starts the bookmark and the
             // subscription keeps its own position from then on.
@@ -936,6 +1044,9 @@ impl<C: Config, const N: usize, const P: usize> SubscriptionTable<C, N, P> {
             // off.
             last_report: now,
             dirty: DirtySet::new(),
+            sending: DirtySet::new(),
+            events_waiting: false,
+            failures: 0,
             next_event_number: durable.next_event_number,
             urgent: false,
             reported_through: 0,

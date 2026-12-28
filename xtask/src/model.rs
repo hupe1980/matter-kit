@@ -45,6 +45,8 @@ pub struct Cluster {
     /// `<number name="VideoStreamID" type="uint16"/>` aliases, which are just a base type
     /// under a name the specification finds more readable.
     pub typedefs: Vec<(String, String)>,
+    /// Types the file repeats from `globals/`, which are generated there and re-exported here.
+    pub shared: Vec<String>,
     pub attributes: Vec<Attribute>,
     pub commands: Vec<Command>,
     pub events: Vec<Event>,

@@ -36,7 +36,7 @@ const FROM: PeerAddr = PeerAddr::new([0xFD; 16]);
 type Keys = GroupKeys<DefaultConfig>;
 /// Deliberately small: a full table is the interesting state, because §4.16.1 forbids evicting
 /// from it.
-type Peers = PeerTable<2, 1>;
+type Peers = PeerTable<DefaultConfig>;
 
 fn table(epoch: [u8; 16], policy: GroupKeySecurityPolicy) -> Keys {
     let mut keys = Keys::new();
@@ -112,7 +112,6 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         // Property 3: the table only ever grows, and never past its capacity.
-        let (data_peers, control_peers) = peers.len();
-        assert!(data_peers <= 2 && control_peers <= 1);
+        assert!(peers.len() <= 60);
     }
 });

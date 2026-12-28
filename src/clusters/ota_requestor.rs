@@ -44,7 +44,8 @@ use crate::im::{
     ClusterHandler, ClusterId, CommandId, EndpointId, InteractionContext, Status, StatusIb, WriteOp,
 };
 use crate::msg::{FabricIndex, NodeId, VendorId};
-use crate::tlv::{ContainerKind, FromTlv, Tag, TlvReader, TlvWriter, ToTlv, Value};
+use crate::platform::Instant;
+use crate::tlv::{ContainerKind, FromTlv, Nullable, Tag, TlvReader, TlvWriter, ToTlv, Value};
 
 use super::Cluster;
 
@@ -54,7 +55,8 @@ pub use spec_requestor::attribute::{
 pub use spec_requestor::command::ANNOUNCE_OTA_PROVIDER;
 pub use spec_requestor::event::{DOWNLOAD_ERROR, STATE_TRANSITION, VERSION_APPLIED};
 pub use spec_requestor::{
-    AnnouncementReasonEnum, ChangeReasonEnum, ID, PICS, ProviderLocation, REVISION, UpdateStateEnum,
+    AnnouncementReasonEnum, ChangeReasonEnum, DownloadErrorEvent, ID, PICS, ProviderLocation,
+    REVISION, StateTransitionEvent, UpdateStateEnum, VersionAppliedEvent,
 };
 
 /// §11.20.7.6.1's constraint on `MetadataForNode`: "max 512".
@@ -132,98 +134,11 @@ pub trait OtaRequestorHooks {
 impl OtaRequestorHooks for () {}
 
 /// One of §11.20.7.7's three events, waiting to be recorded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    /// `StateTransition` (§11.20.7.7.1), INFO — the `UpdateState` attribute changed.
-    StateTransition {
-        /// The state that preceded the transition, or `Unknown` if there was none.
-        previous: UpdateStateEnum,
-        /// The state now in effect.
-        new_state: UpdateStateEnum,
-        /// Why it changed.
-        reason: ChangeReasonEnum,
-        /// The version being worked on — non-null only while `Downloading`, `Applying` or
-        /// `RollingBack`.
-        target_software_version: Option<u32>,
-    },
-    /// `VersionApplied` (§11.20.7.7.2), CRITICAL — a new version is running.
-    VersionApplied {
-        /// "the same value as the one available in the SoftwareVersion attribute of the Basic
-        /// Information Cluster for the newly executing version".
-        software_version: u32,
-        /// "the ProductID applying to the executing version".
-        product_id: u16,
-    },
-    /// `DownloadError` (§11.20.7.7.3), INFO — a download failed.
-    DownloadError {
-        /// The version that was being downloaded.
-        software_version: u32,
-        /// How far the failed transfer got.
-        bytes_downloaded: u64,
-        /// "the nearest integer percent value" — null when the total length is unknown.
-        progress_percent: Option<u8>,
-        /// "some internal product-specific error code", or null.
-        platform_code: Option<i64>,
-    },
-}
-
-impl Event {
-    /// The event id this record carries (§11.20.7.7).
-    #[must_use]
-    pub const fn id(&self) -> crate::im::EventId {
-        match self {
-            Self::StateTransition { .. } => STATE_TRANSITION,
-            Self::VersionApplied { .. } => VERSION_APPLIED,
-            Self::DownloadError { .. } => DOWNLOAD_ERROR,
-        }
-    }
-}
-
-impl ToTlv for Event {
-    fn to_tlv(&self, w: &mut TlvWriter<'_>, tag: Tag) -> Result<()> {
-        w.start_structure(tag)?;
-        match *self {
-            Self::StateTransition {
-                previous,
-                new_state,
-                reason,
-                target_software_version,
-            } => {
-                w.unsigned(Tag::Context(0), u64::from(previous.value()))?;
-                w.unsigned(Tag::Context(1), u64::from(new_state.value()))?;
-                w.unsigned(Tag::Context(2), u64::from(reason.value()))?;
-                match target_software_version {
-                    Some(version) => w.unsigned(Tag::Context(3), u64::from(version))?,
-                    None => w.null(Tag::Context(3))?,
-                }
-            }
-            Self::VersionApplied {
-                software_version,
-                product_id,
-            } => {
-                w.unsigned(Tag::Context(0), u64::from(software_version))?;
-                w.unsigned(Tag::Context(1), u64::from(product_id))?;
-            }
-            Self::DownloadError {
-                software_version,
-                bytes_downloaded,
-                progress_percent,
-                platform_code,
-            } => {
-                w.unsigned(Tag::Context(0), u64::from(software_version))?;
-                w.unsigned(Tag::Context(1), bytes_downloaded)?;
-                match progress_percent {
-                    Some(percent) => w.unsigned(Tag::Context(2), u64::from(percent))?,
-                    None => w.null(Tag::Context(2))?,
-                }
-                match platform_code {
-                    Some(code) => w.signed(Tag::Context(3), code)?,
-                    None => w.null(Tag::Context(3))?,
-                }
-            }
-        }
-        w.end_container()
-    }
+#[derive(Debug, Clone, Copy)]
+enum Event {
+    StateTransition(StateTransitionEvent),
+    VersionApplied(VersionAppliedEvent),
+    DownloadError(DownloadErrorEvent),
 }
 
 /// The OTA Software Update Requestor cluster (§11.20.7).
@@ -239,6 +154,8 @@ pub struct OtaRequestor<'a, H: OtaRequestorHooks, const N: usize> {
     state: Cell<UpdateStateEnum>,
     progress: Cell<Option<u8>>,
     events: RefCell<heapless::Vec<Event, EVENT_QUEUE>>,
+    /// An attribute changed since the last turn.
+    changed: Cell<bool>,
 }
 
 impl<'a, H: OtaRequestorHooks, const N: usize> OtaRequestor<'a, H, N> {
@@ -257,6 +174,7 @@ impl<'a, H: OtaRequestorHooks, const N: usize> OtaRequestor<'a, H, N> {
             state: Cell::new(UpdateStateEnum::Unknown),
             progress: Cell::new(None),
             events: RefCell::new(heapless::Vec::new()),
+            changed: Cell::new(false),
         }
     }
 
@@ -289,6 +207,7 @@ impl<'a, H: OtaRequestorHooks, const N: usize> OtaRequestor<'a, H, N> {
         if provider.fabric_index.0 == 0 {
             return Err(Status::UnsupportedAccess);
         }
+        self.changed.set(true);
         let mut providers = self.providers.borrow_mut();
         if let Some(slot) = providers
             .iter_mut()
@@ -307,6 +226,7 @@ impl<'a, H: OtaRequestorHooks, const N: usize> OtaRequestor<'a, H, N> {
         self.providers
             .borrow_mut()
             .retain(|p| p.fabric_index != fabric);
+        self.changed.set(true);
     }
 
     /// `UpdatePossible` (§11.20.7.5).
@@ -323,7 +243,9 @@ impl<'a, H: OtaRequestorHooks, const N: usize> OtaRequestor<'a, H, N> {
     /// So a device with a flat battery still asks, and still gets an answer; this is how a
     /// controller finds out why nothing happened.
     pub fn set_update_possible(&self, possible: bool) {
-        self.possible.set(possible);
+        if self.possible.replace(possible) != possible {
+            self.changed.set(true);
+        }
     }
 
     /// `UpdateState` (§11.20.7.5).
@@ -361,13 +283,15 @@ impl<'a, H: OtaRequestorHooks, const N: usize> OtaRequestor<'a, H, N> {
         }
         self.state.set(new_state);
         self.progress.set(None);
-        self.push(Event::StateTransition {
-            previous,
+        self.changed.set(true);
+        self.push(Event::StateTransition(StateTransitionEvent {
+            previous_state: previous,
             new_state,
             reason,
-            target_software_version: target_software_version
-                .filter(|_| Self::has_target(new_state)),
-        });
+            target_software_version: Nullable(
+                target_software_version.filter(|_| Self::has_target(new_state)),
+            ),
+        }));
     }
 
     /// Reports progress within the current state (§11.20.7.5).
@@ -379,7 +303,9 @@ impl<'a, H: OtaRequestorHooks, const N: usize> OtaRequestor<'a, H, N> {
         if percent.is_some_and(|p| p > PROGRESS_MAX) {
             return Err(Status::ConstraintError);
         }
-        self.progress.set(percent);
+        if self.progress.replace(percent) != percent {
+            self.changed.set(true);
+        }
         Ok(())
     }
 
@@ -388,10 +314,10 @@ impl<'a, H: OtaRequestorHooks, const N: usize> OtaRequestor<'a, H, N> {
     /// > This event SHOULD be generated even if a software update was done using means outside
     /// > of this cluster.
     pub fn version_applied(&self, software_version: u32, product_id: u16) {
-        self.push(Event::VersionApplied {
+        self.push(Event::VersionApplied(VersionAppliedEvent {
             software_version,
             product_id,
-        });
+        }));
     }
 
     /// Records §11.20.7.7.3's `DownloadError`, working out `ProgressPercent` from the transfer.
@@ -407,17 +333,12 @@ impl<'a, H: OtaRequestorHooks, const N: usize> OtaRequestor<'a, H, N> {
         total: Option<u64>,
         platform_code: Option<i64>,
     ) {
-        self.push(Event::DownloadError {
+        self.push(Event::DownloadError(DownloadErrorEvent {
             software_version,
             bytes_downloaded,
-            progress_percent: Self::percent(bytes_downloaded, total),
-            platform_code,
-        });
-    }
-
-    /// Takes the recorded events, for a device that turns them into §7.14 event records.
-    pub fn take_events(&self) -> heapless::Vec<Event, EVENT_QUEUE> {
-        core::mem::take(&mut self.events.borrow_mut())
+            progress_percent: Nullable(Self::percent(bytes_downloaded, total)),
+            platform_code: Nullable(platform_code),
+        }));
     }
 
     /// "the nearest integer percent value reflecting how far within the transfer the failure
@@ -449,11 +370,28 @@ impl<'a, H: OtaRequestorHooks, const N: usize> OtaRequestor<'a, H, N> {
 
     /// Whether a fabric's entry belongs in this read (§7.19.1.8.2).
     fn visible(ctx: &InteractionContext<'_>, index: FabricIndex) -> bool {
-        !ctx.fabric_filtered || ctx.fabric_index == Some(index)
+        ctx.lists(index)
     }
 }
 
 impl<H: OtaRequestorHooks, const N: usize> ClusterHandler for OtaRequestor<'_, H, N> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        for event in core::mem::take(&mut *self.events.borrow_mut()) {
+            match event {
+                Event::StateTransition(event) => turn.raise(&event),
+                Event::VersionApplied(event) => turn.raise(&event),
+                Event::DownloadError(event) => turn.raise(&event),
+            }
+        }
+        if self.changed.take() {
+            turn.changed(ID);
+        }
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        (self.changed.get() || !self.events.borrow().is_empty()).then_some(Instant::ZERO)
+    }
+
     /// §11.20.7.5: `DefaultOTAProviders` is fabric-scoped, so a removed fabric's provider
     /// goes with it — otherwise this node would still ask it for firmware.
     fn on_lifecycle(&self, event: crate::im::Lifecycle) {

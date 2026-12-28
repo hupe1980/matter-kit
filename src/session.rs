@@ -34,15 +34,7 @@ use crate::platform::Instant;
 /// `SEKeys_Info` — "SessionKeys" (Core §4.14.1, §4.14.2.7).
 pub const SESSION_KEYS_INFO: &[u8] = b"SessionKeys";
 
-/// How a session was established.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SessionKind {
-    /// PASE — from a passcode, during commissioning. Has no fabric and no operational
-    /// identity: the peer has proved it knows the passcode and nothing more.
-    Pase,
-    /// CASE — from operational certificates. The peer's Node ID is proved.
-    Case,
-}
+pub use crate::msg::SessionKind;
 
 /// Which end of session establishment this node was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -266,8 +258,11 @@ impl SecureSession {
     /// Judges an incoming counter and, if it is new, marks the session and peer active.
     pub fn accept_counter(&mut self, counter: u32, now: Instant) -> Verdict {
         let verdict = self.window.accept(counter);
-        self.session_timestamp = now;
-        self.active_timestamp = now;
+        // A replay is not activity: it must not keep a session from being the oldest.
+        if matches!(verdict, Verdict::New) {
+            self.session_timestamp = now;
+            self.active_timestamp = now;
+        }
         verdict
     }
 

@@ -51,6 +51,7 @@ use crate::dm::{EventPriority, Resolved, ResolvedCommand};
 use crate::im::{
     ClusterHandler, ClusterId, CommandId, EventId, InteractionContext, Status, StatusIb,
 };
+use crate::platform::Instant;
 use crate::tlv::{Tag, TlvWriter};
 
 use super::{Cluster, Reading};
@@ -161,8 +162,7 @@ impl WiFiDriver for Unknown {}
 
 /// One of §11.15.8's events, as the radio noticed it.
 ///
-/// The cluster collects these and the device drains them into its own event store, because
-/// the store belongs to the node and not to any one cluster.
+/// The driver gives them to the cluster, and the node records them at the cluster's next turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// §11.15.8.1 `Disconnection`, carrying the 802.11 reason code the AP gave.
@@ -266,7 +266,7 @@ impl<'a, D: WiFiDriver, const E: usize> WiFiNetworkDiagnostics<'a, D, E> {
         }
     }
 
-    /// Records one of §11.15.8's events for the device to drain.
+    /// Raises one of §11.15.8's events at the cluster's next turn.
     ///
     /// Public because every one of them is the *radio's* to notice: this cluster is told that
     /// an association failed, it cannot find out.
@@ -276,12 +276,6 @@ impl<'a, D: WiFiDriver, const E: usize> WiFiNetworkDiagnostics<'a, D, E> {
             events.remove(0);
         }
         let _ = events.push(event);
-    }
-
-    /// Takes the events recorded since the last call.
-    #[must_use]
-    pub fn take_events(&self) -> heapless::Vec<Event, E> {
-        core::mem::take(&mut self.events.borrow_mut())
     }
 
     /// Whether `PKTCNT` is claimed.
@@ -331,6 +325,19 @@ fn nullable<T>(
 }
 
 impl<D: WiFiDriver, const E: usize> ClusterHandler for WiFiNetworkDiagnostics<'_, D, E> {
+    fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+        turn.sample(ID);
+        for event in core::mem::take(&mut *self.events.borrow_mut()) {
+            turn.raise_with(ID, event.id(), event.priority(), None, |w| {
+                event.encode(w, Tag::Context(7))
+            });
+        }
+    }
+
+    fn next_turn(&self) -> Option<Instant> {
+        (!self.events.borrow().is_empty()).then_some(Instant::ZERO)
+    }
+
     fn read(
         &self,
         resolved: &Resolved<'_>,
@@ -664,7 +671,7 @@ mod tests {
         radio.record(Event::Disconnection { reason_code: 1 });
         radio.record(Event::Disconnection { reason_code: 2 });
         radio.record(Event::ConnectionStatus(ConnectionStatusEnum::Connected));
-        let drained = radio.take_events();
+        let drained = core::mem::take(&mut *radio.events.borrow_mut());
         assert_eq!(
             drained.as_slice(),
             [
@@ -672,7 +679,6 @@ mod tests {
                 Event::ConnectionStatus(ConnectionStatusEnum::Connected)
             ]
         );
-        assert!(radio.take_events().is_empty(), "draining empties it");
     }
 
     #[test]

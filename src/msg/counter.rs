@@ -39,12 +39,16 @@ pub enum CounterKind {
     /// "any arriving message with a counter in the range `[(max_message_counter + 1) to
     /// (2³² - 1)]` SHALL be considered new".
     SecureUnicast,
-    /// A group session, or an unencrypted peer — a free-running counter that rolls over
-    /// (§4.6.5.2.2).
+    /// A group session: a free-running counter that rolls over (§4.6.5.2.2).
     ///
     /// "any arriving message with a counter in the range `[(max_message_counter + 1) to
     /// (max_message_counter + 2³¹ - 1)]` (modulo 2³²) SHALL be considered new".
     Rollover,
+    /// An unencrypted peer (§4.6.5.3), where the window only catches a network's duplicates.
+    ///
+    /// "All other message counters, whether behind the window or ahead of max_message_counter,
+    /// are considered new": one far behind is a node that rebooted, and the window follows it.
+    Unencrypted,
 }
 
 /// What a receiver should do with an arriving counter.
@@ -136,7 +140,7 @@ impl CounterWindow {
             // No rollover: strictly greater is ahead, full stop.
             CounterKind::SecureUnicast => counter > self.max,
             // Rollover: ahead means within the next 2³¹ - 1, modulo 2³².
-            CounterKind::Rollover => {
+            CounterKind::Rollover | CounterKind::Unencrypted => {
                 let delta = counter.wrapping_sub(self.max);
                 delta != 0 && delta < 0x8000_0000
             }
@@ -170,6 +174,11 @@ impl CounterWindow {
         // duplicate."
         let behind = self.max.wrapping_sub(counter);
         if behind == 0 || behind > MSG_COUNTER_WINDOW_SIZE {
+            if self.kind == CounterKind::Unencrypted {
+                self.max = counter;
+                self.bitmap = 0;
+                return Verdict::New;
+            }
             return Verdict::Duplicate;
         }
         let Some(bit) = 1u32.checked_shl(behind.saturating_sub(1)) else {

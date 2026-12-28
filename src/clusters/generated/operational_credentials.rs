@@ -274,7 +274,9 @@ impl<'a> FromTlv<'a> for FabricDescriptorStruct<'a> {
             node_id: node_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             label: label.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             vid_verification_statement,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
@@ -338,7 +340,9 @@ impl<'a> FromTlv<'a> for NOCStruct<'a> {
             noc: noc.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             icac: icac.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             vvsc,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }

@@ -190,7 +190,9 @@ impl<'a> FromTlv<'a> for EcosystemDeviceStruct<'a> {
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             unique_location_ids_last_edit: unique_location_ids_last_edit
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
@@ -260,7 +262,9 @@ impl<'a> FromTlv<'a> for EcosystemLocationStruct<'a> {
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             location_descriptor_last_edit: location_descriptor_last_edit
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }

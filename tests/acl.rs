@@ -27,10 +27,15 @@
     clippy::arithmetic_side_effects
 )]
 
+mod common;
+
 use core::cell::RefCell;
 
 use matter_kit::acl::{Acl, AclAccess, AuthMode, Entry, SubjectDescriptor, Target};
-use matter_kit::clusters::access_control::{self, AccessControl, ChangeType};
+use matter_kit::clusters::access_control::{self, AccessControl};
+use matter_kit::clusters::generated::access_control::{
+    AccessControlEntryChangedEvent, AccessControlEntryPrivilegeEnum, ChangeTypeEnum,
+};
 use matter_kit::config::DefaultConfig;
 use matter_kit::dm::{
     AttributeDescriptor, ClusterDescriptor, CommandDescriptor, DeviceType, Endpoint, Node,
@@ -41,6 +46,7 @@ use matter_kit::im::{
     WriteResponse,
 };
 use matter_kit::msg::{CaseAuthenticatedTag, FabricIndex, NodeId};
+use matter_kit::platform::Instant;
 use matter_kit::tlv::{ContainerKind, Tag, TlvWriter};
 
 const ENTRIES: usize = 20;
@@ -96,6 +102,49 @@ impl ClusterHandler for Light {
 }
 
 /// Dispatches to the Access Control cluster on endpoint 0 and the light on endpoint 1.
+/// The entry an `AccessControlEntryChanged` event names.
+#[derive(Debug)]
+struct Latest {
+    privilege: u8,
+    subjects: Vec<NodeId>,
+    fabric_index: FabricIndex,
+}
+
+/// One `AccessControlEntryChanged` event.
+#[derive(Debug)]
+struct Change {
+    change_type: ChangeTypeEnum,
+    admin_node_id: Option<NodeId>,
+    admin_passcode_id: Option<u16>,
+    latest_value: Option<Latest>,
+    fabric_index: FabricIndex,
+}
+
+/// What `device` has to report about its access control list.
+fn changes_of(device: &Device<'_>) -> Vec<Change> {
+    common::events(&device.access_control, Instant::ZERO)
+        .iter()
+        .map(|event| {
+            let change = event.get::<AccessControlEntryChangedEvent<'_>>();
+            Change {
+                change_type: change.change_type,
+                admin_node_id: change.admin_node_id.0,
+                admin_passcode_id: change.admin_passcode_id.0,
+                latest_value: change.latest_value.0.map(|entry| Latest {
+                    privilege: entry.privilege.value(),
+                    subjects: entry
+                        .subjects
+                        .0
+                        .map(|list| list.iter().map(|id| NodeId(id.unwrap())).collect())
+                        .unwrap_or_default(),
+                    fabric_index: entry.fabric_index,
+                }),
+                fabric_index: event.fabric_index.expect("a fabric-sensitive event"),
+            }
+        })
+        .collect()
+}
+
 struct Device<'a> {
     access_control: AccessControl<'a, DefaultConfig, ENTRIES, SUBJECTS, TARGETS>,
     light: Light,
@@ -297,7 +346,13 @@ fn write_acl(
         .collect();
     let mut buf = [0u8; 2048];
     let (bytes, _) = server
-        .serve_write(writes.into_iter().map(Ok), ctx, false, &mut buf)
+        .serve_write(
+            writes.into_iter().map(Ok),
+            ctx,
+            false,
+            &mut matter_kit::im::WriteAction::new(),
+            &mut buf,
+        )
         .expect("serve_write");
     WriteResponse::decode(bytes)
         .expect("decode")
@@ -571,7 +626,7 @@ fn every_change_is_recorded_against_whoever_made_it() {
     );
     assert_eq!(statuses, vec![Status::Success; 2]);
 
-    let changes = device.access_control.take_changes();
+    let changes = changes_of(&device);
     assert_eq!(changes.len(), 2, "one entry out, one entry in");
     // Over PASE: "Exactly one of AdminNodeID and AdminPasscodeID SHALL be set."
     for change in &changes {
@@ -579,8 +634,8 @@ fn every_change_is_recorded_against_whoever_made_it() {
         assert_eq!(change.admin_passcode_id, Some(0));
         assert_eq!(change.fabric_index, FabricIndex(1));
     }
-    assert_eq!(changes[0].change_type, ChangeType::Removed);
-    assert_eq!(changes[1].change_type, ChangeType::Added);
+    assert_eq!(changes[0].change_type, ChangeTypeEnum::Removed);
+    assert_eq!(changes[1].change_type, ChangeTypeEnum::Added);
 
     // §9.10.9.1's `LatestValue` is "the latest value of the changed entry" — which for a
     // removal is the entry as it stood when it went. An audit trail that says only *that* the
@@ -591,7 +646,7 @@ fn every_change_is_recorded_against_whoever_made_it() {
     assert_eq!(added.subjects.as_slice(), &[NodeId(0x1111)]);
 
     // Draining is what makes a record reported once.
-    assert!(device.access_control.take_changes().is_empty());
+    assert!(changes_of(&device).is_empty());
 }
 
 #[test]
@@ -624,9 +679,9 @@ fn a_replace_reports_a_change_per_position_not_a_wipe_and_a_refill() {
     );
     assert_eq!(statuses, vec![Status::Success]);
 
-    let changes = device.access_control.take_changes();
+    let changes = changes_of(&device);
     assert_eq!(changes.len(), 2, "one position rewritten, one added");
-    assert_eq!(changes[0].change_type, ChangeType::Changed);
+    assert_eq!(changes[0].change_type, ChangeTypeEnum::Changed);
     assert_eq!(
         changes[0]
             .latest_value
@@ -636,7 +691,7 @@ fn a_replace_reports_a_change_per_position_not_a_wipe_and_a_refill() {
             .as_slice(),
         &[NodeId(0x2222)]
     );
-    assert_eq!(changes[1].change_type, ChangeType::Added);
+    assert_eq!(changes[1].change_type, ChangeTypeEnum::Added);
     assert_eq!(
         changes[1]
             .latest_value
@@ -656,10 +711,10 @@ fn a_replace_reports_a_change_per_position_not_a_wipe_and_a_refill() {
         &[(ACL_PATH, entry_list(&[(5, 2, &[NodeId(0x2222)])]))],
     );
     assert_eq!(statuses, vec![Status::Success]);
-    let changes = device.access_control.take_changes();
+    let changes = changes_of(&device);
     assert_eq!(changes.len(), 2);
-    assert_eq!(changes[0].change_type, ChangeType::Changed);
-    assert_eq!(changes[1].change_type, ChangeType::Removed);
+    assert_eq!(changes[0].change_type, ChangeTypeEnum::Changed);
+    assert_eq!(changes[1].change_type, ChangeTypeEnum::Removed);
     assert_eq!(
         changes[1]
             .latest_value
@@ -692,7 +747,7 @@ fn a_clear_of_an_empty_list_records_nothing() {
         &[(ACL_PATH, clear_list())],
     );
     assert_eq!(statuses, vec![Status::Success]);
-    assert!(device.access_control.take_changes().is_empty());
+    assert!(changes_of(&device).is_empty());
 }
 
 #[test]
@@ -714,10 +769,10 @@ fn the_administrator_entry_add_noc_creates_is_recorded_like_any_other() {
         .add_admin_for_fabric(FabricIndex(1), NodeId(0x1234_5678), &ctx)
         .expect("the administrator");
 
-    let changes = device.access_control.take_changes();
+    let changes = changes_of(&device);
     assert_eq!(changes.len(), 1, "one entry, one event");
     let change = &changes[0];
-    assert_eq!(change.change_type, ChangeType::Added);
+    assert_eq!(change.change_type, ChangeTypeEnum::Added);
     assert_eq!(change.admin_node_id, None, "over PASE");
     assert_eq!(change.admin_passcode_id, Some(0));
     assert_eq!(
@@ -726,7 +781,10 @@ fn the_administrator_entry_add_noc_creates_is_recorded_like_any_other() {
         "attributed to the fabric it created, not to the session's (none)"
     );
     let entry = change.latest_value.as_ref().expect("the entry");
-    assert_eq!(entry.privilege, Privilege::Administer);
+    assert_eq!(
+        entry.privilege,
+        AccessControlEntryPrivilegeEnum::Administer.value()
+    );
     assert_eq!(entry.subjects.as_slice(), &[NodeId(0x1234_5678)]);
     assert_eq!(entry.fabric_index, FabricIndex(1));
 }
@@ -919,7 +977,6 @@ fn clearing_your_own_entry_revokes_the_privilege_for_the_next_action() {
 fn revoking_access_silences_a_subscription_that_was_already_running() {
     use matter_kit::im::subscription::{NewSubscription, ReportReason, SubscriptionTable};
     use matter_kit::msg::SessionId;
-    use matter_kit::platform::Instant;
 
     let acl = RefCell::new(TestAcl::new());
     let device = Device {
@@ -1091,4 +1148,30 @@ fn the_carried_grant_does_not_widen_what_a_writer_may_touch() {
         1,
         "and nothing was written"
     );
+}
+
+#[test]
+fn a_refused_replacement_leaves_the_list_as_it_was() {
+    // Clearing first and checking later locks every administrator out with one bad write.
+    let acl = RefCell::new(TestAcl::new());
+    let device = Device {
+        access_control: AccessControl::new(&acl),
+        light: Light,
+    };
+    acl.borrow_mut()
+        .add_admin_for_fabric(FabricIndex(1), NodeId(0x2222))
+        .expect("room");
+    let before = format!("{:?}", acl.borrow());
+    let commissioner = SubjectDescriptor::commissioning();
+    let ctx = commissioner_ctx();
+    let too_many: Vec<(u64, u64, &[NodeId])> = vec![(5, 2, &[NodeId(0x3333)]); 21];
+    let too_many = entry_list(&too_many);
+    // Privilege 9 does not exist.
+    let nonsense = entry_list(&[(5, 2, &[NodeId(0x3333)]), (9, 2, &[NodeId(0x4444)])]);
+    for list in [too_many, nonsense] {
+        let statuses = write_acl(&device, &commissioner, &acl, &ctx, &[(ACL_PATH, list)]);
+        assert_ne!(statuses, vec![Status::Success]);
+        assert_eq!(format!("{:?}", acl.borrow()), before);
+        assert!(changes_of(&device).is_empty());
+    }
 }

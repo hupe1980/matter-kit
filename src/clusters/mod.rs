@@ -151,6 +151,7 @@ pub mod on_off;
 pub mod operational_credentials;
 pub mod ota_provider;
 pub mod ota_requestor;
+pub mod power_source;
 pub mod scenes;
 pub mod schedule;
 pub mod software_diagnostics;
@@ -253,6 +254,11 @@ impl<T: Cluster + ?Sized> Cluster for &T {
     const ID: ClusterId = T::ID;
 }
 
+/// A cluster only some variants of a product have. Leave it out of the descriptors as well.
+impl<T: Cluster> Cluster for Option<T> {
+    const ID: ClusterId = T::ID;
+}
+
 /// The status a dispatcher answers with for a cluster no member serves.
 ///
 /// This should be unreachable in a well-formed device: the server resolves a path against
@@ -276,14 +282,6 @@ macro_rules! dispatch_tuple {
                 match resolved.cluster.id {
                     $(id if id == $name::ID => $slot.read(resolved, ctx, w, tag),)+
                     _ => Err(UNMATCHED),
-                }
-            }
-
-            fn data_version(&self, resolved: &Resolved<'_>) -> Option<u32> {
-                let ($($slot,)+) = self;
-                match resolved.cluster.id {
-                    $(id if id == $name::ID => $slot.data_version(resolved),)+
-                    _ => None,
                 }
             }
 
@@ -316,11 +314,29 @@ macro_rules! dispatch_tuple {
                 }
             }
 
+            fn holds_claim(&self, resolved: &Resolved<'_>, ctx: &InteractionContext<'_>) -> bool {
+                let ($($slot,)+) = self;
+                match resolved.cluster.id {
+                    $(id if id == $name::ID => $slot.holds_claim(resolved, ctx),)+
+                    _ => false,
+                }
+            }
+
             /// Broadcast, not routed: a fabric going away is a fact about the node, and
             /// every cluster in the tuple is downstream of it.
             fn on_lifecycle(&self, event: crate::im::Lifecycle) {
                 let ($($slot,)+) = self;
                 $($slot.on_lifecycle(event);)+
+            }
+
+            fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+                let ($($slot,)+) = self;
+                $($slot.turn(turn);)+
+            }
+
+            fn next_turn(&self) -> Option<crate::platform::Instant> {
+                let ($($slot,)+) = self;
+                [$($slot.next_turn(),)+].into_iter().flatten().min()
             }
         }
     };
@@ -405,14 +421,6 @@ macro_rules! endpoint_tuple {
                 Err(NO_ENDPOINT)
             }
 
-            fn data_version(&self, resolved: &Resolved<'_>) -> Option<u32> {
-                let Endpoints(($($slot,)+)) = self;
-                $(if $slot.endpoint == resolved.endpoint {
-                    return $slot.handler.data_version(resolved);
-                })+
-                None
-            }
-
             fn write(
                 &self,
                 resolved: &Resolved<'_>,
@@ -442,11 +450,29 @@ macro_rules! endpoint_tuple {
                 Err(NO_ENDPOINT.into())
             }
 
+            fn holds_claim(&self, resolved: &Resolved<'_>, ctx: &InteractionContext<'_>) -> bool {
+                let Endpoints(($($slot,)+)) = self;
+                $(if $slot.endpoint == resolved.endpoint {
+                    return $slot.handler.holds_claim(resolved, ctx);
+                })+
+                false
+            }
+
             /// Every endpoint, not the one a path named: the node's endpoints are all on the
             /// fabric that went away.
             fn on_lifecycle(&self, event: crate::im::Lifecycle) {
                 let Endpoints(($($slot,)+)) = self;
                 $($slot.handler.on_lifecycle(event);)+
+            }
+
+            fn turn(&self, turn: &mut crate::im::Turn<'_>) {
+                let Endpoints(($($slot,)+)) = self;
+                $($slot.handler.turn(&mut turn.on($slot.endpoint));)+
+            }
+
+            fn next_turn(&self) -> Option<crate::platform::Instant> {
+                let Endpoints(($($slot,)+)) = self;
+                [$($slot.handler.next_turn(),)+].into_iter().flatten().min()
             }
         }
     };

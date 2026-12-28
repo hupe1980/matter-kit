@@ -157,6 +157,16 @@ pub struct StatusReport<'a> {
 pub const NO_PROTOCOL_CODE: u16 = 0xFFFF;
 
 impl<'a> StatusReport<'a> {
+    /// `BUSY`, whose protocol data is the "minimum time in milliseconds to wait before retrying
+    /// the original request", in two little-endian octets (§4.11.1.5).
+    #[must_use]
+    pub const fn busy(wait_ms: &'a [u8; 2]) -> Self {
+        Self {
+            data: wait_ms,
+            ..Self::secure_channel(SecureChannelCode::Busy)
+        }
+    }
+
     /// The fixed part: two, four and two octets.
     pub const HEADER_LEN: usize = 8;
 

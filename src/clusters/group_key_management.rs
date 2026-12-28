@@ -61,6 +61,9 @@ pub use spec_gkm::{ID, PICS, REVISION};
 /// must claim it (Root Node, `GroupcastListenerCond`).
 pub const FEATURE_GROUPCAST: u32 = 1 << 1;
 
+/// A group's name (§11.2.5.5: at most 16 octets).
+pub type GroupName = heapless::String<16>;
+
 /// What a device knows about which endpoints are in which group.
 ///
 /// §11.2.6.2: `GroupTable` "reflects data managed via the Groups cluster", so this cluster does
@@ -74,7 +77,7 @@ pub trait GroupTable {
     fn memberships(&self, each: &mut dyn FnMut(FabricIndex, GroupId, EndpointId));
 
     /// A group's name, if the Groups cluster kept one (§1.3.6.1's `GroupNames` feature).
-    fn name(&self, fabric: FabricIndex, group: GroupId) -> Option<&str> {
+    fn name(&self, fabric: FabricIndex, group: GroupId) -> Option<GroupName> {
         let _ = (fabric, group);
         None
     }
@@ -89,7 +92,7 @@ impl<T: GroupTable + ?Sized> GroupTable for &T {
     fn memberships(&self, each: &mut dyn FnMut(FabricIndex, GroupId, EndpointId)) {
         (**self).memberships(each);
     }
-    fn name(&self, fabric: FabricIndex, group: GroupId) -> Option<&str> {
+    fn name(&self, fabric: FabricIndex, group: GroupId) -> Option<GroupName> {
         (**self).name(fabric, group)
     }
 }
@@ -101,7 +104,7 @@ impl<A: GroupTable, B: GroupTable> GroupTable for (A, B) {
         self.0.memberships(each);
         self.1.memberships(each);
     }
-    fn name(&self, fabric: FabricIndex, group: GroupId) -> Option<&str> {
+    fn name(&self, fabric: FabricIndex, group: GroupId) -> Option<GroupName> {
         self.0
             .name(fabric, group)
             .or_else(|| self.1.name(fabric, group))
@@ -123,7 +126,7 @@ pub struct GroupKeyManagement<
     const M: usize = 20,
 > {
     keys: &'a RefCell<GroupKeys<C, K, M>>,
-    table: &'a T,
+    table: T,
     groupcast: bool,
 }
 
@@ -132,7 +135,7 @@ impl<'a, C: Config, T: GroupTable, const K: usize, const M: usize>
 {
     /// A cluster over the node's group keys and its group membership.
     #[must_use]
-    pub const fn new(keys: &'a RefCell<GroupKeys<C, K, M>>, table: &'a T) -> Self {
+    pub const fn new(keys: &'a RefCell<GroupKeys<C, K, M>>, table: T) -> Self {
         Self {
             keys,
             table,
@@ -144,6 +147,13 @@ impl<'a, C: Config, T: GroupTable, const K: usize, const M: usize>
     #[must_use]
     pub const fn with_groupcast(mut self) -> Self {
         self.groupcast = true;
+        self
+    }
+
+    /// The same cluster over another source of group memberships.
+    #[must_use]
+    pub fn with_table(mut self, table: T) -> Self {
+        self.table = table;
         self
     }
 
@@ -476,7 +486,7 @@ impl<C: Config, T: GroupTable, const K: usize, const M: usize> GroupKeyManagemen
             full(result)?;
             full(w.end_container())?;
             if let Some(name) = self.table.name(*fabric, *group) {
-                full(w.utf8(Tag::Context(3), name))?;
+                full(w.utf8(Tag::Context(3), &name))?;
             }
             full(w.unsigned(Tag::Context(254), u64::from(fabric.0)))?;
             full(w.end_container())?;
@@ -500,7 +510,7 @@ fn decode_map_entry<'a>(
 
 /// Whether a fabric's entries belong in this read (§7.19.1.8.2).
 fn visible(ctx: &InteractionContext<'_>, index: FabricIndex) -> bool {
-    !ctx.fabric_filtered || ctx.fabric_index == Some(index)
+    ctx.lists(index)
 }
 
 /// So a tuple of clusters can dispatch to it by id.

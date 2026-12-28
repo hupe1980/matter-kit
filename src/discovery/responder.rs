@@ -15,16 +15,9 @@
 //!
 //! — §4.3.1.14's own first example, which is also a test.
 //!
-//! # What a responder does, and what it does not
-//!
-//! [`Responder::respond`] answers a query: it walks the questions, finds the records that
-//! match, and writes a response with the additional records RFC 6762 §6.2 asks for. That is
-//! the part that is exact, testable, and the same on every platform.
-//!
-//! What it does not do is decide *when* to send. RFC 6762's probing (§8.1), its announcement
-//! sequence (§8.3), its conflict resolution (§9) and its rate limits (§6) all need a timer and
-//! a socket. Those belong to the integrator, and a responder that owned them could not be
-//! tested without one.
+//! This module says *what* a message holds: which records a question matches, which of those the
+//! querier already knows, and what goes beside them. *When* one is sent is
+//! [`Advertiser`](super::Advertiser)'s.
 //!
 //! # The cache-flush bit is not set on everything
 //!
@@ -38,7 +31,7 @@
 use heapless::Vec;
 
 use super::dns::{
-    DnsWriter, FLAGS_QUERY, FLAGS_RESPONSE, Name, Questions, Record, RecordData, RecordType,
+    DnsWriter, FLAGS_RESPONSE, Questions, ReadData, Record, RecordData, RecordType,
     ResourceRecords, Section,
 };
 use super::{HOST_RECORD_TTL, LOCAL_DOMAIN, OTHER_RECORD_TTL, SUBTYPE_LABEL};
@@ -56,13 +49,6 @@ pub const SUBTYPES_MAX: usize = 6;
 /// willing to accept Matter commissioning messages" (§4.3.1.4) — a link-local, a global, and a
 /// unique-local is the usual set.
 pub const ADDRESSES_MAX: usize = 4;
-
-/// How many services one responder may advertise at once.
-///
-/// A commissionable instance plus one operational instance per fabric — and `Config::FABRICS`
-/// is at least five (§11.18.5.3) — so eight is the smallest number that covers a
-/// minimum-conformance node with room for the commissionable advertisement beside it.
-pub const ADVERTISEMENTS_MAX: usize = 8;
 
 /// One Matter service instance, as the records that describe it.
 ///
@@ -257,319 +243,243 @@ impl<'a> Records<'a> {
         })
     }
 
-    /// Every record, in the order §4.3.1.14 lists them: the service PTR, the subtype PTRs,
-    /// the SRV, the TXT, then the addresses.
-    pub fn all(&self) -> impl Iterator<Item = Record<'_>> {
-        core::iter::once(self.service_ptr())
-            .chain(self.subtype_ptrs())
-            .chain(core::iter::once(self.srv()))
-            .chain(core::iter::once(self.txt()))
-            .chain(self.addresses())
-    }
-}
-
-/// Answers Multicast DNS queries for one or more advertisements.
-///
-/// Holds no state and no socket: [`Responder::respond`] is a pure function of the query and
-/// the advertisements, which is what makes every rule below testable without a network.
-#[derive(Debug, Clone, Copy)]
-pub struct Responder<'a> {
-    /// The services this node advertises — a commissionable one, an operational one per
-    /// fabric, or both.
-    pub advertisements: &'a [Advertisement<'a>],
-}
-
-/// What answering a query produced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Answered {
-    /// How many records went into the Answer section.
-    pub answers: usize,
-    /// How many went into Additional.
-    pub additional: usize,
-    /// Whether the querier asked for a unicast reply (RFC 6762 §5.4).
+    /// Which records `query` asks for, less those it says it knows.
     ///
-    /// "a special bit in the rrclass field of the question … indicating that the querier is
-    /// willing to accept unicast replies". Set if *any* question asked for one, which is the
-    /// conservative reading: a unicast reply reaches the asker either way.
-    pub unicast: bool,
-    /// Whether the query was a probe — RFC 6762 §8.1, someone else claiming a name.
-    ///
-    /// §6: "a probe query can be distinguished from a normal query by the fact that a probe
-    /// query contains a proposed record in the Authority Section that answers the question in
-    /// the Question Section". If this is set and anything matched, the responder is *defending*
-    /// a name it owns: answer immediately with no random delay
-    /// ([`Answering::Probe`](crate::discovery::schedule::Answering::Probe)) and against the
-    /// shorter rate limit of
-    /// [`DEFEND_INTERVAL`](crate::discovery::schedule::DEFEND_INTERVAL). The prober has 750 ms
-    /// in total, so an answer that waits its usual turn arrives after the name is gone.
-    pub probe: bool,
-}
-
-impl Answered {
-    /// Whether anything at all matched.
-    ///
-    /// RFC 6762 §6: "if the responder has no records that answer the question, it MUST NOT
-    /// send any response". A caller that sent an empty response would be adding noise to the
-    /// link for nothing — and on a Thread mesh, "excessive use of multicast would be
-    /// detrimental" (§4.3).
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.answers == 0
-    }
-}
-
-impl<'a> Responder<'a> {
-    /// A responder over a set of advertisements.
-    #[must_use]
-    pub const fn new(advertisements: &'a [Advertisement<'a>]) -> Self {
-        Self { advertisements }
-    }
-
-    /// Answers `query`, writing a response into `buf`.
-    ///
-    /// Returns the response and what went into it. A caller that gets
-    /// [`Answered::is_empty`] must **not** send: RFC 6762 §6 forbids it.
-    pub fn respond<'b>(&self, query: &[u8], buf: &'b mut [u8]) -> Result<(&'b [u8], Answered)> {
-        let questions = Questions::decode(query)?;
-        // A response is not a query. Answering one is how two responders start talking to
-        // each other and do not stop.
-        if questions.is_response() {
-            return Self::empty(buf, questions.id());
-        }
-
-        let mut unicast = false;
-        let probe = Self::is_probe(query, &questions);
-        // The record sets are built *before* the writer, because the writer's compression
-        // table borrows the label arrays they own: a name recorded at one offset has to still
-        // be there when a later record compresses against it.
-        let sets = Self::record_sets(self.advertisements)?;
-
-        let mut writer = DnsWriter::new(buf)?;
-        let mut answers = 0usize;
-        let mut additional = 0usize;
-
-        for records in &sets {
-            let mut matched_ptr = false;
-            let mut matched_instance = false;
-
-            for question in questions.clone() {
-                let question = question?;
-                unicast |= question.unicast;
-
-                // A PTR question names a service or a subtype.
-                if question.kind.answers(RecordType::Ptr) || question.kind == RecordType::Any {
-                    if name_is(&question.name, &records.service) {
-                        writer.answer(&records.service_ptr())?;
-                        answers = answers.saturating_add(1);
-                        matched_ptr = true;
+    /// A question that does not decode ends the search: what came before it still counts.
+    pub(crate) fn wanted(&self, query: &[u8]) -> Wanted {
+        let mut wanted = Wanted::default();
+        let Ok(questions) = Questions::decode(query) else {
+            return wanted;
+        };
+        for question in questions.map_while(Result::ok) {
+            let mut matched = Set::empty();
+            if RecordType::Ptr.answers(question.kind) {
+                if question.name.is(&self.service) {
+                    matched |= Set::SERVICE;
+                }
+                for (index, subtype) in self.subtypes.iter().enumerate() {
+                    if question.name.is(subtype) {
+                        matched |= Set::subtype(index);
                     }
-                    for (index, subtype) in records.subtypes.iter().enumerate() {
-                        if name_is(&question.name, subtype)
-                            && let Some(record) = records.subtype_ptrs().nth(index)
-                        {
-                            writer.answer(&record)?;
-                            answers = answers.saturating_add(1);
-                            matched_ptr = true;
+                }
+            }
+            if question.name.is(&self.instance) {
+                if RecordType::Srv.answers(question.kind) {
+                    matched |= Set::SRV;
+                }
+                if RecordType::Txt.answers(question.kind) {
+                    matched |= Set::TXT;
+                }
+            }
+            if question.name.is(&self.host)
+                && RecordType::Aaaa.answers(question.kind)
+                && !self.advertisement.addresses.is_empty()
+            {
+                matched |= Set::ADDRESSES;
+            }
+            wanted.records |= matched;
+            wanted.multicast |= !matched.is_empty() && !question.unicast;
+        }
+        if !wanted.records.is_empty() {
+            wanted.records = wanted.records.difference(self.known(query));
+        }
+        wanted
+    }
+
+    /// RFC 6762 §7.1's known answers: the records the querier listed "with an RR TTL at least half
+    /// the correct value".
+    fn known(&self, query: &[u8]) -> Set {
+        let mut known = Set::empty();
+        let mut addresses = 0usize;
+        let Ok(records) = ResourceRecords::decode(query) else {
+            return known;
+        };
+        for record in records.section(Section::Answer).map_while(Result::ok) {
+            let fresh = |ttl: u32| record.ttl >= ttl / 2;
+            match record.data {
+                Some(ReadData::Ptr(target))
+                    if fresh(OTHER_RECORD_TTL) && target.is(&self.instance) =>
+                {
+                    if record.name.is(&self.service) {
+                        known |= Set::SERVICE;
+                    }
+                    for (index, subtype) in self.subtypes.iter().enumerate() {
+                        if record.name.is(subtype) {
+                            known |= Set::subtype(index);
                         }
                     }
                 }
-
-                if name_is(&question.name, &records.instance) {
-                    if RecordType::Srv.answers(question.kind) {
-                        writer.answer(&records.srv())?;
-                        answers = answers.saturating_add(1);
-                        matched_instance = true;
-                    }
-                    if RecordType::Txt.answers(question.kind) {
-                        writer.answer(&records.txt())?;
-                        answers = answers.saturating_add(1);
-                        matched_instance = true;
-                    }
-                }
-
-                if name_is(&question.name, &records.host) && RecordType::Aaaa.answers(question.kind)
+                Some(ReadData::Srv { port, target })
+                    if fresh(HOST_RECORD_TTL)
+                        && record.name.is(&self.instance)
+                        && port == self.advertisement.port
+                        && target.is(&self.host) =>
                 {
-                    for record in records.addresses() {
-                        writer.answer(&record)?;
-                        answers = answers.saturating_add(1);
-                    }
+                    known |= Set::SRV;
                 }
-            }
-
-            // RFC 6762 §6.2: "a Multicast DNS responder SHOULD include in the Additional
-            // Section" what the querier will ask for next. A PTR answer implies the SRV and
-            // TXT; either of those implies the addresses. Doing it here turns a three-round-
-            // trip discovery into one, which on a Thread mesh is the difference that matters.
-            if matched_ptr {
-                writer.additional(&records.srv())?;
-                writer.additional(&records.txt())?;
-                additional = additional.saturating_add(2);
-            }
-            if matched_ptr || matched_instance {
-                for record in records.addresses() {
-                    writer.additional(&record)?;
-                    additional = additional.saturating_add(1);
-                }
-            }
-        }
-
-        let id = questions.id();
-        let bytes = writer.finish(id, FLAGS_RESPONSE)?;
-        Ok((
-            bytes,
-            Answered {
-                answers,
-                additional,
-                unicast,
-                probe,
-            },
-        ))
-    }
-
-    /// Whether `query` is a probe (§8.1), per §6's test.
-    ///
-    /// "A probe query can be distinguished from a normal query by the fact that a probe query
-    /// contains a proposed record in the Authority Section that answers the question in the
-    /// Question Section." Both halves matter: an Authority record alone is not enough — a DNS
-    /// Update carries one too — and neither is a question alone.
-    ///
-    /// A malformed message is not a probe. Getting this wrong in the lenient direction would
-    /// let any sender opt out of §6's one-second multicast rate limit by claiming to probe.
-    fn is_probe(query: &[u8], questions: &Questions<'_>) -> bool {
-        let Ok(records) = ResourceRecords::decode(query) else {
-            return false;
-        };
-        for record in records.section(Section::Authority) {
-            let Ok(record) = record else { return false };
-            for question in questions.clone() {
-                let Ok(question) = question else { return false };
-                if record.name == question.name
-                    && record.kind.is_some_and(|kind| kind.answers(question.kind))
+                Some(ReadData::Txt(bytes))
+                    if fresh(OTHER_RECORD_TTL)
+                        && record.name.is(&self.instance)
+                        && bytes == self.advertisement.txt =>
                 {
-                    return true;
+                    known |= Set::TXT;
                 }
-            }
-        }
-        false
-    }
-
-    /// Writes RFC 6762 §8.1's probe query for every name this responder wants to own.
-    ///
-    /// One question per unique name — the service instance and the host — with query type
-    /// `ANY`, "to elicit answers for all types of records with that name … \[and\] verify
-    /// exclusive ownership of a name for all rrtypes". The unicast-response bit is set: "the
-    /// probes SHOULD be sent as 'QU' questions with the unicast-response bit set, to allow a
-    /// defending host to respond immediately via unicast, instead of potentially having to
-    /// wait before replying via multicast".
-    ///
-    /// The **shared** PTRs are deliberately absent. §8.1 probes "those resource records that a
-    /// Multicast DNS responder desires to be unique on the local link", and a service PTR is
-    /// the opposite: every commissionable node on the link owns `_matterc._udp.local.` at
-    /// once, so probing for it would find a conflict every time there is a second Matter
-    /// device present.
-    ///
-    /// The Authority section carries the SRV, TXT and AAAA being claimed — §8.2 requires
-    /// "*all* the records and proposed rdata being probed for uniqueness" there, or a
-    /// simultaneous prober cannot tiebreak against them.
-    pub fn probe<'b>(&self, buf: &'b mut [u8]) -> Result<&'b [u8]> {
-        let sets = Self::record_sets(self.advertisements)?;
-        let mut writer = DnsWriter::new(buf)?;
-        // Several advertisements share one host name; asking for it twice would be wasted
-        // space in a message that has 750 ms to reach everyone.
-        let mut asked: Vec<&[&str], { ADVERTISEMENTS_MAX * 2 }> = Vec::new();
-        for records in &sets {
-            for name in [records.instance.as_slice(), records.host.as_slice()] {
-                if asked.contains(&name) {
-                    continue;
+                Some(ReadData::Aaaa(address))
+                    if fresh(HOST_RECORD_TTL)
+                        && record.name.is(&self.host)
+                        && self.advertisement.addresses.contains(&address) =>
+                {
+                    addresses = addresses.saturating_add(1);
                 }
-                asked
-                    .push(name)
-                    .map_err(|_| Error::new(ErrorCode::NoSpace))?;
-                writer.question(name, RecordType::Any, true)?;
+                _ => {}
             }
         }
-        for records in &sets {
-            writer.authority(&records.srv())?;
-            writer.authority(&records.txt())?;
-            for record in records.addresses() {
-                writer.authority(&record)?;
-            }
+        if addresses >= self.advertisement.addresses.len() {
+            known |= Set::ADDRESSES;
         }
-        writer.finish(0, FLAGS_QUERY)
+        known
     }
 
-    /// Writes every record of every advertisement — RFC 6762 §8.3's announcement.
-    ///
-    /// > The Multicast DNS responder MUST send at least two unsolicited responses, one second
-    /// > apart. To provide increased robustness against packet loss, a responder MAY send up
-    /// > to eight unsolicited responses.
-    ///
-    /// The *timing* is the caller's; this is what goes in each of them. An announcement has no
-    /// questions and a transaction id of zero (§18.1: "In multicast query messages, the Query
-    /// Identifier SHOULD be set to zero").
-    pub fn announce<'b>(&self, buf: &'b mut [u8]) -> Result<&'b [u8]> {
-        let sets = Self::record_sets(self.advertisements)?;
-        let mut writer = DnsWriter::new(buf)?;
-        for records in &sets {
-            for record in records.all() {
-                writer.answer(&record)?;
-            }
-        }
-        writer.finish(0, FLAGS_RESPONSE)
-    }
-
-    /// Writes every record with a TTL of zero — RFC 6762 §10.1's goodbye.
-    ///
-    /// > In the case where a host knows that certain resource record data is about to become
-    /// > invalid … the host SHOULD send an unsolicited Multicast DNS response … with an RR TTL
-    /// > of zero.
-    ///
-    /// §4.3.2.5 asks for exactly this when a node withdraws its `_IC` subtype: "SHALL withdraw
-    /// it (using SRP update or DNS-SD with TTL=0)". A device that simply stopped answering
-    /// would stay in every cache on the link for seventy-five minutes.
-    pub fn goodbye<'b>(&self, buf: &'b mut [u8]) -> Result<&'b [u8]> {
-        let sets = Self::record_sets(self.advertisements)?;
-        let mut writer = DnsWriter::new(buf)?;
-        for records in &sets {
-            for mut record in records.all() {
-                record.ttl = 0;
-                writer.answer(&record)?;
-            }
-        }
-        writer.finish(0, FLAGS_RESPONSE)
-    }
-
-    fn record_sets(
-        advertisements: &'a [Advertisement<'a>],
-    ) -> Result<Vec<Records<'a>, ADVERTISEMENTS_MAX>> {
-        let mut sets = Vec::new();
-        for advertisement in advertisements {
-            sets.push(Records::new(advertisement))
-                .map_err(|_| Error::new(ErrorCode::NoSpace))?;
-        }
-        Ok(sets)
-    }
-
-    fn empty(buf: &mut [u8], id: u16) -> Result<(&[u8], Answered)> {
-        let writer = DnsWriter::new(buf)?;
-        let bytes = writer.finish(id, FLAGS_RESPONSE)?;
-        Ok((
-            bytes,
-            Answered {
-                answers: 0,
-                additional: 0,
-                unicast: false,
-                probe: false,
-            },
-        ))
+    /// The records of `which`, in the order §4.3.1.14 lists them. The addresses are not among
+    /// them: several advertisements share one host, and its addresses go in once.
+    fn chosen(&self, which: Set) -> impl Iterator<Item = Record<'_>> {
+        which
+            .contains(Set::SERVICE)
+            .then(|| self.service_ptr())
+            .into_iter()
+            .chain(
+                self.subtype_ptrs()
+                    .enumerate()
+                    .filter(move |(index, _)| which.contains(Set::subtype(*index)))
+                    .map(|(_, record)| record),
+            )
+            .chain(which.contains(Set::SRV).then(|| self.srv()))
+            .chain(which.contains(Set::TXT).then(|| self.txt()))
     }
 }
 
-/// Whether a decoded name equals a label array, case-insensitively.
-fn name_is(name: &Name, labels: &[&str]) -> bool {
-    name.len() == labels.len()
-        && name
-            .labels()
-            .zip(labels.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b.as_bytes()))
+bitflags::bitflags! {
+    /// Some of an advertisement's records.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub(crate) struct Set: u16 {
+        const SERVICE = 1 << 0;
+        /// The first of [`SUBTYPES_MAX`] bits, one per subtype.
+        const SUBTYPE_0 = 1 << 1;
+        const SRV = 1 << 7;
+        const TXT = 1 << 8;
+        const ADDRESSES = 1 << 9;
+        /// Everything whose owner name other nodes own too.
+        const SHARED = 0b0111_1111;
+    }
+}
+
+impl Set {
+    /// The bit of one subtype.
+    fn subtype(index: usize) -> Self {
+        if index < SUBTYPES_MAX {
+            Self::from_bits_retain(Self::SUBTYPE_0.bits() << index)
+        } else {
+            Self::empty()
+        }
+    }
+}
+
+/// What a query wants of one advertisement.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Wanted {
+    /// The records.
+    pub records: Set,
+    /// Whether any of them was asked for without RFC 6762 §5.4's unicast-response bit.
+    pub multicast: bool,
+}
+
+/// How a message is sent, where that changes what is in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form<'q> {
+    /// To the group, or to a querier that takes part in Multicast DNS.
+    Response,
+    /// RFC 6762 §6.7: to a plain resolver, answering this query.
+    Legacy(&'q [u8]),
+    /// RFC 6762 §10.1: the records are going away.
+    Goodbye,
+}
+
+/// The longest a plain resolver should keep an answer (RFC 6762 §6.7).
+const LEGACY_TTL: u32 = 10;
+
+impl Form<'_> {
+    fn apply<'r>(self, mut record: Record<'r>) -> Record<'r> {
+        match self {
+            Self::Response => {}
+            Self::Legacy(_) => {
+                record.ttl = record.ttl.min(LEGACY_TTL);
+                record.cache_flush = false;
+            }
+            Self::Goodbye => record.ttl = 0,
+        }
+        record
+    }
+}
+
+/// Writes a response with the chosen records of each advertisement.
+///
+/// Returns the message, and how many of the entries it holds in full: a message that is too
+/// small for all of them ends early, and the caller sends the rest in another. `None` when it
+/// holds none.
+pub(crate) fn write<'b>(
+    entries: &[(Records<'_>, Set)],
+    form: Form<'_>,
+    buf: &'b mut [u8],
+) -> Result<Option<(&'b [u8], usize)>> {
+    let mut writer = DnsWriter::new(buf)?;
+    let mut id = 0;
+    if let Form::Legacy(query) = form {
+        id = Questions::decode(query)?.id();
+        writer.repeat_questions(query)?;
+    }
+    let mut done = 0usize;
+    let mut hosts: Option<&Records<'_>> = None;
+    'entries: for (records, which) in entries {
+        for record in records.chosen(*which) {
+            if writer.answer(&form.apply(record)).is_err() {
+                break 'entries;
+            }
+        }
+        // Every advertisement of a node has the same host.
+        if which.contains(Set::ADDRESSES) && hosts.is_none() {
+            for record in records.addresses() {
+                if writer.answer(&form.apply(record)).is_err() {
+                    break 'entries;
+                }
+            }
+            hosts = Some(records);
+        }
+        done = done.saturating_add(1);
+    }
+    if done == 0 {
+        return Ok(None);
+    }
+    // RFC 6762 §6.2: what the querier will ask for next. A PTR answer implies the SRV and TXT;
+    // either of those implies the addresses. It turns three round trips into one, and it is
+    // optional: what does not fit is left out.
+    for (records, which) in entries.iter().take(done) {
+        if form == Form::Goodbye {
+            break;
+        }
+        if which.intersects(Set::SHARED) {
+            let beside = (Set::SRV | Set::TXT).difference(*which);
+            for record in records.chosen(beside) {
+                let _ = writer.additional(&form.apply(record));
+            }
+        }
+        if which.intersects(Set::SHARED | Set::SRV) && hosts.is_none() {
+            for record in records.addresses() {
+                let _ = writer.additional(&form.apply(record));
+            }
+            hosts = Some(records);
+        }
+    }
+    writer
+        .finish(id, FLAGS_RESPONSE)
+        .map(|bytes| Some((bytes, done)))
 }

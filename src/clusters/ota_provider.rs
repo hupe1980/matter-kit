@@ -100,7 +100,9 @@ pub enum Answer<'a> {
         /// §11.20.3.6.1's `UpdateToken`, 8 to 32 octets — the provider's handle on this
         /// particular update, which comes back in `ApplyUpdateRequest`.
         update_token: &'a [u8],
-        /// Whether a person must confirm before the requestor applies it.
+        /// Whether the provider has no consent yet, and a person has to give it at the device.
+        /// A device that cannot ask one is answered `NotAvailable` instead: the update may not go
+        /// ahead without consent, and sending it with this flag cleared would claim there is some.
         user_consent_needed: bool,
     },
     /// `Busy`: there may be one, but not yet. Come back after `delay_s`.
@@ -441,10 +443,11 @@ impl<H: OtaProviderHooks> OtaProvider<'_, H> {
                 {
                     return Err(Status::Failure.into());
                 }
-                // §11.20.3.4: consent may only be demanded of a requestor that said it can
-                // obtain it. Demanding it of one that cannot stalls the update for ever waiting
-                // for a confirmation nothing can give.
-                let consent = user_consent_needed && query.requestor_can_consent;
+                // §11.20.3.4: False here means "the OTA Provider already obtained sufficient user
+                // consent", which it has not.
+                if user_consent_needed && !query.requestor_can_consent {
+                    return Ok(empty);
+                }
                 spec_ota::QueryImageResponseFields {
                     status: StatusEnum::UpdateAvailable,
                     delayed_action_time: None,
@@ -452,7 +455,7 @@ impl<H: OtaProviderHooks> OtaProvider<'_, H> {
                     software_version: Some(software_version),
                     software_version_string: Some(software_version_string),
                     update_token: Some(update_token),
-                    user_consent_needed: Some(consent),
+                    user_consent_needed: Some(user_consent_needed),
                     metadata_for_requestor: None,
                 }
             }

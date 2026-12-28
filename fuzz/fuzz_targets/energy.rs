@@ -40,7 +40,8 @@ use matter_kit::clusters::water_heater_management::{
 use matter_kit::dm::spec::Optional;
 use matter_kit::dm::{ClusterDescriptor, Endpoint, Node, Privilege};
 use matter_kit::im::{
-    AccessControl, AttributePath, InvokeRequest, InvokeResponseMessage, Outcome, Server,
+    AccessControl, AttributePath, ClusterHandler, InvokeRequest, InvokeResponseMessage, Outcome,
+    Raised, Server, Turn, TurnSink,
 };
 use matter_kit::msg::{FabricIndex, GroupId};
 use matter_kit::platform::{Duration, Instant};
@@ -116,11 +117,11 @@ impl EvseHooks for Appliance {
         Some(0)
     }
 
-    fn enable_charging(&self, _minimum_ma: i64, _maximum_ma: i64) -> bool {
-        true
-    }
-
-    fn enable_discharging(&self, _maximum_ma: i64) -> bool {
+    fn apply(&self, supply: &evse::Supply) -> bool {
+        // Property: what the equipment is told never exceeds what the circuit carries.
+        if let Some(limits) = supply.charge {
+            assert!(limits.maximum <= 32_000 && limits.minimum <= limits.maximum);
+        }
         true
     }
 
@@ -134,6 +135,10 @@ impl WaterHeaterHooks for Appliance {
         WaterHeaterHeatSourceBitmap::empty()
     }
 
+    fn setpoint_limits(&self) -> (i16, i16) {
+        (4_000, 6_500)
+    }
+
     fn boost(&self, info: &WaterHeaterBoostInfoStruct) -> Result<(), matter_kit::im::Status> {
         if info.duration < self.minimum_boost.get() {
             return Err(matter_kit::im::Status::InvalidInState);
@@ -145,6 +150,14 @@ impl WaterHeaterHooks for Appliance {
 impl DemHooks for Appliance {
     fn esa_type(&self) -> ESATypeEnum {
         ESATypeEnum::EVSE
+    }
+
+    fn utc(&self) -> Option<u32> {
+        Some(50_000)
+    }
+
+    fn net_energy(&self) -> i64 {
+        0
     }
 
     fn base_state(&self) -> ESAStateEnum {
@@ -177,7 +190,7 @@ impl DemHooks for Appliance {
             slot_is_pausable: true,
             min_pause_duration: 60,
             max_pause_duration: 600,
-            adjusted: false,
+            adjusted_for: None,
         })
     }
 
@@ -217,6 +230,17 @@ const DEM_FEATURES: u32 = dem::feature::POWER_ADJUSTMENT
     | dem::feature::FORECAST_ADJUSTMENT
     | dem::feature::CONSTRAINT_BASED_ADJUSTMENT;
 
+/// Takes what a turn reports and drops it.
+struct Discard;
+
+impl TurnSink for Discard {
+    fn changed(&mut self, _endpoint: u16, _cluster: u32) {}
+    fn sample(&mut self, _endpoint: u16, _cluster: u32, _quiet_for: Duration) {}
+    fn event(&mut self, event: Raised<'_>) {
+        event.data.expect("every event encodes");
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((&seed, body)) = data.split_first() else {
         return;
@@ -224,8 +248,11 @@ fuzz_target!(|data: &[u8]| {
     let appliance = Appliance::new(seed);
     let evse_cluster: EnergyEvse<'_, Appliance, TARGETS_PER_DAY> =
         EnergyEvse::new(&appliance, ALL_FEATURES);
-    let water_cluster =
-        WaterHeaterManagement::new(&appliance, WaterHeaterHeatSourceBitmap::HEAT_PUMP);
+    let water_cluster = WaterHeaterManagement::new(
+        &appliance,
+        water::feature::ENERGY_MANAGEMENT | water::feature::TANK_PERCENT,
+        WaterHeaterHeatSourceBitmap::HEAT_PUMP,
+    );
     let dem_cluster = DeviceEnergyManagement::new(&appliance, DEM_FEATURES);
 
     let Ok(evse_d) = EnergyEvse::<Appliance, TARGETS_PER_DAY>::conforming(
@@ -291,9 +318,7 @@ fuzz_target!(|data: &[u8]| {
         }
         // Timers, which are what turn a stored plan into an action.
         let now = Instant::ZERO.saturating_add(Duration::from_secs(u64::from(seed) * 97));
-        water_cluster.poll(now);
-        dem_cluster.poll(now);
-        evse_cluster.poll();
+        handler.turn(&mut Turn::new(now, 1, &mut Discard));
         check(
             &appliance,
             &evse_cluster,

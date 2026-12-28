@@ -150,7 +150,7 @@ impl<const N: usize, const EFS: usize, const F: usize> SceneTable<N, EFS, F> {
     /// another with nothing, so the bound is half rather than some tuned fraction.
     #[must_use]
     pub const fn per_fabric(&self) -> usize {
-        let half = N / 2;
+        let half = N.saturating_sub(1) / 2;
         if half > CAPACITY_MAX as usize {
             CAPACITY_MAX as usize
         } else {
@@ -289,8 +289,26 @@ impl<const N: usize, const EFS: usize, const F: usize> SceneTable<N, EFS, F> {
             transition,
             fields,
         }) {
-            Ok(()) => Status::Success,
+            Ok(()) => {
+                self.track(fabric);
+                Status::Success
+            }
             Err(_) => Status::ResourceExhausted,
+        }
+    }
+
+    /// Gives `fabric` its `SceneInfoStruct` with its first scene: it has a count and a remaining
+    /// capacity to report before anything was recalled.
+    fn track(&self, fabric: FabricIndex) {
+        let mut info = self.info.borrow_mut();
+        if !info.iter().any(|entry| entry.fabric == fabric) {
+            // As in `note`: a full list loses the report, not the scene.
+            let _ = info.push(FabricInfo {
+                fabric,
+                current_scene: UNDEFINED_SCENE,
+                current_group: GroupId(0),
+                valid: false,
+            });
         }
     }
 
@@ -483,17 +501,25 @@ impl<H: SceneHooks, G: GroupMembership, const N: usize, const EFS: usize, const 
                     }
                     let count = u8::try_from(self.table.len_of_fabric(entry.fabric))
                         .unwrap_or(CAPACITY_MAX);
-                    full(
+                    let capacity = self.table.capacity(entry.fabric);
+                    full(if ctx.owns(entry.fabric) {
                         spec_scenes::SceneInfoStruct {
                             scene_count: count,
                             current_scene: entry.current_scene,
                             current_group: entry.current_group,
                             scene_valid: entry.valid,
-                            remaining_capacity: self.table.capacity(entry.fabric),
+                            remaining_capacity: capacity,
                             fabric_index: entry.fabric,
                         }
-                        .to_tlv(w, Tag::Anonymous),
-                    )?;
+                        .to_tlv(w, Tag::Anonymous)
+                    } else {
+                        // Which scene another fabric last recalled is fabric-sensitive.
+                        w.start_structure(Tag::Anonymous)
+                            .and_then(|()| w.unsigned(Tag::Context(0), u64::from(count)))
+                            .and_then(|()| w.unsigned(Tag::Context(4), u64::from(capacity)))
+                            .and_then(|()| w.unsigned(Tag::Context(254), u64::from(entry.fabric.0)))
+                            .and_then(|()| w.end_container())
+                    })?;
                 }
                 full(w.end_container())
             }

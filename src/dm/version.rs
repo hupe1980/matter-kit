@@ -20,10 +20,8 @@
 //! needs, receives all of them, and then fails with *Key not found* on each.
 //!
 //! So a device that omits the version is spec-legal and uncommissionable, which is the worst of
-//! both. This table exists so that the correct thing happens without a cluster having to
-//! implement anything: [`ClusterHandler::data_version`](crate::im::ClusterHandler::data_version)
-//! stays the authority for a cluster that tracks its own, and a [`Server`](crate::im::Server)
-//! given one of these falls back to it for every cluster that does not.
+//! both. This table exists so that the correct thing happens without a cluster
+//! having to implement anything.
 //!
 //! ```
 //! use matter_kit::dm::{DataVersionSource, DataVersions};
@@ -37,9 +35,11 @@
 //! assert_ne!(versions.version(0, 0x0006), first, "and moves when it does");
 //! ```
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
+use core::task::Waker;
 
 use crate::im::{ClusterId, EndpointId};
+use crate::platform::{Duration, Instant};
 
 /// Where a [`Server`](crate::im::Server) gets a cluster's data version.
 ///
@@ -64,15 +64,25 @@ struct Entry {
     endpoint: EndpointId,
     cluster: ClusterId,
     version: u32,
+    /// The readings last reported, and when.
+    reported: Option<(Reading, Instant)>,
+}
+
+/// One cluster instance's readings, hashed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reading {
+    /// The attributes a change to which is reported at once, and which `Q` attributes are null.
+    pub prompt: u32,
+    /// The values of the `Q` attributes (§7.7.8), which are reported at intervals.
+    pub quiet: u32,
 }
 
 /// A fixed-capacity table of §7.10.3's cluster data versions.
 ///
 /// `N` is how many cluster instances the node has — endpoints times the clusters on each, which
-/// is `const` data, so the number is known when the node is designed. A table that fills stops
-/// tracking new instances rather than evicting a live one: an evicted version would be handed
-/// out again later and tell a client its cache is current when it is not, which is worse than
-/// having no version at all.
+/// is `const` data, so the number is known when the node is designed. The instances a table has
+/// no room for share one version between them, and
+/// [`Notice::TooFewVersions`](crate::node::Notice::TooFewVersions) says so.
 #[derive(Debug)]
 pub struct DataVersions<const N: usize> {
     entries: RefCell<heapless::Vec<Entry, N>>,
@@ -91,6 +101,10 @@ pub struct DataVersions<const N: usize> {
     /// allocate a version for such an instance, and losing the change with it would make the
     /// signal depend on whether anyone happened to have read the cluster first.
     changed: RefCell<heapless::Vec<(EndpointId, ClusterId), N>>,
+    /// The one version every instance shares that the table has no room for. It moves when any
+    /// of them changes, so a client is told a copy is stale too often and never too rarely.
+    overflow: Cell<Option<u32>>,
+    waker: RefCell<Option<Waker>>,
 }
 
 impl<const N: usize> DataVersions<N> {
@@ -106,6 +120,8 @@ impl<const N: usize> DataVersions<N> {
             entries: RefCell::new(heapless::Vec::new()),
             seed: RefCell::new(seed),
             changed: RefCell::new(heapless::Vec::new()),
+            overflow: Cell::new(None),
+            waker: RefCell::new(None),
         }
     }
 
@@ -122,6 +138,58 @@ impl<const N: usize> DataVersions<N> {
     #[must_use]
     pub fn drain_changes(&self) -> heapless::Vec<(EndpointId, ClusterId), N> {
         core::mem::take(&mut self.changed.borrow_mut())
+    }
+
+    /// Whether a change is waiting for [`DataVersions::drain_changes`].
+    #[must_use]
+    pub fn has_changes(&self) -> bool {
+        !self.changed.borrow().is_empty()
+    }
+
+    /// Compares an instance's readings with the last ones reported and records a change if a
+    /// report is due. The first sample only sets the baseline.
+    ///
+    /// An instance the table has no room for is not compared: there is nothing to compare it with.
+    pub fn observe(
+        &self,
+        endpoint: EndpointId,
+        cluster: ClusterId,
+        reading: Reading,
+        quiet_for: Duration,
+        now: Instant,
+    ) {
+        let _ = self.version(endpoint, cluster);
+        let moved = {
+            let mut entries = self.entries.borrow_mut();
+            let Some(entry) = entries
+                .iter_mut()
+                .find(|e| e.endpoint == endpoint && e.cluster == cluster)
+            else {
+                return;
+            };
+            let moved = match entry.reported {
+                None => false,
+                Some((last, _)) if last.prompt != reading.prompt => true,
+                Some((last, at)) if last.quiet != reading.quiet => {
+                    now >= at.saturating_add(quiet_for)
+                }
+                // Nothing moved, and the time of the last report stands.
+                Some(_) => return,
+            };
+            if moved || entry.reported.is_none() {
+                entry.reported = Some((reading, now));
+            }
+            moved
+        };
+        if moved {
+            self.touch(endpoint, cluster);
+        }
+    }
+
+    /// Has the next change wake `waker`, so that one made outside the node's own loop is
+    /// reported when it happens and not when the loop next has something else to do.
+    pub fn wake_on_change(&self, waker: &Waker) {
+        *self.waker.borrow_mut() = Some(waker.clone());
     }
 
     /// How many cluster instances are being tracked.
@@ -157,15 +225,19 @@ impl<const N: usize> DataVersionSource for DataVersions<N> {
         {
             return entry.version;
         }
+        if let Some(shared) = self.overflow.get() {
+            return shared;
+        }
         let version = self.next_seed();
-        // A full table still answers — with a version that does not persist, which a client
-        // reads as "changed every time". Losing the cache is a cost; handing out a stale-looking
-        // match is a correctness bug.
-        let _ = self.entries.borrow_mut().push(Entry {
+        let entry = Entry {
             endpoint,
             cluster,
             version,
-        });
+            reported: None,
+        };
+        if self.entries.borrow_mut().push(entry).is_err() {
+            self.overflow.set(Some(version));
+        }
         version
     }
 
@@ -188,9 +260,15 @@ impl<const N: usize> DataVersionSource for DataVersions<N> {
             // "SHALL increment or be set (wrap) to zero if incrementing would exceed its
             // maximum value" — which is what wrapping addition is.
             entry.version = entry.version.wrapping_add(1);
+        } else if let Some(shared) = self.overflow.get() {
+            self.overflow.set(Some(shared.wrapping_add(1)));
         }
         // An instance nobody has read has no version to move; the one it gets when it is first
         // published will be new to every client by construction.
+        let waker = self.waker.borrow_mut().take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }
 

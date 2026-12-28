@@ -488,7 +488,7 @@ fn clear_client(
 
 /// Whether a fabric's entries belong in this read (§7.19.1.8.2).
 fn visible(ctx: &crate::im::InteractionContext<'_>, index: FabricIndex) -> bool {
-    !ctx.fabric_filtered || ctx.fabric_index == Some(index)
+    ctx.lists(index)
 }
 
 #[cfg(test)]

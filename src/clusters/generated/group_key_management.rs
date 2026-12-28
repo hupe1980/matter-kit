@@ -252,7 +252,9 @@ impl<'a> FromTlv<'a> for GroupInfoMapStruct<'a> {
             group_id: group_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             endpoints: endpoints.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             group_name,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
@@ -309,7 +311,9 @@ impl<'a> FromTlv<'a> for GroupKeyMapStruct {
             group_id: group_id.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             group_key_set_id: group_key_set_id
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
@@ -420,7 +424,9 @@ impl<'a> FromTlv<'a> for GroupKeySetStruct<'a> {
             epoch_start_time2: epoch_start_time2
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
             group_key_multicast_policy,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
@@ -471,7 +477,9 @@ impl<'a> FromTlv<'a> for GroupcastAdoptionStruct {
         Ok(Self {
             groupcast_adopted: groupcast_adopted
                 .ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
-            fabric_index: fabric_index.ok_or(crate::Error::new(crate::ErrorCode::TlvNotFound))?,
+            // §7.19.1.8: a client leaves this out of what it writes, and the server
+            // supplies the accessing fabric. Zero is "not said".
+            fabric_index: fabric_index.unwrap_or(crate::msg::FabricIndex(0)),
         })
     }
 }
