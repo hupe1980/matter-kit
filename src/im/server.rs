@@ -984,6 +984,27 @@ impl<'a> Iterator for ListItems<'a> {
     }
 }
 
+/// Writes one list item as an `AttributeDataIB` that appends it (§10.6.4.3.1).
+///
+/// Written out by hand rather than through `AttributeData`, because the item is an anonymous member
+/// of the array it came from and has to be re-tagged into the `Data [2]` slot on the way out.
+fn write_list_item(
+    w: &mut TlvWriter<'_>,
+    append: &AttributePath,
+    data_version: Option<u32>,
+    item: &[u8],
+) -> Result<()> {
+    w.start_structure(Tag::Anonymous)?;
+    w.start_structure(Tag::Context(1))?;
+    if let Some(version) = data_version {
+        w.unsigned(Tag::Context(0), u64::from(version))?;
+    }
+    append.encode(w, Tag::Context(1))?;
+    w.raw_element_retagged(item, Tag::Context(2))?;
+    w.end_container()?;
+    w.end_container()
+}
+
 /// One message being packed, and the two limits that end it.
 ///
 /// §10.2.3's boundary is a size — "maximally packing these information blocks (IBs) into a
@@ -1456,8 +1477,32 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
             return self.write_status(chunk, path, Status::ResourceExhausted);
         };
 
+        let mut append = *path;
+        append.list_index = Some(crate::im::ListIndex::Append);
+
         // Step one, once per list: the empty array that clears it.
         if cursor.list.is_none() {
+            // The message is empty here, so an item it cannot hold fits none. That has to be known
+            // before the list is cleared, or the client is left holding an empty one.
+            let mut longest: &[u8] = &[];
+            for item in ListItems::new(encoded).into_iter().flatten() {
+                let item = item?;
+                if item.len() > longest.len() {
+                    longest = item;
+                }
+            }
+            if !longest.is_empty() {
+                let checkpoint = chunk.w.checkpoint();
+                let written = write_list_item(chunk.w, &append, data_version, longest);
+                chunk.w.rollback(&checkpoint);
+                match written {
+                    Ok(()) => {}
+                    Err(e) if e.code() == ErrorCode::BufferTooSmall => {
+                        return self.write_status(chunk, path, Status::ResourceExhausted);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             let fitted = chunk.put(|w| {
                 let mut empty = [0u8; 4];
                 let mut v = TlvWriter::new_in(&mut empty, ContainerKind::Structure);
@@ -1481,22 +1526,7 @@ impl<'a, A: AccessControl, H: ClusterHandler> Server<'a, A, H> {
         let sent = cursor.list.unwrap_or(0);
         for (index, item) in items.enumerate().skip(sent as usize) {
             let item = item?;
-            let mut append = *path;
-            append.list_index = Some(crate::im::ListIndex::Append);
-            // Written out by hand rather than through `AttributeData`, because the item is
-            // an anonymous member of the array it came from and has to be re-tagged into the
-            // `Data [2]` slot on the way out.
-            let fitted = chunk.put(|w| {
-                w.start_structure(Tag::Anonymous)?;
-                w.start_structure(Tag::Context(1))?;
-                if let Some(version) = data_version {
-                    w.unsigned(Tag::Context(0), u64::from(version))?;
-                }
-                append.encode(w, Tag::Context(1))?;
-                w.raw_element_retagged(item, Tag::Context(2))?;
-                w.end_container()?;
-                w.end_container()
-            })?;
+            let fitted = chunk.put(|w| write_list_item(w, &append, data_version, item))?;
             if !fitted {
                 if chunk.is_empty() {
                     // One item alone will not fit an empty message. Nothing can send it, so

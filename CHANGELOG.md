@@ -107,6 +107,8 @@ These are in 0.5.0. Upgrade any device or commissioner built on it.
 - Wildcard event paths skipped the access check, and fabric-sensitive entries were shown to other
   fabrics.
 - A refused write of the access control list left the list empty.
+- A list with an item too large for any message was reported as empty before the error. It is now only
+  refused with `RESOURCE_EXHAUSTED`.
 - A groupcast acted on endpoints outside its group.
 - An unrecognised `Sigma1` ended a CASE handshake another peer had running.
 - `AddNOC` takes an empty `ICACValue` for none: matter.js sends one when its fabric has no intermediate

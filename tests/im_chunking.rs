@@ -265,6 +265,37 @@ fn an_unsplittable_oversized_value_is_resource_exhausted_and_does_not_hang() {
     );
 }
 
+/// A list with one item no message can hold is refused whole: clearing it, or sending the items that
+/// do fit, would leave the client with a list the device does not have.
+#[test]
+fn a_list_with_an_item_too_big_for_any_message_is_refused_before_it_is_cleared() {
+    struct OneHugeItem;
+    impl matter_kit::im::ClusterHandler for OneHugeItem {
+        fn read(
+            &self,
+            _r: &Resolved<'_>,
+            _c: &InteractionContext<'_>,
+            w: &mut TlvWriter<'_>,
+            tag: Tag,
+        ) -> Result<(), Status> {
+            w.start_array(tag).map_err(|_| Status::Failure)?;
+            for item in [&[1u8; 8][..], &[2u8; 600][..]] {
+                w.octets(Tag::Anonymous, item)
+                    .map_err(|_| Status::Failure)?;
+            }
+            w.end_container().map_err(|_| Status::Failure)
+        }
+    }
+
+    let (reports, _) = drive(&OneHugeItem, 512, usize::MAX);
+    assert_eq!(reports.len(), 25, "each attribute is answered once");
+    let refused = reports
+        .iter()
+        .filter(|(_, s)| *s == Some(Status::ResourceExhausted))
+        .count();
+    assert_eq!(refused, 20);
+}
+
 /// A read that fits in one message is still a single message with no flag set.
 #[test]
 fn a_read_that_fits_is_one_message_with_no_chunk_flag() {
