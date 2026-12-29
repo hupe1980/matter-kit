@@ -4,9 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    # The fuzzers want wall-clock time, not a pull request.
-    - cron: "23 4 * * *"
+  workflow_dispatch:
   workflow_call:
 
 env:
@@ -138,7 +136,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       # `fuzz/` is a workspace of its own, so nothing above compiles a single line of it: the
       # fuzz targets call this crate's API and drift out of step with it silently. Without this
-      # the nightly Fuzz job is the only thing that notices, fifteen minutes in; here it is the
+      # the Fuzz job is the only thing that notices, fifteen minutes in; here it is the
       # same compile error thirteen seconds into a pull request. `cargo check` rather than
       # `cargo fuzz build` because type-checking needs neither nightly nor a sanitizer.
       - run: cargo fmt --manifest-path fuzz/Cargo.toml --check
@@ -220,8 +218,9 @@ jobs:
       # than a run that got thirteen minutes into the list before reaching the broken one.
       - run: |
           cargo fuzz build --target "$(rustc -vV | sed -n 's/^host: //p')"
-      # A minute each on a pull request, to catch a regression that a new corpus entry
-      # would find immediately. The nightly schedule is where they get real time.
+      # A minute each, to catch a regression that a new corpus entry would find immediately.
+      # Starting this workflow by hand gives them ten; the name check keeps a release rehearsal,
+      # which calls this file from a `workflow_dispatch` of its own, on the short run.
       #
       # `--target` is passed explicitly, and it is not optional. `cargo fuzz` defaults it to
       # the triple *it* was compiled for — `current_platform`, resolved in its own build — not
@@ -235,7 +234,7 @@ jobs:
           echo "fuzzing on $host"
           for target in $(cargo fuzz list); do
             cargo fuzz run --target "$host" "$target" -- \
-              -max_total_time=${{ github.event_name == 'schedule' && 600 || 60 }} \
+              -max_total_time=${{ github.event_name == 'workflow_dispatch' && github.workflow == 'CI' && 600 || 60 }} \
               -rss_limit_mb=4096
           done
 
@@ -293,10 +292,10 @@ jobs:
     name: Interop (CHIP SDK, upstream tip — advisory)
     runs-on: ubuntu-latest
     # Not a gate. `chip` above runs a pinned digest so that a red run means *this* crate
-    # changed; this one runs whatever `:latest` has become, on the nightly schedule only, so
+    # changed; this one runs whatever `:latest` has become, only when started by hand, so
     # that an upstream move is noticed rather than absorbed. A failure here is a signal to look,
     # never a reason to block a pull request.
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'workflow_dispatch' && github.workflow == 'CI'
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4

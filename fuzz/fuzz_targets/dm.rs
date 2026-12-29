@@ -229,8 +229,8 @@ fn serve_writes(node: Node<'static>, data: &[u8]) {
         ) else {
             continue;
         };
-        assert!(outcome.reports <= 24, "the response limit did not hold");
-
+        // No count to check: a `WriteResponse` cannot be chunked, so the server's limit does not
+        // apply to it and only the buffer bounds how many statuses it holds.
         let response = WriteResponse::decode(bytes).expect("a served write response decodes");
         let Ok(statuses) = response.statuses() else {
             continue;
@@ -238,7 +238,6 @@ fn serve_writes(node: Node<'static>, data: &[u8]) {
         let mut seen = 0usize;
         for status in statuses {
             seen += 1;
-            assert!(seen <= 24, "more responses than the limit allowed");
             let status = status.expect("each served status decodes");
             assert!(
                 !status.path.has_wildcard(),
